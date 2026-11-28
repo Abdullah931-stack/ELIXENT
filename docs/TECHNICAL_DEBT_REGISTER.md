@@ -281,6 +281,22 @@ Last reviewed: 2026-11-22 (v0.29.0 — Phase 6 Comprehensive Verification, Playw
     2. Upgrade `picomatch` cleanly (via `npm update picomatch` or an explicit `overrides` entry in `package.json` if parent ranges still permit `<=4.0.7`).
     3. Remove `GHSA-FC5Q-39XC-VJPF` from `ALLOWLIST` in `scripts/ci-audit.mjs`, mark `TD-21` as resolved, and verify `npm run audit:ci` passes with an empty allowlist (`0` vulnerabilities).
 
+## TD-22 — Missing Delivery Sink & Admin Visibility for Calibration Drift Alerts (`ModelRecalibrationAlert`) — ACCEPTED DEBT (2026-11-28)
+
+- **Debt:**
+  - Under the **Planned / New** conformal calibration and drift governance architecture ([`ADR-022`](./architecture/adrs/adr_022_offline_conformal_calibration_and_dual_layer_drift_monitoring.md); `CalibrationStore` in `src/lib/jev/calibration-store.ts`, consumed by `hitlClarificationNode` in `src/core/agent/nodes/hitl-nodes.ts` and `jevConformalScorerNode` in `src/core/agent/nodes/jev-scoring-nodes.ts`), `ModelRecalibrationAlert` (`AUXILIARY_COUT_MISS_SPIKE`, `UNRESOLVED_RATE_SPIKE`, and `GATE4_DRIFT_CEILING_PERSISTED`) is specified as an in-process return object for engineering review without a persistent delivery sink, alerting webhook, or operator UI.
+  - The repository currently has no admin role/RBAC column on `users` (`src/server/db/schema/users.ts`), no `/admin` client route (`src/client/router.tsx`), and no `/api/admin` server route (`src/server/app.ts`) to surface global drift windows, Popperian falsification gate counters (`Gate #1..#7`), or recalibration alerts.
+  - As a result, while end-users remain safely protected by fail-closed `HITL` escalation (`delta_eff <= 0.12` per `ADR-022`), operators will not proactively receive `ModelRecalibrationAlert` notifications unless emitted alerts are explicitly wired to external logs, webhooks, or an operational endpoint.
+- **Accepted Debt (Deferred Admin Dashboard & External Alert Sink):**
+  - **Decision Owner:** Project Owner & Systems Architect.
+  - **Decision Rationale:** Prioritizes completing and stabilizing the core agent runtime, truth maintenance, and dual-space conformal triage without expanding scope into an RBAC system and full `/admin` dashboard prior to initial launch.
+  - **Mitigation Currently in Place:**
+    - End-user safety does not depend on operator UI alerts: the **Planned / New** `CalibrationStore` (`ADR-022`) clamps runtime drift tightening to `delta_eff in [0, 0.12]` and fails closed to `HITL` when confidence or grounding gates fail.
+    - Structured server logging (or a lightweight secret-protected webhook / Redis alert list modeled on the `CRON_SECRET` pattern in `src/server/routes/cron.routes.ts`) can capture returned `ModelRecalibrationAlert` payloads during early rollout without schema or UI changes.
+  - **Conditions to Revisit / Reverse:**
+    1. Production traffic grows across multiple active workspaces and registered `SystemOneProvider` models, requiring centralized operator inspection of `ModelRecalibrationAlert` history and Popperian Gates `#1..#7`.
+    2. Introduce operator authorization (admin role / allowlist on `src/server/db/schema/users.ts`), persistent alert storage + webhook dispatch (or a protected `/api/admin/calibration-alerts` endpoint), and a dedicated `/admin` operational view in `src/client/router.tsx`.
+
 
 
 

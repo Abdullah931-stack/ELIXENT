@@ -15,7 +15,7 @@ docs/
 ├── README.md                          ← you are here (structural master index)
 ├── DOCUMENTATION_GUIDELINES.md        ← repository-visible authoring standards & planning governance
 ├── CHANGELOG.md                       ← release history (Elixent v0.1.0 to v0.29.0; archived LUGX v1.0.0–v1.46.3)
-├── TECHNICAL_DEBT_REGISTER.md         ← living technical debt & architectural decisions (TD-01 to TD-21)
+├── TECHNICAL_DEBT_REGISTER.md         ← living technical debt & architectural decisions (TD-01 to TD-22)
 ├── METRICS.json                       ← automated single source of truth for test & suite metrics
 │
 ├── architecture/                      ← subsystem designs, protocols, state machines
@@ -24,7 +24,7 @@ docs/
 │   ├── 03_workspace_ast_editor_and_vault_integration.md
 │   ├── 04_credit_metering_and_settlement_architecture.md
 │   ├── 05_data_contracts_and_lugx_migration_plan.md
-│   ├── adrs/                          ← standalone Architectural Decision Records (ADR-006, 007, 009..016)
+│   ├── adrs/                          ← standalone Architectural Decision Records (ADR-006, 007, 009..022)
 │   │   ├── adr_006_unified_vite_tanstack_hono_rpc_architecture.md
 │   │   ├── adr_007_dual_plane_separation_and_als_request_context.md
 │   │   ├── adr_009_native_graph_orchestration_engine.md
@@ -34,7 +34,13 @@ docs/
 │   │   ├── adr_013_epistemic_framing_decoupling_system2_system1.md
 │   │   ├── adr_014_deterministic_change_weight_and_anti_domino_gate.md
 │   │   ├── adr_015_two_tier_workspace_undo_and_turn_rollback.md
-│   │   └── adr_016_zk_encryption_granularity_and_ephemeral_ai_bridge.md
+│   │   ├── adr_016_zk_encryption_granularity_and_ephemeral_ai_bridge.md
+│   │   ├── adr_017_elixent_htms_paradigm_lifecycle_and_atomic_projection.md
+│   │   ├── adr_018_scoped_semantic_nogood_registry_and_hard_veto.md
+│   │   ├── adr_019_post_discovery_lazy_semantic_drift_guard.md
+│   │   ├── adr_020_unified_system_one_provider_batching_and_locale_routing.md
+│   │   ├── adr_021_dual_space_conformal_triage_and_hitl_pruning.md
+│   │   └── adr_022_offline_conformal_calibration_and_dual_layer_drift_monitoring.md
 │   ├── sync/                          ← offline-first sync engine, concurrency & storage
 │   ├── ai/                            ← Gemini LLM streaming, atomic commit & quota lifecycle
 │   └── security/                      ← rate limiting, Hono session middleware, crypto workers & ZK log masking
@@ -58,9 +64,12 @@ docs/
 │   ├── srs_01_agent_orchestration_decision_graph_and_weight_engine.md
 │   ├── srs_02_multi_workspace_isolation_and_zk_vault_governance.md
 │   ├── srs_03_editor_tabs_multi_ghost_review_and_two_tier_undo.md
-│   └── srs_04_multi_provider_ai_gateway_and_wallet_metering.md
+│   ├── srs_04_multi_provider_ai_gateway_and_wallet_metering.md
+│   ├── srs_05_htms_truth_maintenance_nogoods_and_drift_guard.md
+│   └── srs_06_system_one_provider_conformal_triage_and_calibration.md
 │
-├── Plans/                             ← active official technical execution roadmaps (none active; completed plans archived under records/plans/)
+├── Plans/                             ← active official technical execution roadmaps
+│   └── ELIXENT_EXECUTION_PLAN.md      ← Elixent Architectural Stabilization plan (Phases 1–7)
 │
 ├── records/                           ← engineering records, incidents, audits, closures & plans archive
 │   ├── incidents/                     ← root-cause post-mortems (test-database-safety.md, codemirror-syntax-tree-parse-budget-race.md)
@@ -93,7 +102,7 @@ docs/
 | [README.md](./README.md) | Structural master index mapping every document in the repository |
 | [DOCUMENTATION_GUIDELINES.md](./DOCUMENTATION_GUIDELINES.md) | Policy on create/update/merge, nested directories, evidence discipline, and dual-track planning governance |
 | [CHANGELOG.md](./CHANGELOG.md) | Append-only chronological release notes starting at Elixent v0.0.1 (with LUGX v1.0.0–v1.46.3 archived) |
-| [TECHNICAL_DEBT_REGISTER.md](./TECHNICAL_DEBT_REGISTER.md) | Living register of accepted debts, mitigations, and resolution status (TD-01 to TD-21) |
+| [TECHNICAL_DEBT_REGISTER.md](./TECHNICAL_DEBT_REGISTER.md) | Living register of accepted debts, mitigations, and resolution status (TD-01 to TD-22) |
 | [METRICS.json](./METRICS.json) | Centralized single source of truth for test suite counts and verification numbers |
 
 ---
@@ -119,11 +128,17 @@ docs/
 | [adr_009_native_graph_orchestration_engine.md](./architecture/adrs/adr_009_native_graph_orchestration_engine.md) | ADR-009: Replacing `@langchain/langgraph` with Zero-Dependency Native Graph Engine & Single-Table Encrypted Checkpoints |
 | [adr_010_replay_safe_node_boundary_topology.md](./architecture/adrs/adr_010_replay_safe_node_boundary_topology.md) | ADR-010: Replay-Safe Node Boundaries, Deterministic State-Predicate Routing Gates (G-01..G-06) & Workspace Mutator |
 | [adr_011_multi_workspace_data_isolation_model.md](./architecture/adrs/adr_011_multi_workspace_data_isolation_model.md) | ADR-011: Multi-Workspace Structural Isolation Model, Default Workspace Resolution & Unified `workspaceId` Scoping |
-| [adr_012_json_decision_ledger_and_graph_traversal.md](./architecture/adrs/adr_012_json_decision_ledger_and_graph_traversal.md) | ADR-012: JSON Decision Ledger (`decisions.ledger.json` v2.0) SSOT & Deterministic Graph Traversal Tools |
+| [adr_012_json_decision_ledger_and_graph_traversal.md](./architecture/adrs/adr_012_json_decision_ledger_and_graph_traversal.md) | ADR-012: JSON Decision Ledger (`decisions.ledger.json`) SSOT & Deterministic Graph Traversal Tools |
 | [adr_013_epistemic_framing_decoupling_system2_system1.md](./architecture/adrs/adr_013_epistemic_framing_decoupling_system2_system1.md) | ADR-013: Epistemic Framing Decoupling System 2 Intent from System 1 Scoring & Workspace Grounding |
-| [adr_014_deterministic_change_weight_and_anti_domino_gate.md](./architecture/adrs/adr_014_deterministic_change_weight_and_anti_domino_gate.md) | ADR-014: Deterministic 4-Source Change Weight $W(d)$ & Intent-Aware Anti-Domino Override Gate |
+| [adr_014_deterministic_change_weight_and_anti_domino_gate.md](./architecture/adrs/adr_014_deterministic_change_weight_and_anti_domino_gate.md) | ADR-014: Deterministic Six-Component Change Weight ($W_{\text{base}} / W_{\text{eff}}$), Three-Zone Confidence Routing & Anti-Domino Gate |
 | [adr_015_two_tier_workspace_undo_and_turn_rollback.md](./architecture/adrs/adr_015_two_tier_workspace_undo_and_turn_rollback.md) | ADR-015: Two-Tier Workspace Undo & Turn Rollback Across Open/Closed Files & Invalidation DAG |
 | [adr_016_zk_encryption_granularity_and_ephemeral_ai_bridge.md](./architecture/adrs/adr_016_zk_encryption_granularity_and_ephemeral_ai_bridge.md) | ADR-016: Zero-Knowledge Encryption Granularity, Mandatory Workspace Governance & Ephemeral AI Bridge |
+| [adr_017_elixent_htms_paradigm_lifecycle_and_atomic_projection.md](./architecture/adrs/adr_017_elixent_htms_paradigm_lifecycle_and_atomic_projection.md) | ADR-017: Elixent HTMS Four-State Lifecycle (`IN \| STALE \| OUT \| SUPERSEDED`), Positive Justifications & Single Atomic Projection Commit |
+| [adr_018_scoped_semantic_nogood_registry_and_hard_veto.md](./architecture/adrs/adr_018_scoped_semantic_nogood_registry_and_hard_veto.md) | ADR-018: Scoped Semantic Nogood Registry (`decisions.ledger.json`) & Deterministic `Node 5` `ESCALATE_HITL_NOGOOD` Hard Veto |
+| [adr_019_post_discovery_lazy_semantic_drift_guard.md](./architecture/adrs/adr_019_post_discovery_lazy_semantic_drift_guard.md) | ADR-019: Post-Discovery $O(N)$ `ownBodyHash` Lazy Semantic Drift Guard & Selective `SystemOneProvider` Escalation |
+| [adr_020_unified_system_one_provider_batching_and_locale_routing.md](./architecture/adrs/adr_020_unified_system_one_provider_batching_and_locale_routing.md) | ADR-020: Unified `SystemOneProvider` Abstraction, Shared-State Batching, 7-Predicate `Lazy Consumption` & Arabic/RTL Routing |
+| [adr_021_dual_space_conformal_triage_and_hitl_pruning.md](./architecture/adrs/adr_021_dual_space_conformal_triage_and_hitl_pruning.md) | ADR-021: Dual-Space Conformal Risk Triage (`triageIndependentNoul` + Midpoint APS), Epistemic Safety Gates & Guarded HITL Pruning |
+| [adr_022_offline_conformal_calibration_and_dual_layer_drift_monitoring.md](./architecture/adrs/adr_022_offline_conformal_calibration_and_dual_layer_drift_monitoring.md) | ADR-022: Offline Paired Conformal Calibration ($N_0 \ge 200$), `userId`-Bound Dual-Layer Drift Monitoring, Anti-Ratchet & Popperian Gates |
 
 #### Sync & Storage Engine (`architecture/sync/`)
 
@@ -200,6 +215,8 @@ docs/
 | [srs_02_multi_workspace_isolation_and_zk_vault_governance.md](./specs/srs_02_multi_workspace_isolation_and_zk_vault_governance.md) | SRS-02: Multi-Workspace Isolation, File Lifecycle Management & Zero-Knowledge Vault Governance |
 | [srs_03_editor_tabs_multi_ghost_review_and_two_tier_undo.md](./specs/srs_03_editor_tabs_multi_ghost_review_and_two_tier_undo.md) | SRS-03: Multi-File Editor Tabs, Ghost Review Lifecycle, Interactive Decision Graph UI & Two-Tier Undo |
 | [srs_04_multi_provider_ai_gateway_and_wallet_metering.md](./specs/srs_04_multi_provider_ai_gateway_and_wallet_metering.md) | SRS-04: Multi-Provider AI Gateway Routing & Open-Ceiling Wallet-Bounded Credit Metering |
+| [srs_05_htms_truth_maintenance_nogoods_and_drift_guard.md](./specs/srs_05_htms_truth_maintenance_nogoods_and_drift_guard.md) | SRS-05: Elixent HTMS Four-State Lifecycle, Scoped Semantic Nogoods & Lazy `ownBodyHash` Semantic Drift Guard |
+| [srs_06_system_one_provider_conformal_triage_and_calibration.md](./specs/srs_06_system_one_provider_conformal_triage_and_calibration.md) | SRS-06: Unified `SystemOneProvider`, Dual-Space Conformal Triage, Guarded HITL Pruning & Offline/Drift Calibration |
 
 ---
 
@@ -207,7 +224,8 @@ docs/
 
 | Document | Scope & Status |
 | :--- | :--- |
-| *(No active plans)* | Latest roadmap ([elixent-architectural-evolution-execution-plan.md](./records/plans/elixent-architectural-evolution-execution-plan.md)) completed Phases 0–6 in `v0.29.0` and archived to `docs/records/plans/` |
+| [ELIXENT_EXECUTION_PLAN.md](./Plans/ELIXENT_EXECUTION_PLAN.md) | Elixent Architectural Stabilization Execution Plan (Phases 1–7: AI Gateway, HTMS/Vault/Weight, Native Graph State, SystemOneProvider/Calibration, 9+1 Nodes, Editor/HITL UI, Verification & Plan Archival) |
+| *(Archived prior roadmap)* | Previous roadmap ([elixent-architectural-evolution-execution-plan.md](./records/plans/elixent-architectural-evolution-execution-plan.md)) completed Phases 0–6 in `v0.29.0` and archived to `docs/records/plans/` |
 
 > **Dual-Track Planning Policy:** The `.Plans/` directory in the repository root is an **internal candidate planning incubator** (written in Arabic, untracked in Git via `.gitignore`). It serves as a scratchpad for drafting, evaluating, and incubating future ideas. Once an engineering plan is approved and executed, its authoritative English edition is published and tracked here under `docs/Plans/`.
 

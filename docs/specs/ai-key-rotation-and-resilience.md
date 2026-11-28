@@ -1,7 +1,7 @@
 # AI Key Rotation, Model Fallback & Resilient Streaming Architecture in LUGX
 
 > [!NOTE]
-> **Phase 12 Supersession Notice (`v0.12.0`):** In Phase 12, the legacy 5-operation configuration in `src/config/models.config.json` (`correct`, `improve`, `summarize`, `toPrompt`, `translate`) and the legacy 5-operation streaming route were permanently purged and superseded by the **Lean Dynamic Model Registry** ([`docs/guides/ai/ai-models-config.md`](../guides/ai/ai-models-config.md)), the Vercel AI SDK v7 gateway in `src/lib/ai/client.ts`, and `src/server/routes/agent.routes.ts` (`/api/agent/stream`). The 24-hour key rotation engine and distributed 3-state circuit breaker in `src/lib/ai/key-rotation.ts` remain active and underpin all Elixent agent calls.
+> **Phase 12 & `SRS-04` Supersession Notice (`v0.12.0` -> `SRS-04`):** In Phase 12, the legacy 5-operation configuration in `src/config/models.config.json` (`correct`, `improve`, `summarize`, `toPrompt`, `translate`) and the legacy 5-operation streaming route were permanently purged and superseded by the **Lean Dynamic Model Registry** ([`docs/guides/ai/ai-models-config.md`](../guides/ai/ai-models-config.md)), the Vercel AI SDK v7 gateway in `src/lib/ai/client.ts`, and `src/server/routes/agent.routes.ts` (`/api/agent/stream`). Furthermore, [`SRS-04`](./srs_04_multi_provider_ai_gateway_and_wallet_metering.md)  supersedes the legacy `gemini:key_cooldown:{index}` / `gemini:key_disabled:{index}` key prefixes and `gemini-3.6-flash` fallback chain references below with model-scoped `REDIS_KEYS` (`ai:key_cooldown:${modelId}:${keyIndex}`, `ai:key_disabled:${keyIndex}`) and `models.config.json` `fallbackModelIds`.
 
 ## 1. Executive Summary
 

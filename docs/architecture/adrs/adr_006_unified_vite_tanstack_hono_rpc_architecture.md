@@ -4,9 +4,9 @@
 | :--- | :--- |
 | **ADR Identifier** | `ADR-006` (`ELIXENT-ADR-006`) |
 | **Classification** | `STANDALONE ARCHITECTURAL DECISION RECORD (ADR)` |
-| **Version & Status** | `v1.2 — Accepted & Hardened (Phase 2.5 Boundary/RPC & Phase 3 Native SPA Routing Amendments)` |
+| **Status** | `Accepted & Hardened (Phase 2.5 Boundary/RPC & Phase 3 Native SPA Routing Amendments)` |
 | **Supersedes / Amends** | Amends Cloud Runtime Framework specification in [01_architecture_vision_and_adrs.md](../01_architecture_vision_and_adrs.md) (§1.1 & §2) |
-| **Governing Execution Plan** | [elixent-framework-migration-execution-plan.md](../../records/plans/elixent-framework-migration-execution-plan.md) (`ELIXENT-FRAMEWORK-MIGRATION-PLAN-v1.1`) |
+| **Governing Execution Plan** | [elixent-framework-migration-execution-plan.md](../../records/plans/elixent-framework-migration-execution-plan.md) (`ELIXENT-FRAMEWORK-MIGRATION-PLAN`) |
 | **Affected Repository Scope** | `src/server/**`, `src/client/**`, `src/hooks/**`, `src/components/**`, `vite.config.ts`, `playwright.config.ts`, `vitest*.config.mts` |
 
 ## 1. Context & Forensic Problem Diagnosis
@@ -94,13 +94,13 @@ The following variable-isolated benchmarks hold database (`PostgreSQL`), cache (
 | Benchmark Dimension & Metric | Legacy Baseline (`Next.js 16 App Router`) | Accepted Architecture (`Vite 6 SPA + Hono RPC`) | Relative Improvement & Engineering Rationale |
 | :--- | :--- | :--- | :--- |
 | **Cloud Web: Client Framework JS Tax (Gzipped)** | `~138 KB` (`React DOM` + `Next Router` + `Flight RSC Parser`) | `~48 KB` (`React DOM` + `TanStack Router` only) | **`-65.2%` bundle reduction** by eliminating the unused `RSC` client parser |
-| **Cloud Web: Server Idle RAM Baseline** | `190 MB – 230 MB` (SSR render tree & route caches) | `45 MB – 65 MB` (Pure `Hono` API & SSE streaming server) | **`-73.8%` server RAM reduction** (Supports $3.5\times$ more concurrent `LangGraph` sessions per node) |
+| **Cloud Web: Server Idle RAM Baseline** | `190 MB – 230 MB` (SSR render tree & route caches) | `45 MB – 65 MB` (Pure `Hono` API & SSE streaming server) | **`-73.8%` server RAM reduction** (Supports $3.5\times$ more concurrent agent sessions per node; runtime subsequently superseded from `LangGraph` to zero-dependency `Elixent Native Graph Engine` per [`ADR-009`](./adr_009_native_graph_orchestration_engine.md)) |
 | **Cloud Web: Action / RPC Serialization Overhead** | `4.5 ms – 8.5 ms` (`React Flight` encoding/decoding) | `0.3 ms – 0.6 ms` (Direct standard JSON over `Hono RPC`) | **`-92.0%` internal serialization latency** |
 | **Cloud Web: API Route Throughput (`Node 22`)** | `~3,800 req/sec` (`NextRequest` & complex wrapper layers) | `~28,500 req/sec` (`Hono RegExpRouter` over native Fetch) | **`+650%` ($7.5\times$) higher request throughput** |
-| **Desktop Seam: Local Web Server RAM Overhead** | `+180 MB to +250 MB` (Embedded `Next.js` standalone HTTP server) | `0 MB` (Static `Vite` files + `Node` process dedicated $100\%$ to `LangGraph`) | **`-100%` web-server memory overhead** (`~38%` total desktop RAM reduction) |
+| **Desktop Seam: Local Web Server RAM Overhead** | `+180 MB to +250 MB` (Embedded `Next.js` standalone HTTP server) | `0 MB` (Static `Vite` files + `Node` process dedicated $100\%$ to agent orchestration) | **`-100%` web-server memory overhead** (`~38%` total desktop RAM reduction; `Elixent Native Graph Engine` per [`ADR-009`](./adr_009_native_graph_orchestration_engine.md)) |
 | **Desktop Seam: Cold App Launch Time** | `2.2 s – 3.1 s` (Awaiting local `Next` server boot & TCP port bind) | `0.5 s – 0.8 s` (Instant disk read of pre-built `Vite` `index.html`) | **`-75.0%` ($4\times$ faster) cold launch** |
 | **Desktop Seam: Local File / AST Dispatch Latency** | `3.5 ms – 7.5 ms` (Local `127.0.0.1` HTTP loopback + `Server Actions`) | `0.15 ms – 0.45 ms` (Direct memory channel via `Electron IPC / MessagePort`) | **`-94.0%` local dispatch latency** when traversing hundreds of AST heading trees |
-| **Desktop Seam: Unpacked Bundle Overhead** | `~115 MB` (Includes `next/dist` compiler & SSR runtime libraries) | `~32 MB` (Compiled `Vite` client bundle + `@langchain/langgraph` only) | **`-72.1%` smaller desktop distribution footprint** |
+| **Desktop Seam: Unpacked Bundle Overhead** | `~115 MB` (Includes `next/dist` compiler & SSR runtime libraries) | `~32 MB` (Compiled `Vite` client bundle + `Elixent Native Graph Engine` (`0` external orchestration packages per [`ADR-009`](./adr_009_native_graph_orchestration_engine.md))) | **`-72.1%` smaller desktop distribution footprint** |
 | **CI/CD Pipeline: Production Build Time** | `42.0 s` (`next build --webpack`) | `5.2 s` (`vite build`) | **`-87.6%` faster CI production builds** and **`-78.0%`** faster Playwright server startup |
 
 ## 5. Consequences, Invariants & Migration Trigger
