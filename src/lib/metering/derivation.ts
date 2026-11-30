@@ -11,11 +11,6 @@ export type ModelExecutionMode =
   | "DISCRETE_THINKING"
   | "STREAMING_GENERATIVE";
 
-export interface CalibrationPriors {
-  qHatCore05: number;
-  qHatPeriph20: number;
-}
-
 export interface OfflineTierQuantileEntry {
   readonly qHatPlus: number;
   readonly qHatMinus: number;
@@ -59,8 +54,6 @@ export interface ModelRegistryEntry {
   readonly fallbackModelIds?: readonly string[];
   /** Authoritative offline paired calibration table (SRS-06 §4.1; null for System 2). */
   readonly offlineCalibration?: ModelOfflineCalibrationTable | null;
-  /** @deprecated Retained nullable during migration; superseded by `offlineCalibration`. */
-  readonly calibrationPriors: CalibrationPriors | null;
 }
 
 export interface DerivedReservationParams {
