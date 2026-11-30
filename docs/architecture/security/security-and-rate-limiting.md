@@ -49,7 +49,7 @@ To prevent unintentional data leakage or uninspected transmission of client-side
    - If `fileId` is missing or invalid, the route immediately fails closed with HTTP `400 Bad Request` and error code `MISSING_FILE_ID`.
    - The route verifies document existence and user ownership against PostgreSQL (`schema.files`).
    - If `targetFile.isEncrypted = true`, the route checks `userVaultProfiles.allowAIOnEncryptedFiles`. If not explicitly enabled by the user, the stream is rejected with HTTP `403 Forbidden` (`AI_PROHIBITED_ON_ENCRYPTED_FILES`) with zero quota consumed and zero prompt data transmitted to Gemini.
-   - Quota reservation and settlement (`StreamGovernor.initializeLease` in `src/lib/metering/stream-governor.ts`, `executeReserveOrExtend` / `executeSettleOperation` in `src/lib/metering/lua-scripts.ts`, and `flushPendingSettlementsToPostgres` / `getUserCreditBalance` in `src/server/services/ai-settlement-service.ts`) are coupled to the authenticated user and validated `fileId` context.
+   - Quota reservation and settlement (`StreamGovernor.initializeLease` in `src/lib/metering/stream-governor.ts`, `executeReserveOrExtend` / `executeSettleOperation` in `src/lib/metering/lua-scripts.ts`, and `flushPendingSettlementsToPostgres` / `getUserCreditBalance` / `getEffectiveUserCreditBalance` in `src/server/services/ai-settlement-service.ts`) are coupled to the authenticated user and validated `fileId` context.
 
 2. **Governed Document Export & Plaintext Warning Modal (`ExportWarningModal` / `export-service.ts` / LUGX-004, LUGX-017):**
    - When exporting documents from the editor (`handleExport`), encrypted files trigger an interactive security modal (`ExportWarningModal`) before any unencrypted payload can be written to disk.

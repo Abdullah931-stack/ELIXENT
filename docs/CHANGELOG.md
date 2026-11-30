@@ -4,6 +4,36 @@ All notable architectural, engineering, and governance changes to the **Elixent*
 
 ---
 
+## [0.30.0] - 2026-11-29 (Phase 1: Multi-Provider Model Registry, AI Gateway Resilience, Metering Lua Hardening & Credit Balance Reconciliation)
+
+Closed **Phase 1 (Tasks `1.A`–`1.D`)** of [`ELIXENT_EXECUTION_PLAN.md`](./Plans/ELIXENT_EXECUTION_PLAN.md) (`docs/records/closures/architectural-stabilization/phase-01-multi-provider-model-registry-ai-gateway-resilience-and-metering-hardening.md`) across Waves 1.1 and 1.2:
+
+### Model Registry & Calibration Schema (`Task 1.A`)
+- **Single-Pass Decision Unification (`src/config/models.config.json`, `src/lib/metering/derivation.ts`):**
+  - Unified all 5 System 1 models (`google/gemini-decision-1`, `openai/gpt-6-luna-decisions`, `microsoft/decision-1`, `typesafe/jev-1.13`, `fastino/glide`) under `executionMode: "SINGLE_PASS_DECISION"` with `V: 0`, `creditsPer1kOutput: 0`, and structured `offlineCalibration` tables (`OfflineTierQuantileEntry`, `LocaleCalibrationPartition`, `ModelOfflineCalibrationTable`).
+  - Widened `ModelRegistryEntry.creditsPer1kCacheRead` to `number | null` so non-caching models declare `null` instead of `0`, added ordered `fallbackModelIds` chains to all 3 `STREAMING_GENERATIVE` models (`google/gemini-4-argon`, `google/gemini-3.8-flash`, `google/gemini-3.1-pro`), and deprecated `calibrationPriors`.
+
+### Multi-Provider AI Gateway & Key Rotation Hardening (`Task 1.B`)
+- **Redis Keyspace Standardization (`src/lib/metering/constants.ts`, `src/lib/ai/key-rotation.ts`):**
+  - Consolidated all gateway rotation and circuit-breaker keys under `REDIS_KEYS.ai*` (`ai:current_key_index`, `ai:usage_count:${keyIndex}`, `ai:key_cooldown:${modelId}:${keyIndex}`, `ai:key_disabled:${keyIndex}`, `ai:circuit_breaker:${modelId}`, `ai:model_failures:${modelId}`, `ai:circuit_probe:${modelId}`), eliminating legacy `gemini:*` prefixes and dead `getRotatedApiKey`/`forceKeyRotation` exports.
+  - Scoped `429` key cooldowns to `(scopeModelId, keyIndex)` via `normalizeCooldownModelId`, passed explicit `failedKeyIndex` through `forceKeyRotationAndGetKey`, and kept `401` key disablement global across all models.
+- **Provider Resolution & Pre-TTFT Stream Replay (`src/lib/ai/client.ts`):**
+  - Implemented `resolveLanguageModel` supporting `"google"` (`@ai-sdk/google`) and `"openai"` (`@ai-sdk/openai`, fail-closed when `OPENAI_API_KEY` is missing) while rejecting all `SINGLE_PASS_DECISION` registry entries with `ProviderNotConfiguredError`.
+  - Added `isNonModelHealthError` protection, pre-TTFT `fullStream` error probing and lossless stream replay (`StreamingGenerationResult.executedModelId`) with `preTtftProbeActive` deduplication so pre-TTFT stream failures record/rotate once in `catch (err)` while preserving post-TTFT `onError` hooks, acyclic `fallbackModelIds` circuit-breaker traversal (`visitedModels`), and abort-triggered probe-lock release.
+
+### Lua Atomicity & Metered Node Gate Hardening (`Task 1.C`)
+- **Lua Script Guards (`src/lib/metering/lua-scripts.ts`):**
+  - Hardened `RESERVE_OR_EXTEND_LUA` with non-negative `math.max(0, ...)` clamping and zero-output streaming rejection when `desiredOutput > 0`.
+  - Added `ARGV[5]` `writeStepDone` toggle (default `"1"`), `overrunDebitedMicro`, wallet `EXISTS` guard (returning `cjson.null` for cold wallets), and `walletWarm` telemetry to `SETTLE_OPERATION_LUA`.
+- **Execution Gate Accounting (`src/lib/metering/node-gate.ts`):**
+  - Updated `extractPessimisticInputTokens` to include `search_report` (`evidenceItems`, `inspectedPaths`) and active `master_ledger` entries (`!supersededByDecisionId`), derived `stepAttempt` from `options?.stepAttempt ?? ctx.currentStepIndex ?? 1`, billed `usage?.executedModelId ?? effectiveModelId` with single `outputTokens` accounting (inclusive of `reasoningTokens`), gated `cachedInputTokens` billing on `creditsPer1kCacheRead !== null`, settled zero-usage runs at `0n`, recorded signed `deltaMicro`, and settled thrown failures as `STATUS: "ABORTED"` with `writeStepDone: false`.
+
+### Credit Balance Reconciliation & Verification (`Task 1.D`)
+- **Live Balance Reconciliation (`src/server/services/ai-settlement-service.ts`, `src/server/routes/rpc.routes.ts`):**
+  - Implemented `getEffectiveUserCreditBalance(userId)` and `extractSettlementDeltaMicro` reconciling PostgreSQL `users.creditBalanceMicro` with unflushed signed Redis `credit:pending_settlements:${userId}` records (clamped `>= 0n`, degrading cleanly to PostgreSQL balance when Redis is unconfigured or unreachable), and wired `GET /api/rpc/billing/credit-balance` (`rpc.routes.ts:690-697`).
+- **Verification Gates & Living Docs Sync:**
+  - Verified `npx tsc --noEmit`, `npm run lint`, `npm run audit:ci`, `npm run test:ci-gate` (`30/30`), and full single-invocation `npm run test` (`167` suites / `3,423` tests passing, including new `src/test/metering/wave1-contracts.unit.test.ts` and `src/test/ai/ai-wave1-gateway.test.ts` with pre/post-TTFT regression coverage; `npm run docs:sync`, `npm run docs:check`, and `npm run lint:links` clean).
+
 ## [0.29.0] - 2026-11-22 (Phase 6: Comprehensive Verification, Playwright E2E Journeys & Release Gate Closure)
 
 ### Production Regression Fixes (`src/lib/sync/`, `src/server/actions/`)

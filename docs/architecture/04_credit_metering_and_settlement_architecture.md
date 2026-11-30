@@ -4,7 +4,7 @@
 | :--- | :--- |
 | **Document ID** | `ELIXENT-ARCH-04` |
 | **Classification** | `LIVING SUBSYSTEM SPEC` (`src/lib/metering/*`, `src/server/services/ai-settlement-service.ts`, `src/server/services/billing-service.ts`) |
-| **Version & Status** | `v3.1 — Fully Implemented & Verified in Phase 4 (Accepted & Implemented)` |
+| **Version & Status** | `v3.2 — Updated in Phase 1 (v0.30.0 — Multi-Provider Model Registry, AI Gateway Resilience, Lua Hardening & Balance Reconciliation)` |
 | **SSOT Scope** | Economic model specification (`Micro-Credits` / `BigInt`), Lean Dynamic Model Registry (`Lean Model Registry`), automatic derivation equations for the three execution modes, idempotent pre-node gate wrapper (`withMeteredNodeGate`), stream governor and backpressure valve (`StreamGovernor`), bifurcated settlement engine (`Redis Lua + scheduleAfterResponse()`), and cold-start protocol (`Flush-First Cold Start`). |
 | **Suite Index** | • [01_architecture_vision_and_adrs](./01_architecture_vision_and_adrs.md)<br>• [02_agent_orchestration_and_decision_engine](./02_agent_orchestration_and_decision_engine.md)<br>• [03_workspace_ast_editor_and_vault_integration](./03_workspace_ast_editor_and_vault_integration.md)<br>• [05_data_contracts_and_lugx_migration_plan](./05_data_contracts_and_lugx_migration_plan.md) |
 
@@ -14,9 +14,9 @@ In its legacy model, the **LUGX (`v1.46.3`)** platform relied on counting words 
 
 1. **High Asymmetry Between Input Volume and Output Volume:** The agent inspects dozens of architectural sections and passes them as inputs (`input_tokens` and `cached_input_tokens`) to ultimately produce a concise structured decision or a targeted section edit, making billing based on "output words" a guaranteed financial loss.
 2. **Multi-Modal Execution Paradigms Within a Single Cycle (`Multi-Modal Execution Paradigms`):**
-   - **Single-Pass Decision Models (`SINGLE_PASS_DECISION`):** Such as TypeSafe Jev 1.13, Microsoft-Decision-1, and GPT-6 Luna Decisions, which generate zero text tokens (`output_tokens = 0`) and are billed exclusively on input tokens.
-   - **Closed Structured Steps and Adaptive Thinking Decision Models (`DISCRETE_THINKING`):** Such as assumption extraction and option structuring nodes via `generateObject`, and adaptive thinking decision models such as Fastino GLiDE.
-   - **Extended Generative Streaming Flows (`STREAMING_GENERATIVE`):** Such as the document writing and modification node (`document_writer_node`) via `streamText`.
+   - **Single-Pass Decision Models (`SINGLE_PASS_DECISION`):** Comprising `google/gemini-decision-1`, `openai/gpt-6-luna-decisions`, `microsoft/decision-1`, `typesafe/jev-1.13`, and `fastino/glide`, configured with `V: 0`, `creditsPer1kOutput: 0`, and structured `offlineCalibration` tables; billed exclusively on input/cache-read tokens.
+   - **Closed Structured Steps (`DISCRETE_THINKING`):** Supported in `src/lib/metering/derivation.ts` for bounded non-streaming structured steps (pessimistic ceiling $B_{\text{discrete}} = 1,500$ tokens via `B_DISCRETE_DEFAULT_TOKENS`).
+   - **Extended Generative Streaming Flows (`STREAMING_GENERATIVE`):** Comprising `google/gemini-4-argon`, `google/gemini-3.8-flash`, and `google/gemini-3.1-pro` with dynamic chunk sizing and acyclic `fallbackModelIds` circuit-breaker chains.
 3. **Internal Reasoning and Thinking Tokens (`Reasoning / Thinking Tokens`):** Reasoning models consume internal thinking tokens that the platform is billed for in full without appearing as final words in the user's document.
 
 ## 2. Economic Model and Lean Dynamic Model Registry (Economic Model & Lean Registry)
@@ -47,34 +47,43 @@ The model registry in `src/config/models.config.json` is indexed by unique model
 
 | Registry Field | Type | Description and Computational Role |
 | :--- | :--- | :--- |
-| **`modelId`** | `string` | Unique operational identifier of the model (e.g., `openai/gpt-6-luna-decisions`, `typesafe/jev-1.13`, `fastino/glide`, `google/gemini-3.1-pro`). |
-| **`executionMode`** | `enum` | Execution and metering paradigm:<br>1. `SINGLE_PASS_DECISION`: Single forward pass with zero text output (`output_tokens = 0`).<br>2. `DISCRETE_THINKING`: Non-streaming closed step consuming input tokens + bounded thinking/output tokens.<br>3. `STREAMING_GENERATIVE`: Extended generative stream governed by dynamic chunk equations. |
+| **`modelId`** | `string` | Unique provider-qualified identifier of the model (e.g., `google/gemini-decision-1`, `openai/gpt-6-luna-decisions`, `typesafe/jev-1.13`, `fastino/glide`, `google/gemini-3.1-pro`). |
+| **`executionMode`** | `enum` | Execution and metering paradigm (`ModelExecutionMode` in `src/lib/metering/derivation.ts`):<br>1. `SINGLE_PASS_DECISION`: Single forward pass with zero text output (`output_tokens = 0`).<br>2. `DISCRETE_THINKING`: Non-streaming closed step consuming input tokens + bounded thinking/output tokens.<br>3. `STREAMING_GENERATIVE`: Extended generative stream governed by dynamic chunk equations and `fallbackModelIds`. |
 | **`V` (`tokensPerSecond`)** | `number` | Reference generation velocity in tokens per second (used exclusively in `STREAMING_GENERATIVE` mode; set to `0` in `SINGLE_PASS_DECISION`). |
 | **`creditsPer1kInput`** | `number` | Pricing rate per $1,000$ uncached base input tokens. |
-| **`creditsPer1kCacheRead`** | `number` | Pricing rate per $1,000$ cached input tokens read from prompt cache (`0` if the provider waives cache reads). |
-| **`creditsPer1kOutput`** | `number` | Pricing rate per $1,000$ output tokens including visible text and reasoning tokens (**`0`** for pure decision models such as `Jev 1.13` and `Microsoft-Decision-1`). |
-| **`calibrationPriors`** | `object \| null` | Baseline calibration parameters (`{ qHatCore05: number, qHatPeriph20: number }`) specific to decision models for Conformal Adaptive Prediction Sets (`Conformal APS`). |
+| **`creditsPer1kCacheRead`** | `number \| null` | Pricing rate per $1,000$ cached input tokens read from prompt cache. Explicitly `null` when the model/provider does not support context caching (cached tokens bill at `creditsPer1kInput`). |
+| **`creditsPer1kOutput`** | `number` | Pricing rate per $1,000$ output tokens including visible text and reasoning tokens (`0` for all five `SINGLE_PASS_DECISION` entries). |
+| **`fallbackModelIds`** | `string[] \| undefined` | Ordered fallback candidates traversed on `503` overload or `CircuitBreakerOpenError` failover on `STREAMING_GENERATIVE` models (`visitedModels` prevents cycles). |
+| **`offlineCalibration`** | `ModelOfflineCalibrationTable \| null \| undefined` | Paired offline conformal calibration table (`unified` + optional `localePartitions.en`/`ar` with `STRICT_05`, `MODERATE_10`, `RELAXED_20` quantile entries) for System 1 triage models; `null` for System 2 generative models. |
+| **`calibrationPriors`** | `CalibrationPriors \| null` | *(Deprecated; retained nullable during migration in favor of `offlineCalibration`)* Legacy baseline priors (`{ qHatCore05: number, qHatPeriph20: number }`). |
 
 ```json
 {
   "models": {
-    "typesafe/jev-1.13": {
-      "modelId": "typesafe/jev-1.13",
+    "google/gemini-decision-1": {
+      "modelId": "google/gemini-decision-1",
       "executionMode": "SINGLE_PASS_DECISION",
       "V": 0,
-      "creditsPer1kInput": 0.15,
-      "creditsPer1kCacheRead": 0.03,
+      "creditsPer1kInput": 0.10,
+      "creditsPer1kCacheRead": null,
       "creditsPer1kOutput": 0,
-      "calibrationPriors": { "qHatCore05": 0.08, "qHatPeriph20": 0.22 }
-    },
-    "fastino/glide": {
-      "modelId": "fastino/glide",
-      "executionMode": "DISCRETE_THINKING",
-      "V": 85,
-      "creditsPer1kInput": 0.25,
-      "creditsPer1kCacheRead": 0.05,
-      "creditsPer1kOutput": 0.80,
-      "calibrationPriors": { "qHatCore05": 0.09, "qHatPeriph20": 0.24 }
+      "offlineCalibration": {
+        "modelId": "google/gemini-decision-1",
+        "unified": {
+          "sampleSizePass1": 250,
+          "arabicShareRatio": 0.36,
+          "sampleSizePass2": 220,
+          "tiers": {
+            "STRICT_05": { "qHatPlus": 0.30, "qHatMinus": 0.36, "tauInMin": 0.72 },
+            "MODERATE_10": { "qHatPlus": 0.22, "qHatMinus": 0.28, "tauInMin": 0.78 },
+            "RELAXED_20": { "qHatPlus": 0.14, "qHatMinus": 0.20, "tauInMin": 0.86 }
+          },
+          "qHatApsCond": 0.26,
+          "enablePass2StrictAutoApproval": false,
+          "calibratedAt": "2026-11-01T00:00:00.000Z"
+        }
+      },
+      "calibrationPriors": null
     },
     "google/gemini-3.1-pro": {
       "modelId": "google/gemini-3.1-pro",
@@ -83,6 +92,8 @@ The model registry in `src/config/models.config.json` is indexed by unique model
       "creditsPer1kInput": 1.25,
       "creditsPer1kCacheRead": 0.3125,
       "creditsPer1kOutput": 5.00,
+      "fallbackModelIds": ["google/gemini-3.8-flash"],
+      "offlineCalibration": null,
       "calibrationPriors": null
     }
   }
@@ -117,14 +128,15 @@ The model registry in `src/config/models.config.json` is indexed by unique model
 
 ### 3.3. Native Pre-Node Gate Wrapper (`withMeteredNodeGate` in `src/lib/metering/node-gate.ts`)
 
-> **Implemented in Phase 3 (`v0.26.0`) & Hardened in Phase 4 (`v0.27.0`) per [ADR-009](./adrs/adr_009_native_graph_orchestration_engine.md), [SRS-01](../specs/srs_01_agent_orchestration_decision_graph_and_weight_engine.md), and [SRS-04](../specs/srs_04_multi_provider_ai_gateway_and_wallet_metering.md):** `withMeteredNodeGate(nodeName, modelId, nodeFn, options)` accepts the native `(state: Readonly<AgentGraphState>, ctx: AgentRuntimeContext) => Promise<NodeExecutionResult>` signature with zero `@langchain/*` imports (`RunnableConfig` purged). When `options.isSystem2Node === true`, it dynamically resolves the user's selected model from `ctx.selectedSystem2ModelId || modelId`. On credit exhaustion (`INSUFFICIENT_CREDITS`), it returns a first-class `{ status: "INTERRUPTED", interruptReason: "INSUFFICIENT_CREDITS", stateDelta: {}, interruptPayload }` result (`BUG-06` resolved) rather than routing to a separate LangGraph interrupt node. In Phase 4 (`v0.27.0`), the outer route-level `StreamGovernor` wrapper was permanently removed from `src/server/routes/agent.routes.ts` and `AgentRuntimeContext` (`src/core/agent/engine/runner.ts`), eliminating SSE frame double-billing (`BUG-04` / `REQ-METER-02`) while retaining background `scheduleAfterResponse(() => flushPendingSettlementsToPostgres(user.id))` persistence on stream close.
+> **Implemented in Phase 3 (`v0.26.0`), Hardened in Phase 4 (`v0.27.0`) & Phase 1 (`v0.30.0`) per [ADR-009](./adrs/adr_009_native_graph_orchestration_engine.md), [SRS-01](../specs/srs_01_agent_orchestration_decision_graph_and_weight_engine.md), and [SRS-04](../specs/srs_04_multi_provider_ai_gateway_and_wallet_metering.md):** `withMeteredNodeGate(nodeName, modelId, nodeFn, options)` accepts the native `(state: Readonly<AgentGraphState>, ctx: AgentRuntimeContext) => Promise<NodeExecutionResult>` signature with zero `@langchain/*` imports. When `options.isSystem2Node === true`, it dynamically resolves the user's selected model from `ctx.selectedSystem2ModelId || modelId`.
 
-Because resuming a node after `interrupt()` in `@langchain/langgraph` re-executes the node function from its first line, every model-consuming node is wrapped with **`withMeteredNodeGate`** (`src/lib/metering/node-gate.ts`):
-
-1. **Deterministic Step Idempotency Key (`Deterministic StepKey`):**
-   $$\text{StepKey} = \text{SHA256}(\text{thread\_id} + \text{checkpoint\_id} + \text{node\_name} + \text{step\_attempt})$$
-2. **Pre-Execution Idempotency Check:** Prior to invoking the model, the wrapper checks Redis to determine whether `StepKey` has already been settled within the current checkpoint; if present, the cached node output is returned immediately without deducting any additional micro-credits.
-3. **Replay-Safe Financial Pause (`Replay-Safe Financial Pause`):** If the available balance is insufficient to cover the minimum requirement of the step, the wrapper does not throw an unhandled exception that would corrupt the run; instead, it routes the state machine via a conditional edge to `pure_interrupt_node` to invoke `interrupt({ code: "INSUFFICIENT_CREDITS", requiredMicroCredits })`, allowing the user to seamlessly resume execution from the exact same node once their balance is topped up.
+1. **Deterministic Step Idempotency Key (`stepAttempt` Preserved):**
+   $$\text{StepKey} = \text{SHA256}(\text{threadId} : \text{checkpointId} : \text{nodeName} : \text{stepAttempt})$$
+   where `stepAttempt = options?.stepAttempt ?? ctx.currentStepIndex ?? 1`.
+2. **Pre-Execution Idempotency & Flush-First Hydration:** Checks `credit:step_done:${stepKey}` before invocation (and handles concurrent `ALREADY_DONE` returns from Lua), then warms `credit:wallet:${userId}` via `ensureWalletLoadedFlushFirst`.
+3. **Pessimistic Input Extraction:** `extractPessimisticInputTokens` sums prompt text, conversation messages, `search_report` (`evidenceItems`, `inspectedPaths`), and active `master_ledger` entries (`!supersededByDecisionId`).
+4. **Native Financial Interrupt & Error Rollback:** When balance is insufficient, returns `{ status: "INTERRUPTED", interruptReason: "INSUFFICIENT_CREDITS", stateDelta: {}, interruptPayload }`. When `nodeFn` throws, `withMeteredNodeGate` executes `executeSettleOperation` with `STATUS: "ABORTED"`, `actualTotalCostMicro: 0`, `deltaMicro: "0"`, and **`writeStepDone: false`** so failed attempts never poison `credit:step_done:${stepKey}`.
+5. **Post-Execution Billing & Settlement:** Bills against `usage?.executedModelId ?? effectiveModelId` (charging `outputTokens` once inclusive of `reasoningTokens`, gating `cachedInputTokens` on `creditsPer1kCacheRead !== null`, settling zero usage as `0n`, and recording signed `deltaMicro = -BigInt(actualCostMicro)`).
 
 ## 4. Atomic Pre-Flight Reservation and In-Flight Stream Governance (`Pre-Flight Reservation & In-Flight StreamGovernor`)
 
@@ -183,11 +195,11 @@ If the reserved token slice is $100\%$ consumed during streaming before the Redi
 
 ## 5. Bifurcated Settlement Engine and Race-Free Cold Start Protocol (Bifurcated Settlement & Cold Start)
 
-> **Phase 1 Standardization (`ELIXENT-EXECUTION-PLAN-v1.1` / [SRS-04](../specs/srs_04_multi_provider_ai_gateway_and_wallet_metering.md)):** All Redis metering keys in `src/lib/metering/constants.ts`, `lua-scripts.ts`, `node-gate.ts`, `cron.routes.ts`, and `ai-settlement-service.ts` use the brand-agnostic `credit:*` keyspace (`credit:wallet:${userId}`, `credit:lease:${operationId}`, `credit:step_done:${stepKey}`, `credit:pending_settlements:${userId}`, `credit:dirty_wallets`). `StreamGovernor.initializeLease(pessimisticInputTokens)` initializes pre-stream leases under `credit:lease:${operationId}`, and legacy word-quota reservation functions (`reserveAIQuota`, `commitAIReservation`, `refundAIReservation`, `refundUsage`, `expireStaleReservations`, `getAIReservationStatus`, `reserveAndUpdateUsage`) have been permanently removed from `src/server/services/ai-settlement-service.ts`.
+> **Phase 1 Standardization (`ELIXENT_EXECUTION_PLAN.md` / [SRS-04](../specs/srs_04_multi_provider_ai_gateway_and_wallet_metering.md)):** All Redis metering, calibration-drift, and AI gateway keys are centralized in `REDIS_KEYS` (`src/lib/metering/constants.ts`): `credit:wallet:${userId}`, `credit:lease:${operationId}`, `credit:step_done:${stepKey}`, `credit:pending_settlements:${userId}`, `credit:dirty_wallets`, `calibration:drift:*`, and `ai:*`. `SETTLE_OPERATION_LUA` enforces wallet `EXISTS` guards (returning `cjson.null` + `walletWarm: false` on cold wallets without creating phantom zero-balance keys), tracks `overrunDebitedMicro`, and gates `credit:step_done:${stepKey}` writes via `ARGV[5]` (`writeStepDone`, `false` on `ABORTED` rollbacks).
 
 ### 5.1. Atomic Settlement and Asynchronous Draining via `scheduleAfterResponse()` (`Non-Blocking Durability`)
 
-1. **In Redis (`settle_operation.lua`):** Upon completion of a step or stream (or upon `Abort`, incorporating a minor `Ghost Abort Margin` to cover network teardown latency), a Lua script atomically computes the actual cost, refunds the unused surplus to `credit:wallet:${userId}`, refreshes the wallet expiration (`EXPIRE 86400`), writes the settlement payload stamped with **`created_at_ms`** into `credit:pending_settlements:${userId}`, and adds the user to `credit:dirty_wallets`.
+1. **In Redis (`settle_operation.lua`):** Upon completion of a step or stream (or upon `ABORTED` rollback), `SETTLE_OPERATION_LUA` atomically computes surplus refund (`math.max(0, totalReserved - actualCost)`) or capped overrun debit (`overrunDebitedMicro`), updates `credit:wallet:${userId}` with `EXPIRE 86400` only if warm (`EXISTS == 1`), writes the settlement payload stamped with `created_at_ms` and signed `deltaMicro` into `credit:pending_settlements:${userId}`, adds the user to `credit:dirty_wallets`, and conditionally stamps `credit:step_done:${stepKey}` when `writeStepDone == 1`.
 2. **In `scheduleAfterResponse()`:** Immediately after closing the stream response to the user, the `scheduleAfterResponse()` callback pulls pending records from `credit:pending_settlements:${userId}` and commits them to PostgreSQL in a single idempotent transaction:
    `INSERT INTO credit_ledger_transactions ... ON CONFLICT (operation_id) DO NOTHING`
    deducting the net newly inserted amounts from `users.credit_balance_micro`, and then removes the committed keys from Redis via `HDEL`.
@@ -211,7 +223,7 @@ When a payment or subscription renewal event is received in `src/server/routes/s
 
 In Phase 11, user-facing quota displays were migrated from legacy word-count metrics to the server-authoritative micro-credit architecture:
 
-- **Dashboard (`src/client/routes/dashboard-page.tsx`):** Calls `getCreditBalance()` from `@/client/rpc-client` (`GET /api/rpc/billing/credit-balance`, backed server-side by `getUserCreditBalance(user.id)`) to fetch the authoritative `creditBalanceMicro` as a decimal string converted to `bigint` and displays available credits alongside a percentage progress bar derived from `TIER_LIMITS[tier].creditsDisplay`.
+- **Dashboard (`src/client/routes/dashboard-page.tsx`):** Calls `getCreditBalance()` from `@/client/rpc-client` (`GET /api/rpc/billing/credit-balance`, backed server-side by `getEffectiveUserCreditBalance(user.id)` in `src/server/services/ai-settlement-service.ts`, which reconciles `users.creditBalanceMicro` with unflushed signed `deltaMicro` records in `credit:pending_settlements:${userId}` and clamps `>= 0n`) to fetch the live `creditBalanceMicro` as a decimal string converted to `bigint` and displays available credits alongside a percentage progress bar derived from `TIER_LIMITS[tier].creditsDisplay`.
 - **Account (`src/client/routes/account-page.tsx`):** Fetches the live micro-credit balance via `getCreditBalance()` from `@/client/rpc-client` (`GET /api/rpc/billing/credit-balance`), replacing legacy `getRemainingQuota` word counters with tier breakdown and direct Stripe top-up / upgrade actions.
 
 ## 6. Standard Verification and Acceptance Criteria (Verification & Acceptance Criteria)
@@ -233,7 +245,7 @@ In Phase 11, user-facing quota displays were migrated from legacy word-count met
   - `src/lib/metering/cold-start.ts` — `ensureWalletLoadedFlushFirst`
   - `src/lib/metering/stream-governor.ts` — `StreamGovernor` (`initializeLease`, 500ms Local Hold & Abort)
   - `src/lib/metering/node-gate.ts` — `withMeteredNodeGate` (Higher-Order Metered Node Gate)
-  - `src/server/services/ai-settlement-service.ts` — `flushPendingSettlementsToPostgres`, `getUserCreditBalance`
+  - `src/server/services/ai-settlement-service.ts` — `flushPendingSettlementsToPostgres`, `getUserCreditBalance`, `getEffectiveUserCreditBalance`
   - `src/config/tiers.config.ts` — `creditAllocationMicro` and `creditsDisplay` per tier
   - `src/server/services/billing-service.ts` — `recordCreditTopup`, `executeRedisDualWrite`
   - `src/server/routes/stripe.routes.ts` — Authoritative Stripe webhook handler with dual-write protocol (mounted at `/api/stripe/webhook`)
@@ -246,7 +258,9 @@ In Phase 11, user-facing quota displays were migrated from legacy word-count met
   - `src/test/metering/native-node-gate.test.ts` — Native `(state, ctx)` metered node gate & System 2 dynamic model routing unit tests (10 tests)
   - `src/test/metering/ai-settlement-service.unit.test.ts` — AI settlement service unit tests (21 tests)
   - `src/test/infrastructure/cron-expire-reservations.test.ts` — Cron batch draining tests (10 tests)
-  - `src/test/server/billing-service.test.ts` — Billing service and top-up unit tests (23 tests)
-  - `src/test/api/stripe-webhook.test.ts` — Stripe webhook and dual-write tests (26 tests)
-- **Phase Closure Dossier:** [`docs/records/closures/elixent-execution/phase-04-flush-first-cold-start-and-settlement.md`](../records/closures/elixent-execution/phase-04-flush-first-cold-start-and-settlement.md)
+  - `src/test/metering/wave1-contracts.unit.test.ts` — Model registry, Lua hardening, `withMeteredNodeGate`, and `getEffectiveUserCreditBalance` contract tests
+  - `src/test/ai/ai-wave1-gateway.test.ts` — Multi-provider `resolveLanguageModel`, key cooldown scoping, pre-TTFT stream replay, and acyclic fallback chain tests
+  - `src/test/server/billing-service.test.ts` — Billing service and top-up unit tests
+  - `src/test/api/stripe-webhook.test.ts` — Stripe webhook and dual-write tests
+- **Phase Closure Dossiers:** [`docs/records/closures/elixent-execution/phase-04-flush-first-cold-start-and-settlement.md`](../records/closures/elixent-execution/phase-04-flush-first-cold-start-and-settlement.md), [`docs/records/closures/architectural-stabilization/phase-01-multi-provider-model-registry-ai-gateway-resilience-and-metering-hardening.md`](../records/closures/architectural-stabilization/phase-01-multi-provider-model-registry-ai-gateway-resilience-and-metering-hardening.md)
 

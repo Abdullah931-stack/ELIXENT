@@ -62,16 +62,15 @@ flowchart TD
     $$\text{minRemainingTTL} = \min_{i}(\text{TTL}_i)$$
   - The system throws an `AllKeysExhaustedError` reporting the exact cooldown time remaining until the earliest key unlocks.
 
-### D. Distributed Model Circuit Breaker & 4-Tier Model Cascade
-- If a model encounters consecutive 503 (Service Unavailable) or high-demand errors, the distributed Circuit Breaker trips to `OPEN` in Redis for 10 minutes (`DEFAULT_CIRCUIT_TTL_SECONDS = 600`).
-- Subsequent requests take the Redis Fast-Path to immediately bypass failing models and step through the configured **4-Tier Model Cascade** (`src/config/models.config.json` resolved via `src/lib/ai/client.ts`):
+### D. Distributed Model Circuit Breaker & Dynamic `fallbackModelIds` Cascade
+- If a model encounters consecutive 503 (Service Unavailable) or high-demand errors, the distributed Circuit Breaker (`ai:circuit_breaker:${modelId}`) trips to `OPEN` in Redis for 10 minutes (`DEFAULT_CIRCUIT_TTL_SECONDS = 600`).
+- Subsequent streaming requests bypass open/overloaded models and traverse the acyclic `fallbackModelIds` chain configured on each `STREAMING_GENERATIVE` entry in `src/config/models.config.json` (resolved via `resolveLanguageModel` and `enqueueFallbackModels` in `src/lib/ai/client.ts`):
 
-| Cascade Level | Configuration Key | Model Identifier | Role & Failover Trigger |
-| :--- | :--- | :--- | :--- |
-| **Tier 1 (Primary)** | `[tier]` | `gemini-3.8-flash` | Authoritative default for all user prompts; highest reasoning quality. |
-| **Tier 2 (Fallback)** | `fallback` | `gemini-3.6-flash` | Automated primary failover upon 503, high load, or primary circuit trip. |
-| **Tier 3 (Secondary)** | `secondaryFallback` | `gemini-3.5-flash-lite` | Ultra-fast lightweight model ensuring generation under upstream provider saturation. |
-| **Tier 4 (Tertiary)** | `tertiaryFallback` | `gemini-3.1-flash-lite` | Terminal resilience fallback guaranteeing continuity before absolute exhaustion. |
+| Model Identifier | Role & Execution Mode | Ordered `fallbackModelIds` Failover Chain |
+| :--- | :--- | :--- |
+| **`google/gemini-4-argon`** | Deep Planner (`STREAMING_GENERATIVE`, `V: 100`) | `google/gemini-3.1-pro` → `google/gemini-3.8-flash` |
+| **`google/gemini-3.8-flash`** | Fast Writer (`STREAMING_GENERATIVE`, `V: 120`) | `google/gemini-3.1-pro` |
+| **`google/gemini-3.1-pro`** | Planned Writer (`STREAMING_GENERATIVE`, `V: 95`) | `google/gemini-3.8-flash` |
 
 ### E. Rotatable vs Non-Rotatable Errors (Fail-Fast)
 - **Rotatable Technical Errors:** 401 (Auth), 403 (Quota), 429 (Rate Limit), 500, 502, 503, 504, Transient Connection Resets.
@@ -93,10 +92,10 @@ flowchart TD
   - **Critical Rule:** The system **NEVER** silently resets user edits. All manual edits written by the user are preserved 100% without data loss.
 
 ### C. Server-Authoritative Streaming Settlement & Revocation of Client Financial Authority
-- **Zero Client Financial Authority:** Credit reservation and settlement are strictly encapsulated server-side inside `StreamGovernor` (`src/lib/metering/stream-governor.ts`), `src/lib/metering/lua-scripts.ts`, and `src/server/services/ai-settlement-service.ts` (`flushPendingSettlementsToPostgres`, `getUserCreditBalance`) and cannot be invoked by clients directly.
+- **Zero Client Financial Authority:** Credit reservation and settlement are strictly encapsulated server-side inside `StreamGovernor` (`src/lib/metering/stream-governor.ts`), `withMeteredNodeGate` (`src/lib/metering/node-gate.ts`), `src/lib/metering/lua-scripts.ts`, and `src/server/services/ai-settlement-service.ts` (`flushPendingSettlementsToPostgres`, `getUserCreditBalance`, `getEffectiveUserCreditBalance`) and cannot be invoked by clients directly.
 - **Server Stream Lifecycle Settlement (`/api/agent/stream` in `src/server/routes/agent.routes.ts`):**
-  - **Normal Stream Completion:** The server settles consumed tokens atomically via `StreamGovernor.settle("SETTLED")` / `executeSettleOperation` and flushes pending settlements to PostgreSQL via `flushPendingSettlementsToPostgres`.
-  - **Pre-TTFT Failures & Aborts (`ttftMs === null`):** On startup or pre-output abort, `StreamGovernor.settle("ABORTED")` releases unused reserved credits back to `credit:wallet:${userId}` and records `ABORTED` settlement status.
+  - **Normal Stream Completion:** The server settles consumed tokens atomically via `StreamGovernor.settle("SETTLED")` / `executeSettleOperation` (stamping `credit:step_done:${stepKey}` via `writeStepDone: true` and recording signed `deltaMicro`) and flushes pending settlements to PostgreSQL via `flushPendingSettlementsToPostgres`.
+  - **Pre-TTFT Failures & Aborts (`ttftMs === null` / Node Errors):** On startup, pre-output abort, or node execution error, `executeSettleOperation` releases unused reserved credits back to warm `credit:wallet:${userId}` (recording `ABORTED` status with `deltaMicro: "0"` and `writeStepDone: false` so `credit:step_done:${stepKey}` is not poisoned).
   - **Post-TTFT Failures & Aborts (`ttftMs !== null`):** If tokens have already been delivered across the wire and the connection is aborted or interrupted, the server settles consumed output tokens up to `coveredTokens` and refunds any remaining unconsumed surplus.
 - **Zero-Latency Client Stop:** The client hook (`useAIStream`) executes `abortController.abort()` with 0ms client-side latency, without dispatching any RPC settlement calls.
 
