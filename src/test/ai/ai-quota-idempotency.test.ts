@@ -244,7 +244,6 @@ describe('AI Quota Derivation & Idempotent Settlement State Machine (Elixent Met
                     creditsPer1kInput: 0.25,
                     creditsPer1kCacheRead: null,
                     creditsPer1kOutput: 0.80,
-                    calibrationPriors: null,
                 },
                 1000,
                 BigInt(2_000_000)

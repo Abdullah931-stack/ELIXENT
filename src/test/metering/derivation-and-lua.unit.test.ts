@@ -443,7 +443,6 @@ describe("Mathematical Derivations & Tokenizer Unit Tests", () => {
         creditsPer1kInput: 0.25,
         creditsPer1kCacheRead: null,
         creditsPer1kOutput: 0.80,
-        calibrationPriors: null,
       };
 
       const inputTokens = 500;

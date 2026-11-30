@@ -123,7 +123,6 @@ describe("Wave 1.1 Model Registry & Derivation Contracts", () => {
       creditsPer1kInput: 0.5,
       creditsPer1kCacheRead: null,
       creditsPer1kOutput: 2.0,
-      calibrationPriors: null,
     };
     const streamRes = deriveStreamingGenerativeReservation(
       1000,
