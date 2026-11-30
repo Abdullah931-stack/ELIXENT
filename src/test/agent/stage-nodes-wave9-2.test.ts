@@ -111,6 +111,7 @@ function createHeavyPriorDecision(decisionId: string): DecisionGraphNode {
       },
     ],
     status: "APPROVED_DIRECT",
+    lifecycleStatus: "IN",
     impactTier: "CORE_ARCHITECTURAL",
     isLoadBearing: true,
     provenance: "USER_EXPLICIT_HITL",
@@ -181,6 +182,7 @@ function createMockWorkspaceProvider(
         contentOrVaultRef: `## ${headingSlug}\nBaseline content for ${fileId}.`,
         isVaultRef: false,
         sectionHash: `hash-${fileId}-${headingSlug}`,
+        ownBodyHash: `own-${fileId}-${headingSlug}`.padEnd(32, "0").slice(0, 32),
         fileEtag: "etag-1",
         fileVersion: 1,
       }),
@@ -200,7 +202,11 @@ function createMockWorkspaceProvider(
     ),
     createWorkspaceFile: vi.fn(),
     deleteWorkspaceFile: vi.fn(),
-    readDecisionLedger: vi.fn(async () => ledgerDoc),
+    readDecisionLedger: vi.fn(async () => ({
+      document: ledgerDoc,
+      version: 1,
+      etag: "etag-ledger-1",
+    })),
     writeDecisionLedger: vi.fn(async () => ({ etag: "etag-ledger", version: 2 })),
     ...overrides,
   };
@@ -353,6 +359,7 @@ describe("Canonical 9-Node Cross-Contract & Regression Suite (Native Graph Engin
           relationType: "REOPENS_OR_OVERRIDES",
           confidence: 0.96,
           justification: "Direct user request replaces primary database engine.",
+          is_explicit_user_override_request: true,
         },
       ]);
 

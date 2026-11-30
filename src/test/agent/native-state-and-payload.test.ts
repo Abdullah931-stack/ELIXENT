@@ -217,6 +217,7 @@ describe("1. Native 18-Channel AgentGraphState & applyStateDelta (state.ts / red
       runnerUpOptionKey: null,
       evaluatedAlternatives: [],
       status: "APPROVED_DIRECT" as const,
+      lifecycleStatus: "IN" as const,
       impactTier: "CORE_ARCHITECTURAL" as const,
       isLoadBearing: true,
       dependsOn: [],

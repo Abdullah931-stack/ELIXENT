@@ -74,6 +74,8 @@ const {
   mockExecuteStructuredGeneration,
   mockExecuteToolAgentGeneration,
   mockGetApiKeys,
+  mockEvaluateRelationalLinksBatch,
+  mockActualEvaluateRelationalLinksBatch,
 } = vi.hoisted(() => ({
   checkpointRows: new Map<string, PersistedCheckpointRow>(),
   creditGateControl: {
@@ -85,6 +87,14 @@ const {
   mockExecuteStructuredGeneration: vi.fn(),
   mockExecuteToolAgentGeneration: vi.fn(),
   mockGetApiKeys: vi.fn<() => string[]>(),
+  mockEvaluateRelationalLinksBatch: vi.fn<
+    typeof import("@/lib/jev/client").evaluateRelationalLinksBatch
+  >(),
+  mockActualEvaluateRelationalLinksBatch: {
+    current: null as
+      | null
+      | typeof import("@/lib/jev/client").evaluateRelationalLinksBatch,
+  },
 }));
 
 function extractSqlStringParams(node: unknown, out: string[] = []): string[] {
@@ -148,6 +158,18 @@ vi.mock("@/lib/ai/client", () => ({
 vi.mock("@/lib/ai/key-rotation", () => ({
   getApiKeys: mockGetApiKeys,
 }));
+
+vi.mock("@/lib/jev/client", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/lib/jev/client")>();
+  mockActualEvaluateRelationalLinksBatch.current = actual.evaluateRelationalLinksBatch;
+  mockEvaluateRelationalLinksBatch.mockImplementation(
+    actual.evaluateRelationalLinksBatch,
+  );
+  return {
+    ...actual,
+    evaluateRelationalLinksBatch: mockEvaluateRelationalLinksBatch,
+  };
+});
 
 vi.mock("@/lib/metering/node-gate", async (importOriginal) => {
   const actual = await importOriginal<typeof import("@/lib/metering/node-gate")>();
@@ -224,6 +246,7 @@ function createMockWorkspaceProvider(
             startOffset: 0,
             endOffset: 300,
             contentHash: "a".repeat(64),
+            ownBodyHash: "b".repeat(32),
           },
         ];
       }
@@ -237,6 +260,7 @@ function createMockWorkspaceProvider(
         contentOrVaultRef: `## Architecture Overview\nBaseline content for ${fileId}#${headingSlug}.`,
         isVaultRef: false,
         sectionHash: `hash_${fileId}_${headingSlug}`,
+        ownBodyHash: "c".repeat(32),
         fileEtag: "etag-1",
         fileVersion: 1,
       }),
@@ -282,7 +306,11 @@ function createMockWorkspaceProvider(
       fileId,
       deletedAt: "2026-11-20T00:00:00.000Z",
     })),
-    readDecisionLedger: vi.fn(async () => ledgerDoc),
+    readDecisionLedger: vi.fn(async () => ({
+      document: ledgerDoc,
+      version: 1,
+      etag: "etag-ledger-1",
+    })),
     writeDecisionLedger: vi.fn(async () => ({ etag: "etag-ledger-2", version: 2 })),
   };
 }
@@ -337,6 +365,7 @@ function makePriorCacheNode(
     runnerUpOptionKey: "in_memory",
     evaluatedAlternatives: [],
     status: "APPROVED_DIRECT",
+    lifecycleStatus: "IN",
     impactTier: "CORE_ARCHITECTURAL",
     isLoadBearing: true,
     provenance: "USER_EXPLICIT_HITL",
@@ -477,6 +506,19 @@ describe("Elixent Native Graph Engine — Phase 6 Gap-Closure Suite", () => {
       });
       const { ctx } = createRuntimeContext(provider, { threadId: "th-conflict-override" });
       const runner = createElixentAgentGraph();
+
+      mockEvaluateRelationalLinksBatch.mockImplementationOnce(
+        async (pairs, opts) => {
+          const baseline = await mockActualEvaluateRelationalLinksBatch.current!(
+            pairs,
+            opts,
+          );
+          return baseline.map((item) => ({
+            ...item,
+            is_explicit_user_override_request: true,
+          }));
+        },
+      );
 
       const { yields, finalState } = await collectGraphStream(
         runner,

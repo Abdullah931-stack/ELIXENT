@@ -285,6 +285,7 @@ function createMockWorkspaceProvider(
             startOffset: 0,
             endOffset: 300,
             contentHash: "a".repeat(64),
+            ownBodyHash: "b".repeat(32),
           },
         ];
       }
@@ -298,6 +299,7 @@ function createMockWorkspaceProvider(
         contentOrVaultRef: `## Architecture Overview\nBaseline content for ${fileId}#${headingSlug}.`,
         isVaultRef: false,
         sectionHash: `hash_${fileId}_${headingSlug}`,
+        ownBodyHash: "c".repeat(32),
         fileEtag: "etag-1",
         fileVersion: 1,
       }),
@@ -343,7 +345,11 @@ function createMockWorkspaceProvider(
       fileId,
       deletedAt: "2026-11-20T00:00:00.000Z",
     })),
-    readDecisionLedger: vi.fn(async () => ledgerDoc),
+    readDecisionLedger: vi.fn(async () => ({
+      document: ledgerDoc,
+      version: 1,
+      etag: "etag-ledger-1",
+    })),
     writeDecisionLedger: vi.fn(async () => ({ etag: "etag-ledger-2", version: 2 })),
     ...overrides,
   };

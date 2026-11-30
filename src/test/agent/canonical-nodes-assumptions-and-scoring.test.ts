@@ -32,6 +32,17 @@ import {
 
 const mockExecuteStructuredGeneration = vi.hoisted(() => vi.fn());
 const mockGetApiKeys = vi.hoisted(() => vi.fn<() => string[]>());
+const {
+  mockEvaluateRelationalLinksBatch,
+  mockActualEvaluateRelationalLinksBatch,
+} = vi.hoisted(() => ({
+  mockEvaluateRelationalLinksBatch: vi.fn(),
+  mockActualEvaluateRelationalLinksBatch: {
+    current: null as
+      | null
+      | typeof import("@/lib/jev/client").evaluateRelationalLinksBatch,
+  },
+}));
 
 vi.mock("@/lib/ai/client", () => ({
   executeStructuredGeneration: mockExecuteStructuredGeneration,
@@ -40,6 +51,18 @@ vi.mock("@/lib/ai/client", () => ({
 vi.mock("@/lib/ai/key-rotation", () => ({
   getApiKeys: mockGetApiKeys,
 }));
+
+vi.mock("@/lib/jev/client", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/lib/jev/client")>();
+  mockActualEvaluateRelationalLinksBatch.current = actual.evaluateRelationalLinksBatch;
+  mockEvaluateRelationalLinksBatch.mockImplementation(
+    actual.evaluateRelationalLinksBatch,
+  );
+  return {
+    ...actual,
+    evaluateRelationalLinksBatch: mockEvaluateRelationalLinksBatch,
+  };
+});
 
 function createDecisionNode(
   decisionId: string,
@@ -61,6 +84,7 @@ function createDecisionNode(
       },
     ],
     status: "APPROVED_DIRECT",
+    lifecycleStatus: "IN",
     impactTier: "CORE_ARCHITECTURAL",
     isLoadBearing: true,
     provenance: "USER_EXPLICIT_HITL",
@@ -326,6 +350,19 @@ describe("Node 4: conflict_and_weight_gate_node (Anti-Domino Gate & ATMS Cascade
       },
     });
 
+    mockEvaluateRelationalLinksBatch.mockImplementationOnce(
+      async (pairs, opts) => {
+        const baseline = await mockActualEvaluateRelationalLinksBatch.current!(
+          pairs,
+          opts,
+        );
+        return baseline.map((item) => ({
+          ...item,
+          is_explicit_user_override_request: true,
+        }));
+      },
+    );
+
     const res = await conflictAndWeightGateNode(state, createRuntimeContext());
     const nextState = applyStateDelta(state, res.stateDelta);
 
@@ -368,11 +405,11 @@ describe("Node 4: conflict_and_weight_gate_node (Anti-Domino Gate & ATMS Cascade
     });
 
     const res = await conflictAndWeightGateNode(state, createRuntimeContext());
-    // Evicted from Node 4's updatedLedger delta AND preserved across real applyStateDelta
-    expect(res.stateDelta.master_ledger?.dec_periph_fmt).toBeUndefined();
+    // Non-destructive Mark-Stale in Node 4's updatedLedger delta AND preserved across real applyStateDelta
+    expect(res.stateDelta.master_ledger?.dec_periph_fmt?.lifecycleStatus).toBe("STALE");
     expect(res.stateDelta.replaceMasterLedger).toBe(true);
     const nextState = applyStateDelta(state, res.stateDelta);
-    expect(nextState.master_ledger.dec_periph_fmt).toBeUndefined();
+    expect(nextState.master_ledger.dec_periph_fmt?.lifecycleStatus).toBe("STALE");
     expect(nextState.invalidation_map.dec_periph_fmt).toEqual([
       { fileId: "doc-style", headingSlug: "formatting" },
     ]);

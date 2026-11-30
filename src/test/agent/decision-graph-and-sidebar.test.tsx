@@ -141,6 +141,7 @@ function buildNode(
       },
     ],
     status: overrides.status ?? "APPROVED_DIRECT",
+    lifecycleStatus: overrides.lifecycleStatus ?? "IN",
     impactTier: overrides.impactTier ?? "CORE_ARCHITECTURAL",
     isLoadBearing: overrides.isLoadBearing ?? true,
     dependsOn: overrides.dependsOn ?? [],

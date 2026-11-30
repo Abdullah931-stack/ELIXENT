@@ -107,6 +107,7 @@ const SAMPLE_DECISION_NODE: ATMSDecisionNode = {
         { fileId: "file-arch-1", headingSlug: "storage-layer" },
     ],
     status: "APPROVED_DIRECT",
+    lifecycleStatus: "IN",
     impactTier: "CORE_ARCHITECTURAL",
     isLoadBearing: true,
     conceptTags: ["database", "consistency"],
@@ -177,8 +178,16 @@ describe("Phase 11 — Wave 11.1 UI Components & Orchestration Suite", () => {
                 expect(onSubmit).toHaveBeenCalledTimes(1);
                 expect(onSubmit).toHaveBeenCalledWith({
                     answers: [
-                        { questionId: "q_storage_engine", selectedOptionKey: "opt_postgres" },
-                        { questionId: "q_sync_protocol", selectedOptionKey: "opt_diff3" },
+                        {
+                            questionId: "q_storage_engine",
+                            selectedOptionKey: "opt_postgres",
+                            overrideReason: "REQUIREMENT_PIVOT",
+                        },
+                        {
+                            questionId: "q_sync_protocol",
+                            selectedOptionKey: "opt_diff3",
+                            overrideReason: "REQUIREMENT_PIVOT",
+                        },
                     ],
                 });
             });
@@ -220,6 +229,7 @@ describe("Phase 11 — Wave 11.1 UI Components & Orchestration Suite", () => {
                             questionId: "q_storage_engine",
                             selectedOptionKey: "opt_postgres",
                             customNotes: "Must support connection pooling via PgBouncer.",
+                            overrideReason: "REQUIREMENT_PIVOT",
                         },
                     ],
                 });
@@ -260,7 +270,11 @@ describe("Phase 11 — Wave 11.1 UI Components & Orchestration Suite", () => {
             await waitFor(() => {
                 expect(onSubmit).toHaveBeenCalledWith({
                     answers: [
-                        { questionId: "q_storage_engine", selectedOptionKey: "opt_sqlite" },
+                        {
+                            questionId: "q_storage_engine",
+                            selectedOptionKey: "opt_sqlite",
+                            overrideReason: "REQUIREMENT_PIVOT",
+                        },
                     ],
                 });
             });
@@ -1073,6 +1087,7 @@ describe("Phase 11 — Wave 11.1 UI Components & Orchestration Suite", () => {
                             questionId: "q_storage_engine",
                             selectedOptionKey: "opt_postgres",
                             customNotes: "x".repeat(505),
+                            overrideReason: "REQUIREMENT_PIVOT",
                         },
                     ],
                 });
@@ -1103,6 +1118,7 @@ describe("Phase 11 — Wave 11.1 UI Components & Orchestration Suite", () => {
                         {
                             questionId: "q_storage_engine",
                             selectedOptionKey: "opt_postgres",
+                            overrideReason: "REQUIREMENT_PIVOT",
                         },
                     ],
                 });
@@ -1624,7 +1640,13 @@ describe("Phase 11 — Wave 11.1 UI Components & Orchestration Suite", () => {
 
             await act(async () => {
                 await result.current.resumeAgentInterrupt({
-                    answers: [{ questionId: "q_storage_engine", selectedOptionKey: "opt_postgres" }],
+                    answers: [
+                        {
+                            questionId: "q_storage_engine",
+                            selectedOptionKey: "opt_postgres",
+                            overrideReason: "REQUIREMENT_PIVOT",
+                        },
+                    ],
                 });
             });
 

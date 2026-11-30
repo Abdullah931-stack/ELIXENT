@@ -444,6 +444,7 @@ import {
   CrossWorkspaceAccessForbiddenError,
   DecisionLedgerConflictError,
   EncryptedPayloadMissingError,
+  VaultAIAccessDeniedError,
   WorkspaceFileAccessDeniedError,
 } from "@/core/workspace/provider";
 import { runWithEphemeralVaultScope } from "@/lib/vault/ephemeral-memory-map";
@@ -1008,10 +1009,11 @@ describe("Multi-Workspace Isolation, ZK Governance & ZIP Export", () => {
       expect(res.fileId).toBe(FILE_ALPHA);
       expect(res.headingSlug).toBe("overview");
       expect(res.sectionHash).toBe(expectedHash);
+      expect(res.ownBodyHash).toMatch(/^[a-f0-9]{32}$/);
       expect(res.fileEtag).toBe("etag-alpha-1");
       expect(res.fileVersion).toBe(3);
 
-      // Encrypted document keeps sectionHash over plaintext while redacting contentOrVaultRef
+      // Encrypted document keeps sectionHash & ownBodyHash over plaintext while redacting contentOrVaultRef
       const encId = randomUUID();
       const plainBody = "# Secret\nTop secret body.";
       sharedStore.files.push({
@@ -1044,6 +1046,9 @@ describe("Multi-Workspace Isolation, ZK Governance & ZIP Export", () => {
         expect(encRes.fileVersion).toBe(9);
         expect(encRes.sectionHash).toBe(
           createHash("sha256").update(plainBody).digest("hex")
+        );
+        expect(encRes.ownBodyHash).toBe(
+          createHash("sha256").update("Top secret body.").digest("hex").slice(0, 32)
         );
       });
     });
@@ -1082,56 +1087,148 @@ describe("Multi-Workspace Isolation, ZK Governance & ZIP Export", () => {
       ]);
     });
 
-    it("readDecisionLedger, writeDecisionLedger (409 OCC), and deleteWorkspaceFile (403 on decision_ledger)", async () => {
+    it("readDecisionLedger, writeDecisionLedger (compact v2.1.0, SQL 409 OCC, 23505, encrypted guard), and deleteWorkspaceFile (403 on decision_ledger)", async () => {
       const provider = new CloudPostgresWorkspaceProvider({
         userId: USER_A,
         workspaceId: WS_ALPHA,
         db: inMemoryDb,
       });
 
-      // Default initialization when absent
+      // Default initialization when absent returns DecisionLedgerReadResult with version 0 & empty etag
       const initial = await provider.readDecisionLedger();
-      expect(initial.schemaVersion).toBe("2.0");
-      expect(initial.workspaceId).toBe(WS_ALPHA);
-      expect(initial.decisions).toEqual({});
+      expect(initial.version).toBe(0);
+      expect(initial.etag).toBe("");
+      expect(initial.document.schemaVersion).toBe("2.1.0");
+      expect(initial.document.workspaceId).toBe(WS_ALPHA);
+      expect(initial.document.nodes).toEqual({});
+      expect("decisions" in initial.document).toBe(false);
 
       // Rejects expectedVersion > 0 when ledger does not yet exist
       await expect(
-        provider.writeDecisionLedger(initial, { expectedVersion: 1 })
+        provider.writeDecisionLedger(initial.document, { expectedVersion: 1 })
       ).rejects.toThrow(DecisionLedgerConflictError);
 
-      // Initial write succeeds at version 1
+      // Initial write succeeds at version 1 with compact v2.1.0 serialization (zero decisions mirror)
+      const adrNode = {
+        decisionId: "ADR-01",
+        topicSlug: "primary_db",
+        questionPrompt: "Select primary DB",
+        conceptTags: ["data_modeling"],
+        selectedOptionKey: "postgres",
+        selectionRationale: "ACID relational guarantees",
+        runnerUpOptionKey: "sqlite",
+        evaluatedAlternatives: [],
+        status: "APPROVED_DIRECT" as const,
+        lifecycleStatus: "IN" as const,
+        impactTier: "CORE_ARCHITECTURAL" as const,
+        isLoadBearing: true,
+        dependsOn: [],
+        dependedBy: [],
+        affectedSections: [],
+      };
       const w1 = await provider.writeDecisionLedger({
-        schemaVersion: "2.0",
+        schemaVersion: "2.1.0",
         workspaceId: WS_ALPHA,
         updatedAt: new Date().toISOString(),
-        decisions: { "ADR-01": { status: "accepted" } },
+        taxonomy: null,
+        nodes: { "ADR-01": adrNode },
+        edges: [],
+        nogoods: [],
       });
       expect(w1.version).toBe(1);
 
+      const ledgerRow = sharedStore.files.find(
+        (f) => f.workspaceId === WS_ALPHA && f.artifactRole === "decision_ledger"
+      )!;
+      const persistedRaw = String(ledgerRow.content);
+      expect(persistedRaw).not.toContain("\n");
+      const persistedJson = JSON.parse(persistedRaw) as Record<string, unknown>;
+      expect(persistedJson.schemaVersion).toBe("2.1.0");
+      expect("decisions" in persistedJson).toBe(false);
+
       const readBack = await provider.readDecisionLedger();
-      expect(readBack.decisions["ADR-01"]).toEqual({ status: "accepted" });
+      expect(readBack.version).toBe(1);
+      expect(readBack.etag).toBe(w1.etag);
+      expect(readBack.document.nodes["ADR-01"]?.selectedOptionKey).toBe("postgres");
 
       // Stale version or stale etag triggers 409 DecisionLedgerConflictError
       await expect(
-        provider.writeDecisionLedger(readBack, { expectedVersion: 99 })
+        provider.writeDecisionLedger(readBack.document, { expectedVersion: 99 })
       ).rejects.toThrow(DecisionLedgerConflictError);
 
       await expect(
-        provider.writeDecisionLedger(readBack, { expectedEtag: "wrong-etag" })
+        provider.writeDecisionLedger(readBack.document, { expectedEtag: "wrong-etag" })
+      ).rejects.toThrow(DecisionLedgerConflictError);
+
+      // Concurrent DB update race (0 rows returned from SQL OCC WHERE ... version = expectedVersion) -> 409
+      const racingUpdateDb = {
+        ...inMemoryDb,
+        update: () => ({
+          set: () => ({
+            where: () => ({
+              returning: async () => [],
+            }),
+          }),
+        }),
+      };
+      const racingProvider = new CloudPostgresWorkspaceProvider({
+        userId: USER_A,
+        workspaceId: WS_ALPHA,
+        db: racingUpdateDb as unknown as typeof inMemoryDb,
+      });
+      await expect(
+        racingProvider.writeDecisionLedger(readBack.document, {
+          expectedVersion: 1,
+          expectedEtag: w1.etag,
+        })
       ).rejects.toThrow(DecisionLedgerConflictError);
 
       // Matching OCC succeeds and increments version
       const w2 = await provider.writeDecisionLedger(
-        { ...readBack, decisions: { "ADR-01": { status: "superseded" } } },
+        {
+          ...readBack.document,
+          nodes: {
+            "ADR-01": { ...adrNode, lifecycleStatus: "SUPERSEDED" },
+          },
+        },
         { expectedVersion: 1, expectedEtag: w1.etag }
       );
       expect(w2.version).toBe(2);
 
+      // Concurrent initial insert throwing PostgreSQL 23505 maps to DecisionLedgerConflictError
+      const racingInsertDb = {
+        select: () => ({
+          from: () => ({
+            where: async () => [],
+          }),
+        }),
+        query: inMemoryDb.query,
+        insert: () => ({
+          values: async () => {
+            throw Object.assign(new Error("unique_violation"), { code: "23505" });
+          },
+        }),
+      };
+      const insertRaceProvider = new CloudPostgresWorkspaceProvider({
+        userId: USER_A,
+        workspaceId: WS_ALPHA,
+        db: racingInsertDb as unknown as typeof inMemoryDb,
+      });
+      await expect(
+        insertRaceProvider.writeDecisionLedger(initial.document)
+      ).rejects.toThrow(DecisionLedgerConflictError);
+
+      // Fail-closed encrypted workspace guard on writeDecisionLedger
+      const encryptedProvider = new CloudPostgresWorkspaceProvider({
+        userId: USER_A,
+        workspaceId: WS_ENCRYPTED,
+        db: inMemoryDb,
+      });
+      await expect(
+        encryptedProvider.writeDecisionLedger(initial.document)
+      ).rejects.toThrow(VaultAIAccessDeniedError);
+
       // Deleting canonical decision_ledger is forbidden with 403
-      const ledgerRow = sharedStore.files.find(
-        (f) => f.workspaceId === WS_ALPHA && f.artifactRole === "decision_ledger"
-      )!;
       await expect(
         provider.deleteWorkspaceFile({ fileId: String(ledgerRow.id) })
       ).rejects.toMatchObject({
@@ -1147,7 +1244,7 @@ describe("Multi-Workspace Isolation, ZK Governance & ZIP Export", () => {
       ).not.toBeNull();
     });
 
-    it("readDecisionLedger fails closed with EncryptedPayloadMissingError when encrypted ledger lacks plaintext", async () => {
+    it("readDecisionLedger checks allowAIOnEncryptedFiles before encrypted payload lookup and fails closed with EncryptedPayloadMissingError when allowed but missing", async () => {
       sharedStore.files.push({
         id: randomUUID(),
         userId: USER_A,
@@ -1171,6 +1268,22 @@ describe("Multi-Workspace Isolation, ZK Governance & ZIP Export", () => {
 
       await expect(provider.readDecisionLedger()).rejects.toThrow(
         EncryptedPayloadMissingError
+      );
+
+      // When userVaultProfiles disables AI on encrypted files, throws VaultAIAccessDeniedError before EncryptedPayloadMissingError
+      const existingProfile = sharedStore.userVaultProfiles.find(
+        (p) => p.userId === USER_A
+      );
+      if (existingProfile) {
+        existingProfile.allowAIOnEncryptedFiles = false;
+      } else {
+        sharedStore.userVaultProfiles.push({
+          userId: USER_A,
+          allowAIOnEncryptedFiles: false,
+        });
+      }
+      await expect(provider.readDecisionLedger()).rejects.toThrow(
+        VaultAIAccessDeniedError
       );
     });
 

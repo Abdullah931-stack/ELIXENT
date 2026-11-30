@@ -43,11 +43,17 @@ import {
   AssumptionItemSchema,
   AssumptionExtractionBatchSchema,
   SectionTargetSchema,
+  NeutralOptionSchema,
   CanonicalOptionSchema,
   RelationalLinkTypeEnum,
+  RelationalLinkPairInputSchema,
+  RelationalAdjudicationItemSchema,
   RelationalAdjudicationBatchSchema,
+  ClarificationQuestionItemSchema,
   QuestionQueueSchema,
   ClarificationResponseSchema,
+  ScopedSemanticNogoodSchema,
+  SearchEvidenceItemSchema,
   SearchReportSchema,
 } from "@/core/agent/schemas/decision-schemas";
 
@@ -771,12 +777,20 @@ describe("Universal Concept Taxonomy & Dynamic Zod Schemas", () => {
           })
         ).toThrow(z.ZodError);
 
-        // Question queue with > 5 questions rejected
-        const sixQuestions = Array.from({ length: 6 }, (_, i) => ({
+        // Question queue accepts up to 12 questions (6 and 12 succeed), rejects 0 and 13
+        const twelveQuestions = Array.from({ length: 12 }, (_, i) => ({
           ...validQuestionQueue.questions[0],
           questionId: `q_${i}`,
         }));
-        expect(() => QuestionQueueSchema.parse({ questions: sixQuestions })).toThrow(z.ZodError);
+        expect(QuestionQueueSchema.parse({ questions: twelveQuestions.slice(0, 6) }).questions).toHaveLength(6);
+        expect(QuestionQueueSchema.parse({ questions: twelveQuestions }).questions).toHaveLength(12);
+
+        const thirteenQuestions = Array.from({ length: 13 }, (_, i) => ({
+          ...validQuestionQueue.questions[0],
+          questionId: `q_${i}`,
+        }));
+        expect(() => QuestionQueueSchema.parse({ questions: [] })).toThrow(z.ZodError);
+        expect(() => QuestionQueueSchema.parse({ questions: thirteenQuestions })).toThrow(z.ZodError);
 
         const validResponse = {
           answers: [
@@ -789,9 +803,199 @@ describe("Universal Concept Taxonomy & Dynamic Zod Schemas", () => {
         };
         const parsedResp = ClarificationResponseSchema.parse(validResponse);
         expect(parsedResp.answers[0].selectedOptionKey).toBe("tag_purge");
+        expect(parsedResp.answers[0].overrideReason).toBe("REQUIREMENT_PIVOT");
+
+        const explicitErrorOverride = ClarificationResponseSchema.parse({
+          answers: [
+            {
+              questionId: "q_02",
+              selectedOptionKey: "ttl_only",
+              overrideReason: "MODEL_ASSESSMENT_ERROR",
+            },
+          ],
+        });
+        expect(explicitErrorOverride.answers[0].overrideReason).toBe("MODEL_ASSESSMENT_ERROR");
+        expect(() =>
+          ClarificationResponseSchema.parse({
+            answers: [{ questionId: "q_03", selectedOptionKey: "ttl_only", overrideReason: "UNKNOWN" }],
+          })
+        ).toThrow(z.ZodError);
       });
 
-      it("should validate SearchEvidenceItemSchema and SearchReportSchema", () => {
+      it("should validate NeutralOptionSchema pre-adjudication invariants", () => {
+        const validNeutral = {
+          optionKey: "postgres_jsonb",
+          neutralSummary: "Store documents using PostgreSQL JSONB columns",
+          technicalConstraints: ["Requires GIN indexing for nested tag queries"],
+        };
+        expect(NeutralOptionSchema.parse(validNeutral)).toEqual(validNeutral);
+
+        expect(() =>
+          NeutralOptionSchema.parse({ ...validNeutral, neutralSummary: "tiny" })
+        ).toThrow(z.ZodError);
+        expect(() =>
+          NeutralOptionSchema.parse({ ...validNeutral, technicalConstraints: [] })
+        ).toThrow(z.ZodError);
+        expect(() =>
+          NeutralOptionSchema.parse({
+            ...validNeutral,
+            technicalConstraints: ["c1", "c2", "c3", "c4", "c5"],
+          })
+        ).toThrow(z.ZodError);
+      });
+
+      it("should validate ClarificationQuestionItemSchema guarded HITL and override metadata", () => {
+        const baseQuestion = {
+          questionId: "q_hitl_1",
+          topicSlug: "storage_engine",
+          questionPrompt: "Select persistence model",
+          options: [
+            { optionKey: "opt_a", neutralSummary: "Option A" },
+            { optionKey: "opt_b", neutralSummary: "Option B" },
+            { optionKey: "opt_c", neutralSummary: "Option C" },
+          ],
+          primaryOptionKeys: ["opt_a", "opt_b"],
+          collapsedOptionKeys: ["opt_c"],
+          candidateBadgeOptionKeys: ["opt_a"],
+          conflictingAssumptionIds: ["asmp_01"],
+          isOverridePrompt: true,
+        };
+
+        const parsed = ClarificationQuestionItemSchema.parse(baseQuestion);
+        expect(parsed.primaryOptionKeys).toEqual(["opt_a", "opt_b"]);
+        expect(parsed.isOverridePrompt).toBe(true);
+
+        const invalidVariants: Array<[string, Record<string, unknown>]> = [
+          ["primaryOptionKeys < 2", { ...baseQuestion, primaryOptionKeys: ["opt_a"] }],
+          ["primaryOptionKeys > 4", { ...baseQuestion, primaryOptionKeys: ["a", "b", "c", "d", "e"] }],
+          ["collapsedOptionKeys > 2", { ...baseQuestion, collapsedOptionKeys: ["a", "b", "c"] }],
+          ["candidateBadgeOptionKeys > 1", { ...baseQuestion, candidateBadgeOptionKeys: ["a", "b"] }],
+        ];
+        for (const [_label, variant] of invalidVariants) {
+          expect(() => ClarificationQuestionItemSchema.parse(variant)).toThrow(z.ZodError);
+        }
+      });
+
+      it("should validate RelationalLinkPairInputSchema and RelationalAdjudicationItemSchema extensions", () => {
+        const pair = RelationalLinkPairInputSchema.parse({
+          assumptionId: "asmp_1",
+          candidateDecisionId: "dec_1",
+          assumptionStatement: "Use local-first IndexedDB",
+          candidatePrompt: "Offline store",
+          candidateSelectedOption: "indexeddb",
+          candidateSelectionRationale: "Enables zero-latency offline edits",
+          candidateEvaluatedAlternatives: [
+            { optionKey: "indexeddb", neutralSummary: "Browser IDB", normalizedProbability: 0.85 },
+          ],
+          candidateAffectedSections: [{ fileId: "f1", headingSlug: "sync" }],
+        });
+        expect(pair.sharedConceptTags).toEqual([]);
+        expect(pair.candidateAffectedSections).toHaveLength(1);
+
+        expect(() =>
+          RelationalLinkPairInputSchema.parse({
+            ...pair,
+            candidateSelectionRationale: "x".repeat(301),
+          })
+        ).toThrow(z.ZodError);
+
+        const adjudication = RelationalAdjudicationItemSchema.parse({
+          assumptionId: "asmp_1",
+          targetDecisionId: "dec_1",
+          relationType: "REOPENS_OR_OVERRIDES",
+          confidence: 0.91,
+          justification: "Direct user override instruction",
+          edgeStrength: "HARD_PREREQUISITE",
+          is_explicit_user_override_request: true,
+        });
+        expect(adjudication.edgeStrength).toBe("HARD_PREREQUISITE");
+        expect(adjudication.is_explicit_user_override_request).toBe(true);
+      });
+
+      it("should enforce ScopedSemanticNogoodSchema arity, distinctness, confidence floor, and bridge resolution invariants", () => {
+        const baseNogood = {
+          nogoodId: "ng_01",
+          conflictingAssignments: [
+            { decisionId: "dec_1", optionKey: "stateless_edge" },
+            { decisionId: "dec_2", optionKey: "in_memory_sticky_session" },
+          ],
+          conflictPrinciple: "Stateless edge workers cannot rely on in-memory sticky sessions",
+          status: "ACTIVE" as const,
+          source: "VERIFIED_RELATIONAL_CONFLICT" as const,
+          confidence: 0.9,
+          rationale: "Incompatible runtime topology",
+          createdAt: "2026-11-29T00:00:00Z",
+        };
+
+        // Valid 2-participant & 3-participant nogoods
+        expect(ScopedSemanticNogoodSchema.parse(baseNogood).conceptTags).toEqual([]);
+        expect(
+          ScopedSemanticNogoodSchema.parse({
+            ...baseNogood,
+            conflictingAssignments: [
+              ...baseNogood.conflictingAssignments,
+              { decisionId: "dec_3", optionKey: "no_shared_cache" },
+            ],
+          }).conflictingAssignments
+        ).toHaveLength(3);
+
+        // USER_EXPLICIT_HITL allows confidence < 0.90; RESOLVED_BY_BRIDGE succeeds with resolvedByDecisionId
+        expect(
+          ScopedSemanticNogoodSchema.parse({
+            ...baseNogood,
+            source: "USER_EXPLICIT_HITL",
+            confidence: 0.65,
+            status: "RESOLVED_BY_BRIDGE",
+            resolvedByDecisionId: "dec_bridge_1",
+          }).resolvedByDecisionId
+        ).toBe("dec_bridge_1");
+
+        const invalidNogoods: Array<[string, Record<string, unknown>]> = [
+          [
+            "fewer than 2 participants",
+            { ...baseNogood, conflictingAssignments: [{ decisionId: "dec_1", optionKey: "a" }] },
+          ],
+          [
+            "more than 3 participants",
+            {
+              ...baseNogood,
+              conflictingAssignments: [
+                { decisionId: "dec_1", optionKey: "a" },
+                { decisionId: "dec_2", optionKey: "b" },
+                { decisionId: "dec_3", optionKey: "c" },
+                { decisionId: "dec_4", optionKey: "d" },
+              ],
+            },
+          ],
+          [
+            "duplicate decisionId",
+            {
+              ...baseNogood,
+              conflictingAssignments: [
+                { decisionId: "dec_1", optionKey: "a" },
+                { decisionId: "dec_1", optionKey: "b" },
+              ],
+            },
+          ],
+          [
+            "VERIFIED_RELATIONAL_CONFLICT below 0.90 floor",
+            { ...baseNogood, source: "VERIFIED_RELATIONAL_CONFLICT", confidence: 0.899 },
+          ],
+          [
+            "RESOLVED_BY_BRIDGE without resolvedByDecisionId",
+            { ...baseNogood, status: "RESOLVED_BY_BRIDGE" },
+          ],
+          [
+            "RESOLVED_BY_BRIDGE with whitespace resolvedByDecisionId",
+            { ...baseNogood, status: "RESOLVED_BY_BRIDGE", resolvedByDecisionId: "   " },
+          ],
+        ];
+        for (const [_reason, invalid] of invalidNogoods) {
+          expect(() => ScopedSemanticNogoodSchema.parse(invalid)).toThrow(z.ZodError);
+        }
+      });
+
+      it("should validate SearchEvidenceItemSchema ownBodyHash, evidenceKind, and SearchReportSchema", () => {
         const validReport = {
           evidenceItems: [
             {
@@ -800,6 +1004,8 @@ describe("Universal Concept Taxonomy & Dynamic Zod Schemas", () => {
               breadcrumb: ["Architecture", "Storage", "Caching"],
               textExcerpt: "Redis cluster used for session cache.",
               vaultRef: "vault_01",
+              ownBodyHash: "a1b2c3d4e5f60718293a4b5c6d7e8f90",
+              evidenceKind: "section_body" as const,
             },
           ],
           inspectedPaths: ["/docs/arch.md"],
@@ -808,7 +1014,24 @@ describe("Universal Concept Taxonomy & Dynamic Zod Schemas", () => {
 
         const parsed = SearchReportSchema.parse(validReport);
         expect(parsed.evidenceItems.length).toBe(1);
+        expect(parsed.evidenceItems[0].ownBodyHash).toBe("a1b2c3d4e5f60718293a4b5c6d7e8f90");
+        expect(parsed.evidenceItems[0].evidenceKind).toBe("section_body");
         expect(parsed.inspectedPaths[0]).toBe("/docs/arch.md");
+
+        for (const kind of ["section_body", "lexical_match", "heading_stub"] as const) {
+          expect(
+            SearchEvidenceItemSchema.parse({
+              ...validReport.evidenceItems[0],
+              evidenceKind: kind,
+            }).evidenceKind
+          ).toBe(kind);
+        }
+        expect(() =>
+          SearchEvidenceItemSchema.parse({
+            ...validReport.evidenceItems[0],
+            evidenceKind: "unknown_kind",
+          })
+        ).toThrow(z.ZodError);
       });
     });
   });

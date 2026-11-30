@@ -4,6 +4,7 @@ import {
   extractSectionBySlug,
   generateHeadingSlug,
   computeSectionHash,
+  OWN_BODY_HASH_HEX_LENGTH,
   type ExtractedSection,
 } from '@/core/ast/heading-slicer';
 
@@ -572,6 +573,171 @@ describe('Fence-Aware AST Heading Slicer (heading-slicer.ts)', () => {
 
       const h2Slice = mixed.slice(headings[1].startOffset, headings[1].endOffset);
       expect(h2Slice).toBe('# H2\nBody');
+    });
+  });
+
+  // ==========================================================================
+  // 10. Direct Body-Only Hashing (ownBodyHash, REQ-DRIFT-01)
+  // ==========================================================================
+  describe('Direct Body-Only Hashing (ownBodyHash)', () => {
+    it('emits 32-char lowercase hex ownBodyHash while preserving 64-char full-subtree contentHash', () => {
+      const md = [
+        '# Parent Section',
+        'Direct parent body line 1.',
+        'Direct parent body line 2.',
+        '## Child Section',
+        'Child body line.',
+      ].join('\n');
+
+      const headings = parseMarkdownHeadingTree(md);
+      expect(headings).toHaveLength(2);
+
+      const parent = headings[0];
+      const child = headings[1];
+
+      expect(parent.ownBodyHash).toHaveLength(OWN_BODY_HASH_HEX_LENGTH);
+      expect(parent.ownBodyHash).toMatch(/^[a-f0-9]{32}$/);
+      expect(parent.contentHash).toMatch(/^[a-f0-9]{64}$/);
+      expect(parent.ownBodyHash).toBe(
+        computeSectionHash('Direct parent body line 1.\nDirect parent body line 2.').slice(0, 32)
+      );
+      expect(parent.contentHash).toBe(computeSectionHash(md));
+
+      expect(child.ownBodyHash).toMatch(/^[a-f0-9]{32}$/);
+      expect(child.ownBodyHash).toBe(computeSectionHash('Child body line.').slice(0, 32));
+      expect(extractSectionBySlug(md, 'parent-section')?.heading.ownBodyHash).toBe(
+        parent.ownBodyHash
+      );
+    });
+
+    it('keeps parent H1/H2 ownBodyHash invariant under nested H3/H4 edits while contentHash changes', () => {
+      const buildDoc = (h3Body: string, h4Body: string): string =>
+        [
+          '# Architecture',
+          'Top-level architecture invariant.',
+          '## Storage Layer',
+          'Direct storage layer contract.',
+          '### Persistence Engine',
+          h3Body,
+          '#### Write Path',
+          h4Body,
+          '# Next Top Section',
+          'Independent tail.',
+        ].join('\n');
+
+      const before = parseMarkdownHeadingTree(buildDoc('Initial H3 prose.', 'Initial H4 prose.'));
+      const after = parseMarkdownHeadingTree(buildDoc('Updated H3 prose!', 'Updated H4 prose!'));
+
+      expect(after).toHaveLength(before.length);
+
+      // H1 and H2 direct bodies were untouched -> ownBodyHash stays bit-identical
+      expect(after[0].ownBodyHash).toBe(before[0].ownBodyHash);
+      expect(after[1].ownBodyHash).toBe(before[1].ownBodyHash);
+
+      // H1 and H2 full subtrees include H3/H4 -> contentHash MUST change for Diff3
+      expect(after[0].contentHash).not.toBe(before[0].contentHash);
+      expect(after[1].contentHash).not.toBe(before[1].contentHash);
+
+      // Edited H3 and H4 sections mutate both ownBodyHash and contentHash
+      expect(after[2].ownBodyHash).not.toBe(before[2].ownBodyHash);
+      expect(after[2].contentHash).not.toBe(before[2].contentHash);
+      expect(after[3].ownBodyHash).not.toBe(before[3].ownBodyHash);
+      expect(after[3].contentHash).not.toBe(before[3].contentHash);
+
+      // Unrelated sibling H1 stays untouched in both hashes
+      expect(after[4].ownBodyHash).toBe(before[4].ownBodyHash);
+      expect(after[4].contentHash).toBe(before[4].contentHash);
+    });
+
+    it('stops direct body before first subsequent heading of any level (deeper, equal, or shallower)', () => {
+      const md = [
+        '# H1 Root',
+        'H1 direct line.',
+        '## H2 Child',
+        'H2 direct line.',
+        '## H2 Sibling',
+        'H2 sibling line.',
+        '### H3 Grandchild',
+        'H3 direct line.',
+        '# H1 Second',
+        'H1 second line.',
+      ].join('\n');
+
+      const headings = parseMarkdownHeadingTree(md);
+      expect(headings.map(h => h.ownBodyHash)).toEqual([
+        computeSectionHash('H1 direct line.').slice(0, 32),
+        computeSectionHash('H2 direct line.').slice(0, 32),
+        computeSectionHash('H2 sibling line.').slice(0, 32),
+        computeSectionHash('H3 direct line.').slice(0, 32),
+        computeSectionHash('H1 second line.').slice(0, 32),
+      ]);
+    });
+
+    it('computes empty-string hash prefix when heading has no direct body before child or EOF', () => {
+      const md = [
+        '# Parent Without Direct Body',
+        '## Immediate Child',
+        'Child text.',
+        '# Trailing Empty Heading',
+      ].join('\n');
+
+      const headings = parseMarkdownHeadingTree(md);
+      const emptyHashPrefix = computeSectionHash('').slice(0, 32);
+
+      expect(headings).toHaveLength(3);
+      expect(headings[0].ownBodyHash).toBe(emptyHashPrefix);
+      expect(headings[1].ownBodyHash).toBe(computeSectionHash('Child text.').slice(0, 32));
+      expect(headings[2].ownBodyHash).toBe(emptyHashPrefix);
+    });
+
+    it('ignores # lines inside fenced code blocks and YAML frontmatter when computing ownBodyHash', () => {
+      const md = [
+        '---',
+        'title: # Frontmatter comment',
+        '---',
+        '# Config Section',
+        'Intro text.',
+        '```bash',
+        '# Not a subheading',
+        '## Also inside fence',
+        '```',
+        '~~~markdown',
+        '### Tilde fence heading',
+        '~~~',
+        'Trailing direct body line.',
+        '## Real Next Heading',
+        'Next body.',
+      ].join('\n');
+
+      const expectedDirectBody = [
+        'Intro text.',
+        '```bash',
+        '# Not a subheading',
+        '## Also inside fence',
+        '```',
+        '~~~markdown',
+        '### Tilde fence heading',
+        '~~~',
+        'Trailing direct body line.',
+      ].join('\n');
+
+      const headings = parseMarkdownHeadingTree(md);
+      expect(headings).toHaveLength(2);
+      expect(headings[0].ownBodyHash).toBe(computeSectionHash(expectedDirectBody).slice(0, 32));
+    });
+
+    it.each([
+      ['CRLF line breaks', '# Title\r\nDirect caf\u00e9\r\nLine 2\r\n## Sub\r\nSub'],
+      ['CR line breaks', '# Title\rDirect caf\u00e9\rLine 2\r## Sub\rSub'],
+      ['NFD Unicode', '# Title\nDirect cafe\u0301\nLine 2\n## Sub\nSub'],
+      ['Null-byte stripped', '# Title\nDirect\0 caf\u00e9\nLi\0ne 2\n## Sub\nSub'],
+    ])('normalizes direct body identically across %s', (_label, variantMd) => {
+      const canonicalMd = '# Title\nDirect caf\u00e9\nLine 2\n## Sub\nSub';
+      const canonical = parseMarkdownHeadingTree(canonicalMd);
+      const variant = parseMarkdownHeadingTree(variantMd);
+
+      expect(variant[0].ownBodyHash).toBe(canonical[0].ownBodyHash);
+      expect(variant[1].ownBodyHash).toBe(canonical[1].ownBodyHash);
     });
   });
 });

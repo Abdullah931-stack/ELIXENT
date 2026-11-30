@@ -17,9 +17,14 @@ import {
   zeroOutEphemeralVaultMemory,
   getActiveEphemeralVaultPlaintexts,
   hasActiveVaultPlaintextInMemory,
+  redactVaultPlaintextsForState,
   EphemeralVaultScopeError,
   EphemeralVaultResolutionError,
 } from "@/lib/vault/ephemeral-memory-map";
+import {
+  assertNoVaultPlaintextLeak,
+  CheckpointVaultLeakError,
+} from "@/core/agent/checkpoint-serializer";
 
 describe("Ephemeral Vault Memory Map & Pointer Dereferencer", () => {
   describe("1. Pointer Formatting & Structural Validation", () => {
@@ -418,6 +423,100 @@ describe("Ephemeral Vault Memory Map & Pointer Dereferencer", () => {
       expect(err).toBeInstanceOf(EphemeralVaultResolutionError);
       expect(err.name).toBe("EphemeralVaultResolutionError");
       expect(err.message).toBe("Custom resolution failure");
+    });
+  });
+
+  describe("6. Prompt-Only Truncation (resolveVaultRefJustInTime maxChars)", () => {
+    it("preserves full untruncated content when maxChars is omitted or invalid, and truncates when positive finite maxChars is provided", async () => {
+      await runWithEphemeralVaultScope(async () => {
+        const longPlaintext = "ABCDEFGHIJKLMNOPQRSTUVWXYZ_0123456789";
+        const ptr = storeEphemeralVaultSection("doc-diff3", "body", longPlaintext);
+
+        // Omitted options (Diff3 merge path) -> full untruncated content
+        expect(resolveVaultRefJustInTime(`Full: ${ptr}.`)).toBe(`Full: ${longPlaintext}.`);
+
+        // Non-positive / non-finite maxChars are ignored -> full untruncated content
+        for (const ignored of [undefined, 0, -5, Number.NaN, Number.POSITIVE_INFINITY]) {
+          expect(resolveVaultRefJustInTime(`Keep: ${ptr}`, { maxChars: ignored })).toBe(
+            `Keep: ${longPlaintext}`
+          );
+        }
+
+        // Positive finite maxChars truncates each pointer independently and preserves trailing punctuation
+        const secondPtr = storeEphemeralVaultSection("doc-diff3", "short", "SHORT");
+        const prompt = `Primary: ${ptr}! Secondary: ${secondPtr}.`;
+        expect(resolveVaultRefJustInTime(prompt, { maxChars: 10 })).toBe(
+          "Primary: ABCDEFGHIJ! Secondary: SHORT."
+        );
+
+        // Fractional positive maxChars floors to integer char limit
+        expect(resolveVaultRefJustInTime(ptr, { maxChars: 6.9 })).toBe("ABCDEF");
+      });
+    });
+  });
+
+  describe("7. State Plaintext Redaction (redactVaultPlaintextsForState & Checkpoint Cross-Contract)", () => {
+    it("returns input unchanged outside an active vault scope or when scope has no plaintexts", async () => {
+      const narrative = "Rationale referencing SECRET_ALPHA_TOKEN";
+      expect(redactVaultPlaintextsForState(narrative)).toBe(narrative);
+      expect(redactVaultPlaintextsForState("")).toBe("");
+
+      await runWithEphemeralVaultScope(async () => {
+        expect(redactVaultPlaintextsForState(narrative)).toBe(narrative);
+      });
+    });
+
+    it("scrubs active plaintexts >= 4 chars while ignoring < 4 char tokens and vault_ref:// pointers", async () => {
+      await runWithEphemeralVaultScope(async () => {
+        const ref = storeEphemeralVaultSection("f1", "s1", "VAULT_SECRET_1234");
+        storeEphemeralVaultSection("f1", "short", "abc"); // < 4 chars
+        storeEphemeralVaultSection("f1", "ref-only", "vault_ref://f1#already-opaque");
+
+        const input = `Use ${ref} (short=abc, secret=VAULT_SECRET_1234, ptr=vault_ref://f1#already-opaque)`;
+        const redacted = redactVaultPlaintextsForState(input);
+
+        expect(redacted).toBe(
+          `Use ${ref} (short=abc, secret=[REDACTED_VAULT_CONTEXT], ptr=vault_ref://f1#already-opaque)`
+        );
+      });
+    });
+
+    it("scrubs longer secrets before shorter substrings to prevent partial tail leakage", async () => {
+      await runWithEphemeralVaultScope(async () => {
+        storeEphemeralVaultSection("f1", "sub", "TOKEN_KEY");
+        storeEphemeralVaultSection("f1", "full", "TOKEN_KEY_PRODUCTION_999");
+
+        const redacted = redactVaultPlaintextsForState(
+          "Exposed TOKEN_KEY_PRODUCTION_999 and TOKEN_KEY here."
+        );
+
+        expect(redacted).toBe(
+          "Exposed [REDACTED_VAULT_CONTEXT] and [REDACTED_VAULT_CONTEXT] here."
+        );
+        expect(redacted).not.toContain("_PRODUCTION_999");
+      });
+    });
+
+    it("scrubs raw, trimmed, and JSON-escaped plaintexts so assertNoVaultPlaintextLeak passes", async () => {
+      await runWithEphemeralVaultScope(async () => {
+        storeEphemeralVaultSection("f1", "padded", "  TRIMMED_SECRET_TOKEN  ");
+        storeEphemeralVaultSection("f1", "multiline", 'Line1\n"QUOTED_SECRET"\\Path');
+
+        const rawJsonPayload = JSON.stringify({
+          selectionRationale: 'Derived from "TRIMMED_SECRET_TOKEN" and Line1\n"QUOTED_SECRET"\\Path',
+          conflictPrinciple: "Avoid leaking   TRIMMED_SECRET_TOKEN  ",
+        });
+
+        // Unredacted payload triggers CheckpointVaultLeakError
+        expect(() => assertNoVaultPlaintextLeak(rawJsonPayload)).toThrow(CheckpointVaultLeakError);
+
+        // Redacted payload satisfies assertNoVaultPlaintextLeak cross-contract
+        const sanitizedPayload = redactVaultPlaintextsForState(rawJsonPayload);
+        expect(() => assertNoVaultPlaintextLeak(sanitizedPayload)).not.toThrow();
+        expect(sanitizedPayload).not.toContain("TRIMMED_SECRET_TOKEN");
+        expect(sanitizedPayload).not.toContain("QUOTED_SECRET");
+        expect(sanitizedPayload).toContain("[REDACTED_VAULT_CONTEXT]");
+      });
     });
   });
 });

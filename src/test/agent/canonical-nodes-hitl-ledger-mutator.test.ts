@@ -89,6 +89,7 @@ function createDecisionNode(
       },
     ],
     status: "APPROVED_DIRECT",
+    lifecycleStatus: "IN",
     impactTier: "CORE_ARCHITECTURAL",
     isLoadBearing: true,
     provenance: "USER_EXPLICIT_HITL",
@@ -150,6 +151,7 @@ function createMockWorkspaceProvider(
             startOffset: 0,
             endOffset: 80,
             contentHash: "c".repeat(64),
+            ownBodyHash: "d".repeat(32),
           },
         ],
       }),
@@ -162,6 +164,7 @@ function createMockWorkspaceProvider(
         contentOrVaultRef: `## ${headingSlug}\nOriginal section body.`,
         isVaultRef: false,
         sectionHash: "hash-sec",
+        ownBodyHash: "e".repeat(32),
         fileEtag: "etag-arch",
         fileVersion: 1,
       }),
@@ -197,14 +200,18 @@ function createMockWorkspaceProvider(
       deletedAt: "2026-11-20T00:00:00.000Z",
     })),
     readDecisionLedger: vi.fn(
-      async (): Promise<ProviderDecisionLedgerDocument> => ({
-        schemaVersion: "2.0.0",
-        workspaceId: "ws-n678",
-        updatedAt: "2026-11-20T00:00:00.000Z",
-        decisions: {},
-        nodes: {},
-        edges: [],
-        taxonomy: null,
+      async () => ({
+        document: {
+          schemaVersion: "2.0.0",
+          workspaceId: "ws-n678",
+          updatedAt: "2026-11-20T00:00:00.000Z",
+          decisions: {},
+          nodes: {},
+          edges: [],
+          taxonomy: null,
+        } satisfies ProviderDecisionLedgerDocument,
+        version: 1,
+        etag: "etag-ledger-1",
       }),
     ),
     writeDecisionLedger: vi.fn(async () => ({ etag: "etag-w", version: 2 })),
@@ -495,14 +502,15 @@ describe("Node 6: hitl_clarification_node (hitl-nodes.ts — BUG-02, Anti-Domino
       dec_root: [{ fileId: "doc-arch", headingSlug: "root" }],
       dec_child: [{ fileId: "doc-child", headingSlug: "child" }],
     });
-    // Node 6's delta evicted both nodes via resolveATMSCascadeBFS
-    expect(res.stateDelta.master_ledger).toEqual({});
+    // Node 6's delta marked both nodes STALE via non-destructive Mark-Stale resolveATMSCascadeBFS
+    expect(res.stateDelta.master_ledger?.dec_root?.lifecycleStatus).toBe("STALE");
+    expect(res.stateDelta.master_ledger?.dec_child?.lifecycleStatus).toBe("STALE");
 
     // Cross-contract invariant: applying Node 6's stateDelta via real applyStateDelta
-    // MUST preserve the eviction rather than resurrecting evicted nodes from current.master_ledger!
+    // MUST preserve the STALE transition cleanly without reverting to IN!
     const nextState = applyStateDelta(state, res.stateDelta);
-    expect(nextState.master_ledger.dec_root).toBeUndefined();
-    expect(nextState.master_ledger.dec_child).toBeUndefined();
+    expect(nextState.master_ledger.dec_root?.lifecycleStatus).toBe("STALE");
+    expect(nextState.master_ledger.dec_child?.lifecycleStatus).toBe("STALE");
   });
 
   it("frames neutral System 2 options (both evaluatedAlternatives and default fallback) and synthesizes post-adjudication selectionRationale", async () => {
@@ -730,11 +738,12 @@ describe("Node 7: ledger_commit_node (resolution-and-ledger-nodes.ts)", () => {
     expect(nextState.master_ledger.dec_child_new).toBeDefined();
     expect(nextState.master_ledger.dec_still_unresolved).toBeUndefined();
 
-    // Parent node's dependedBy and changeWeight.topology must be recomputed (+6 for 1 direct dependent)
+    // Parent node's dependedBy and 6-component changeWeight.topology must be recomputed
+    // (1 direct dependent: round(20 * (1 - exp(-0.18 * 1))) = 3)
     expect(nextState.master_ledger.dec_parent.dependedBy).toEqual([
       "dec_child_new",
     ]);
-    expect(nextState.master_ledger.dec_parent.changeWeight?.topology).toBe(6);
+    expect(nextState.master_ledger.dec_parent.changeWeight?.topology).toBe(3);
     expect(nextState.master_ledger.dec_child_new.changeWeight?.total).toBeGreaterThanOrEqual(
       10,
     );
@@ -760,7 +769,7 @@ describe("Node 7: ledger_commit_node (resolution-and-ledger-nodes.ts)", () => {
         schemaVersion: string;
         nodes: Record<string, unknown>;
       };
-      expect(parsed.schemaVersion).toBe("2.0.0");
+      expect(parsed.schemaVersion).toBe("2.1.0");
       expect(parsed.nodes.dec_child_new).toBeDefined();
     }
   });
@@ -881,6 +890,7 @@ describe("Node 8: workspace_mutator_node (document-writer-node.ts — BUG-03, Pe
             contentOrVaultRef: ptr,
             isVaultRef: isEncrypted,
             sectionHash: "h1",
+            ownBodyHash: "f".repeat(32),
             fileEtag: "etag-1",
             fileVersion: 1,
           })),

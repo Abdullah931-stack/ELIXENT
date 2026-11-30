@@ -338,20 +338,48 @@ describe("Multi-Workspace Isolation & Governance — Real PostgreSQL Live Suite"
     expect(createdViaProvider.relativePath).toBe("docs/guide.md");
 
     const w1 = await providerA.writeDecisionLedger({
-      schemaVersion: "2.0",
+      schemaVersion: "2.1.0",
       workspaceId: wsPlain.id,
       updatedAt: new Date().toISOString(),
-      decisions: { "ADR-1": { decision: "Keep isolated" } },
+      taxonomy: null,
+      nodes: {
+        "ADR-1": {
+          decisionId: "ADR-1",
+          topicSlug: "workspace_isolation",
+          questionPrompt: "Keep workspace isolated?",
+          conceptTags: ["security"],
+          selectedOptionKey: "keep_isolated",
+          selectionRationale: "Keep isolated",
+          runnerUpOptionKey: null,
+          evaluatedAlternatives: [],
+          status: "APPROVED_DIRECT",
+          lifecycleStatus: "IN",
+          impactTier: "CORE_ARCHITECTURAL",
+          isLoadBearing: true,
+          dependsOn: [],
+          dependedBy: [],
+          affectedSections: [],
+        },
+      },
+      edges: [],
+      nogoods: [],
     });
     expect(w1.version).toBe(1);
+
+    const readResult = await providerA.readDecisionLedger();
+    expect(readResult.version).toBe(1);
+    expect(readResult.document.schemaVersion).toBe("2.1.0");
 
     await expect(
       providerA.writeDecisionLedger(
         {
-          schemaVersion: "2.0",
+          schemaVersion: "2.1.0",
           workspaceId: wsPlain.id,
           updatedAt: new Date().toISOString(),
-          decisions: {},
+          taxonomy: null,
+          nodes: {},
+          edges: [],
+          nogoods: [],
         },
         { expectedVersion: 99 }
       )

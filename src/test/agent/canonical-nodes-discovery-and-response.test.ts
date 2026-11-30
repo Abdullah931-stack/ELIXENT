@@ -78,6 +78,7 @@ function createDecisionNode(
       },
     ],
     status: "APPROVED_DIRECT",
+    lifecycleStatus: "IN",
     impactTier: "CORE_ARCHITECTURAL",
     isLoadBearing: true,
     dependsOn: [],
@@ -129,6 +130,7 @@ function createMockWorkspaceProvider(
         contentOrVaultRef: `Content for ${fileId}#${headingSlug}`,
         isVaultRef: false,
         sectionHash: "hash-1",
+        ownBodyHash: "b".repeat(32),
         fileEtag: "etag-1",
         fileVersion: 1,
       }),
@@ -139,7 +141,11 @@ function createMockWorkspaceProvider(
     mergeSectionThreeWay: vi.fn(),
     createWorkspaceFile: vi.fn(),
     deleteWorkspaceFile: vi.fn(),
-    readDecisionLedger: vi.fn(async () => defaultLedger),
+    readDecisionLedger: vi.fn(async () => ({
+      document: defaultLedger,
+      version: 1,
+      etag: "etag-ledger-1",
+    })),
     writeDecisionLedger: vi.fn(async () => ({ etag: "etag-2", version: 2 })),
     ...overrides,
   };
@@ -191,19 +197,24 @@ describe("Node 1: intent_and_scope_router_node (orchestrator-node.ts)", () => {
 
     const provider = createMockWorkspaceProvider({
       readDecisionLedger: vi.fn(async () => ({
-        schemaVersion: "2.0.0",
-        workspaceId: "ws-wave32",
-        updatedAt: "2026-11-20T00:00:00.000Z",
-        decisions: {
-          dec_root: decRoot,
-          dec_child: decChild,
-          [PROJECT_TAXONOMY_SENTINEL_ID]: sentinel,
+        document: {
+          schemaVersion: "2.1.0" as const,
+          workspaceId: "ws-wave32",
+          updatedAt: "2026-11-20T00:00:00.000Z",
+          nodes: {
+            dec_root: decRoot,
+            dec_child: decChild,
+            [PROJECT_TAXONOMY_SENTINEL_ID]: sentinel,
+          },
+          edges: [],
+          taxonomy: {
+            projectId: "ws-wave32",
+            addedTags: ["custom_zero_knowledge"],
+            removedTags: [],
+          },
         },
-        taxonomy: {
-          projectId: "ws-wave32",
-          addedTags: ["custom_zero_knowledge"],
-          removedTags: [],
-        },
+        version: 1,
+        etag: "etag-ledger-1",
       })),
     });
 
@@ -312,10 +323,18 @@ describe("Node 1: intent_and_scope_router_node (orchestrator-node.ts)", () => {
     async ({ prompt, targetFileIds, hasLedgerNodes, expectedIntent }) => {
       const provider = createMockWorkspaceProvider({
         readDecisionLedger: vi.fn(async () => ({
-          schemaVersion: "2.0.0",
-          workspaceId: "ws-wave32",
-          updatedAt: "2026-11-20T00:00:00.000Z",
-          decisions: hasLedgerNodes ? { dec_1: createDecisionNode("dec_1") } : {},
+          document: {
+            schemaVersion: "2.1.0" as const,
+            workspaceId: "ws-wave32",
+            updatedAt: "2026-11-20T00:00:00.000Z",
+            nodes: (hasLedgerNodes
+              ? { dec_1: createDecisionNode("dec_1") }
+              : {}) as Record<string, DecisionGraphNode>,
+            edges: [],
+            taxonomy: null,
+          },
+          version: 1,
+          etag: "etag-ledger-1",
         })),
       });
 
@@ -538,6 +557,7 @@ describe("Node 2: search_discovery_node (search-nodes.ts — 8-Tool Dual Toolset
             startOffset: 0,
             endOffset: 100,
             contentHash: "a".repeat(64),
+            ownBodyHash: "c".repeat(32),
           },
         ],
       })),
@@ -655,10 +675,16 @@ describe("Node 9: direct_response_node (direct-response-node.ts) & Node 1 -> 2 -
   it("executes full offline cross-contract handoff Node 1 -> Node 2 -> Node 9 via real applyStateDelta", async () => {
     const provider = createMockWorkspaceProvider({
       readDecisionLedger: vi.fn(async () => ({
-        schemaVersion: "2.0.0",
-        workspaceId: "ws-wave32",
-        updatedAt: "2026-11-20T00:00:00.000Z",
-        decisions: { dec_1: createDecisionNode("dec_1") },
+        document: {
+          schemaVersion: "2.1.0" as const,
+          workspaceId: "ws-wave32",
+          updatedAt: "2026-11-20T00:00:00.000Z",
+          nodes: { dec_1: createDecisionNode("dec_1") },
+          edges: [],
+          taxonomy: null,
+        },
+        version: 1,
+        etag: "etag-ledger-1",
       })),
       listHeadingsTree: vi.fn(async (): Promise<Record<string, HeadingNode[]>> => ({
         "doc-arch": [
@@ -672,6 +698,7 @@ describe("Node 9: direct_response_node (direct-response-node.ts) & Node 1 -> 2 -
             startOffset: 0,
             endOffset: 50,
             contentHash: "b".repeat(64),
+            ownBodyHash: "d".repeat(32),
           },
         ],
       })),

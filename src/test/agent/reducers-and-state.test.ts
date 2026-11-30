@@ -85,6 +85,7 @@ function createTestDecisionNode(
       },
     ],
     status: "APPROVED_DIRECT",
+    lifecycleStatus: "IN",
     impactTier: "CORE_ARCHITECTURAL",
     isLoadBearing: true,
     dependsOn: [],

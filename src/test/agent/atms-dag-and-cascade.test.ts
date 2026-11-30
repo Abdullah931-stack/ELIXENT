@@ -5,8 +5,9 @@
  *
  * Verifies:
  * 1. ATMS DAG Node & Master Ledger Normalization & Deep Cloning (cloneATMSDecisionNode, cloneMasterLedger)
- * 2. Multi-Tenant Project Decision Ledger Persistence & Sentinel Isolation (loadProjectDecisionLedger, syncMasterLedgerToProjectStore)
- * 3. AST Section Proximity Signal (Exact Match = 1.0, Hierarchical Slug = 0.5, Disjoint = 0.0)
+ * 2. Elixent HTMS v2.1.0 Lifecycle, Active Structural Edges, Acyclicity, Integrity, Provider Normalization & Compaction
+ * 3. IN-only Default Graph Exploration & Section Governing Decision Queries
+ * 4. AST Section Proximity Signal (Exact Match = 1.0, Hierarchical Slug = 0.5, Disjoint = 0.0)
  *    and Architectural Invariant (candidate retrieval signal NEVER forces an automatic dependency edge)
  * 4. Concept Tags Jaccard Similarity Signal with project-scoped normalization
  * 5. Okapi BM25 Lexical Matching over Prompts, Rationales, and Evaluated Alternatives
@@ -14,16 +15,33 @@
  * 7. Boundary Conditions, Limit Normalization, and Immutable State Defense-in-Depth
  */
 
+import { readFileSync } from "node:fs";
+import path from "node:path";
 import { describe, it, expect, vi, beforeEach } from "vitest";
 import {
   cloneATMSDecisionNode,
   cloneMasterLedger,
-  loadProjectDecisionLedger,
-  syncMasterLedgerToProjectStore,
+  isDecisionNodeActive,
+  isActiveStructuralEdge,
+  assertAcyclicDecisionGraph,
+  normalizeLedgerGraphIntegrity,
+  normalizeProviderLedgerToV2,
+  compactSupersededNodes,
+  searchDecisionLedger,
+  getDecisionNodeDetails,
+  traverseDecisionDependencies,
+  getSectionGoverningDecisions,
+  LEDGER_MAX_PRE_BASE64_BYTES,
+  LEDGER_SHARD_TRIGGER_MIN_NODES,
+  LEDGER_SHARD_TRIGGER_MAX_NODES,
   type ATMSDecisionNode,
+  type DecisionLedgerDocument,
+  type DirectedDecisionEdge,
+  type ScopedSemanticNogood,
 } from "@/core/agent/atms/dag";
 import {
   retrieveCandidatePriorDecisions,
+  retrieveCandidatePriorDecisionsBatch,
   scoreCandidatePriorDecisions,
   DEFAULT_MAX_CANDIDATE_DECISIONS,
   CANDIDATE_RETRIEVAL_WEIGHTS,
@@ -74,6 +92,7 @@ function createTestDecisionNode(overrides: Partial<ATMSDecisionNode> = {}): ATMS
       },
     ],
     status: "APPROVED_DIRECT",
+    lifecycleStatus: "IN",
     impactTier: "CORE_ARCHITECTURAL",
     isLoadBearing: true,
     dependsOn: [],
@@ -246,72 +265,576 @@ describe("ATMS DAG Foundation & Project Decision Ledger Store (dag.ts)", () => {
   });
 
   // =========================================================================
-  // 3. loadProjectDecisionLedger — Reading & Deserialization
+  // 3. Elixent HTMS v2.1.0 Predicates, Acyclicity, Integrity & Compaction
   // =========================================================================
-  describe("3. loadProjectDecisionLedger — Multi-Tenant Loading & Deserialization", () => {
-    it("should reject empty projectId or userId with descriptive errors", async () => {
-      await expect(loadProjectDecisionLedger("", "user-1")).rejects.toThrow(
-        "ATMS Decision Ledger: projectId must be a non-empty string."
+  describe("3. Elixent HTMS v2.1.0 Lifecycle, Edges, Integrity & Compaction", () => {
+    it("enforces pure isomorphic client-safe imports in dag.ts (zero server, node, or drizzle imports)", () => {
+      const dagSource = readFileSync(
+        path.resolve(process.cwd(), "src/core/agent/atms/dag.ts"),
+        "utf-8",
       );
-      await expect(loadProjectDecisionLedger("   ", "user-1")).rejects.toThrow(
-        "ATMS Decision Ledger: projectId must be a non-empty string."
-      );
-      await expect(loadProjectDecisionLedger("project-1", "")).rejects.toThrow(
-        "ATMS Decision Ledger: userId must be a non-empty string."
-      );
-      await expect(loadProjectDecisionLedger("project-1", "   ")).rejects.toThrow(
-        "ATMS Decision Ledger: userId must be a non-empty string."
-      );
+      expect(dagSource).not.toMatch(/from\s+["']@\/server\//);
+      expect(dagSource).not.toMatch(/from\s+["']node:/);
+      expect(dagSource).not.toMatch(/from\s+["']drizzle-orm/);
     });
 
-    it("returns an empty in-memory ledger state for valid projectId and userId", async () => {
-      const result = await loadProjectDecisionLedger("proj-100", "user-abc");
+    it.each([
+      ["IN", true],
+      ["STALE", false],
+      ["OUT", false],
+      ["SUPERSEDED", false],
+    ] as const)("isDecisionNodeActive(%s) returns %s", (lifecycleStatus, expected) => {
+      expect(isDecisionNodeActive({ lifecycleStatus })).toBe(expected);
+    });
 
-      expect(result).toEqual({
-        masterLedger: {},
-        projectTaxonomy: null,
+    it("isDecisionNodeActive handles null/undefined and missing lifecycleStatus safely", () => {
+      expect(isDecisionNodeActive(null)).toBe(false);
+      expect(isDecisionNodeActive(undefined)).toBe(false);
+      expect(
+        isDecisionNodeActive({} as Pick<ATMSDecisionNode, "lifecycleStatus">),
+      ).toBe(true);
+    });
+
+    it.each([
+      [
+        "DEPENDS_ON active edge",
+        {
+          edgeId: "e1",
+          sourceDecisionId: "a",
+          targetDecisionId: "b",
+          relation: "DEPENDS_ON",
+        } satisfies DirectedDecisionEdge,
+        true,
+      ],
+      [
+        "REFINES active edge",
+        {
+          edgeId: "e2",
+          sourceDecisionId: "a",
+          targetDecisionId: "b",
+          relation: "REFINES",
+        } satisfies DirectedDecisionEdge,
+        true,
+      ],
+      [
+        "OVERRIDES edge excluded",
+        {
+          edgeId: "e3",
+          sourceDecisionId: "a",
+          targetDecisionId: "b",
+          relation: "OVERRIDES",
+        } satisfies DirectedDecisionEdge,
+        false,
+      ],
+      [
+        "cycleGuardDowngraded=true excluded",
+        {
+          edgeId: "e4",
+          sourceDecisionId: "a",
+          targetDecisionId: "b",
+          relation: "DEPENDS_ON",
+          cycleGuardDowngraded: true,
+        } satisfies DirectedDecisionEdge,
+        false,
+      ],
+      [
+        "source=CYCLE_GUARD_DOWNGRADE excluded",
+        {
+          edgeId: "e5",
+          sourceDecisionId: "a",
+          targetDecisionId: "b",
+          relation: "REFINES",
+          source: "CYCLE_GUARD_DOWNGRADE",
+        } satisfies DirectedDecisionEdge,
+        false,
+      ],
+      ["null edge", null, false],
+    ])("isActiveStructuralEdge(%s) returns %s", (_label, edge, expected) => {
+      expect(isActiveStructuralEdge(edge)).toBe(expected);
+    });
+
+    it("assertAcyclicDecisionGraph ignores OVERRIDES and CYCLE_GUARD_DOWNGRADE cycles while rejecting structural cycles", () => {
+      const nodes: Record<string, ATMSDecisionNode> = {
+        "dec-a": createTestDecisionNode({ decisionId: "dec-a", dependsOn: [] }),
+        "dec-b": createTestDecisionNode({ decisionId: "dec-b", dependsOn: [] }),
+      };
+
+      // dec-a -> dec-b (DEPENDS_ON), dec-b -> dec-a (OVERRIDES) => valid non-structural cycle
+      expect(() =>
+        assertAcyclicDecisionGraph(nodes, [
+          {
+            edgeId: "e1",
+            sourceDecisionId: "dec-a",
+            targetDecisionId: "dec-b",
+            relation: "DEPENDS_ON",
+          },
+          {
+            edgeId: "e2",
+            sourceDecisionId: "dec-b",
+            targetDecisionId: "dec-a",
+            relation: "OVERRIDES",
+          },
+          {
+            edgeId: "e3",
+            sourceDecisionId: "dec-b",
+            targetDecisionId: "dec-a",
+            relation: "REFINES",
+            source: "CYCLE_GUARD_DOWNGRADE",
+          },
+        ]),
+      ).not.toThrow();
+
+      // Structural DEPENDS_ON cycle MUST throw naming the cycle path
+      expect(() =>
+        assertAcyclicDecisionGraph(nodes, [
+          {
+            edgeId: "e1",
+            sourceDecisionId: "dec-a",
+            targetDecisionId: "dec-b",
+            relation: "DEPENDS_ON",
+          },
+          {
+            edgeId: "e4",
+            sourceDecisionId: "dec-b",
+            targetDecisionId: "dec-a",
+            relation: "REFINES",
+          },
+        ]),
+      ).toThrow(/ATMS Decision Graph cycle detected:/);
+    });
+
+    it("normalizeLedgerGraphIntegrity derives dependsOn/dependedBy from active structural edges, syncs justification.inList, strips decisions mirror, and defaults/validates nogoods", () => {
+      const nodeParent = createTestDecisionNode({
+        decisionId: "dec-parent",
       });
+      const nodeChild = createTestDecisionNode({
+        decisionId: "dec-child",
+        dependsOn: ["dec-parent"],
+        justification: {
+          justificationId: "just-child",
+          inList: ["dec-parent", "dec-stale-ghost", PROJECT_TAXONOMY_SENTINEL_ID],
+          evidenceRefs: ["doc-1#sec-1", "doc-1#sec-1"],
+          createdAt: "2026-11-29T00:00:00Z",
+        },
+      });
+      const validNogood: ScopedSemanticNogood = {
+        nogoodId: "ng-valid",
+        conflictingAssignments: [
+          { decisionId: "dec-parent", optionKey: "OPT_A" },
+          { decisionId: "dec-child", optionKey: "OPT_B" },
+        ],
+        conflictPrinciple: "Mutually exclusive topology",
+        conceptTags: ["security", "security"],
+        status: "ACTIVE",
+        source: "VERIFIED_RELATIONAL_CONFLICT",
+        confidence: 0.94,
+        rationale: "Verified conflict",
+        createdAt: "2026-11-29T00:00:00Z",
+      };
+      const invalidLowConfNogood: ScopedSemanticNogood = {
+        ...validNogood,
+        nogoodId: "ng-low-conf",
+        confidence: 0.85,
+      };
+      const invalidBridgeNogood: ScopedSemanticNogood = {
+        ...validNogood,
+        nogoodId: "ng-no-bridge",
+        status: "RESOLVED_BY_BRIDGE",
+      };
+
+      const rawDoc: DecisionLedgerDocument = {
+        schemaVersion: "2.0.0",
+        workspaceId: "ws-integrity",
+        updatedAt: "2026-11-29T00:00:00Z",
+        taxonomy: null,
+        nodes: {
+          "dec-parent": nodeParent,
+          "dec-child": nodeChild,
+        },
+        decisions: {
+          "dec-parent": nodeParent,
+        },
+        edges: [
+          {
+            edgeId: "e-struct",
+            sourceDecisionId: "dec-child",
+            targetDecisionId: "dec-parent",
+            relation: "DEPENDS_ON",
+          },
+          {
+            edgeId: "e-override",
+            sourceDecisionId: "dec-parent",
+            targetDecisionId: "dec-child",
+            relation: "OVERRIDES",
+          },
+          {
+            edgeId: "e-downgraded",
+            sourceDecisionId: "dec-parent",
+            targetDecisionId: "dec-child",
+            relation: "REFINES",
+            cycleGuardDowngraded: true,
+          },
+        ],
+        nogoods: [validNogood, invalidLowConfNogood, invalidBridgeNogood],
+      };
+
+      const normalized = normalizeLedgerGraphIntegrity(rawDoc);
+
+      expect(normalized.schemaVersion).toBe("2.1.0");
+      expect("decisions" in normalized).toBe(false);
+      // Active structural edge only -> dec-child dependsOn dec-parent; OVERRIDES & downgraded edges excluded
+      expect(normalized.nodes["dec-child"].dependsOn).toEqual(["dec-parent"]);
+      expect(normalized.nodes["dec-parent"].dependedBy).toEqual(["dec-child"]);
+      expect(normalized.nodes["dec-parent"].dependsOn).toEqual([]);
+      // justification.inList synced strictly to active dependsOn subset
+      expect(normalized.nodes["dec-child"].justification).toEqual({
+        justificationId: "just-child",
+        inList: ["dec-parent"],
+        evidenceRefs: ["doc-1#sec-1"],
+        createdAt: "2026-11-29T00:00:00Z",
+      });
+      expect(normalized.nogoods).toHaveLength(1);
+      expect(normalized.nogoods?.[0].nogoodId).toBe("ng-valid");
+      expect(normalized.nogoods?.[0].conceptTags).toEqual(["security"]);
+
+      // Omitted nogoods defaults to []
+      const withoutNogoods = normalizeLedgerGraphIntegrity({
+        ...rawDoc,
+        nogoods: undefined,
+      });
+      expect(withoutNogoods.nogoods).toEqual([]);
+    });
+
+    it("normalizeProviderLedgerToV2 hydrates v2.0.0 decisions map, migrates legacy DecisionProvenance, and migrates evidenceRefs", () => {
+      const taxonomy: ProjectTaxonomyState = {
+        projectId: "ws-legacy",
+        addedTags: ["graphql_federation"],
+        removedTags: [],
+      };
+      const legacyPayload = {
+        schemaVersion: "2.0.0",
+        workspaceId: "",
+        updatedAt: "2026-11-28T10:00:00Z",
+        taxonomy,
+        decisions: {
+          "dec-legacy-1": {
+            decisionId: "dec-legacy-1",
+            topicSlug: "legacy-auth",
+            questionPrompt: "Auth?",
+            conceptTags: ["security"],
+            selectedOptionKey: "JWT",
+            selectionRationale: "Stateless",
+            runnerUpOptionKey: null,
+            evaluatedAlternatives: [],
+            status: "APPROVED_DIRECT",
+            impactTier: "CORE_ARCHITECTURAL",
+            isLoadBearing: true,
+            provenance: "SYSTEM1_DIRECT_APS",
+            dependsOn: [],
+            dependedBy: [],
+            affectedSections: [{ fileId: "f1", headingSlug: "h1" }],
+            evidenceRefs: [{ fileId: "f1", headingSlug: "h1", excerpt: "ignored" }],
+          },
+          "dec-legacy-2": {
+            decisionId: "dec-legacy-2",
+            topicSlug: "legacy-cache",
+            questionPrompt: "Cache?",
+            conceptTags: ["caching"],
+            selectedOptionKey: "REDIS",
+            selectionRationale: "Fast",
+            runnerUpOptionKey: null,
+            evaluatedAlternatives: [],
+            status: "APPROVED_CONSERVATIVE",
+            impactTier: "PERIPHERAL",
+            isLoadBearing: false,
+            provenance: "SYSTEM2_ESCALATED_APS",
+            dependsOn: ["dec-legacy-1"],
+            dependedBy: [],
+            affectedSections: [],
+          },
+        },
+        edges: [],
+      };
+
+      const hydrated = normalizeProviderLedgerToV2(legacyPayload, "ws-fallback");
+
+      expect(hydrated.schemaVersion).toBe("2.1.0");
+      expect(hydrated.workspaceId).toBe("ws-fallback");
+      expect("decisions" in hydrated).toBe(false);
+      expect(hydrated.taxonomy).toEqual(taxonomy);
+      expect(hydrated.nogoods).toEqual([]);
+      expect(hydrated.nodes["dec-legacy-1"].lifecycleStatus).toBe("IN");
+      expect(hydrated.nodes["dec-legacy-1"].provenance).toBe("SYSTEM1_PRIMARY_DIRECT");
+      expect(hydrated.nodes["dec-legacy-1"].evidenceRefs).toBeUndefined();
+      expect(hydrated.nodes["dec-legacy-1"].justification?.evidenceRefs).toEqual(["f1#h1"]);
+      expect(hydrated.nodes["dec-legacy-2"].provenance).toBe("SYSTEM1_ESCALATED_DIRECT");
+    });
+
+    it("compactSupersededNodes compacts SUPERSEDED nodes to minimal audit stubs and aligns sharding thresholds", () => {
+      const activeNode = createTestDecisionNode({
+        decisionId: "dec-active",
+        lifecycleStatus: "IN",
+      });
+      const supersededNode = createTestDecisionNode({
+        decisionId: "dec-old",
+        lifecycleStatus: "SUPERSEDED",
+        supersededByDecisionId: "dec-active",
+        selectedOptionKey: "SESSION_JWT",
+        runnerUpOptionKey: "STATEFUL_SESSION",
+        justification: {
+          justificationId: "just-old",
+          inList: [],
+          evidenceRefs: ["doc#sec"],
+          createdAt: "2026-11-29T00:00:00Z",
+        },
+      });
+
+      const compacted = compactSupersededNodes({
+        schemaVersion: "2.1.0",
+        workspaceId: "ws-compact",
+        updatedAt: "2026-11-29T00:00:00Z",
+        taxonomy: null,
+        nodes: {
+          "dec-active": activeNode,
+          "dec-old": supersededNode,
+        },
+        edges: [],
+      });
+
+      expect(compacted.nodes["dec-active"].evaluatedAlternatives).toHaveLength(2);
+      const stub = compacted.nodes["dec-old"];
+      expect(stub.lifecycleStatus).toBe("SUPERSEDED");
+      expect(stub.supersededByDecisionId).toBe("dec-active");
+      expect(stub.runnerUpOptionKey).toBeNull();
+      expect(stub.evaluatedAlternatives).toHaveLength(1);
+      expect(stub.evaluatedAlternatives[0].optionKey).toBe("SESSION_JWT");
+      expect(stub.justification).toBeUndefined();
+
+      expect(LEDGER_MAX_PRE_BASE64_BYTES).toBe(3.75 * 1024 * 1024);
+      expect(Buffer.byteLength(JSON.stringify(compacted), "utf-8")).toBeLessThan(
+        LEDGER_MAX_PRE_BASE64_BYTES,
+      );
+      expect(LEDGER_SHARD_TRIGGER_MIN_NODES).toBe(1200);
+      expect(LEDGER_SHARD_TRIGGER_MAX_NODES).toBe(1500);
+      expect(LEDGER_SHARD_TRIGGER_MIN_NODES).toBeLessThan(LEDGER_SHARD_TRIGGER_MAX_NODES);
     });
   });
 
   // =========================================================================
-  // 4. syncMasterLedgerToProjectStore — Pure In-Memory Adapter Stub
+  // 4. IN-Only Query Helpers & Section Governing Decisions (REQ-HTMS-02 / REQ-DRIFT-04)
   // =========================================================================
-  describe("4. syncMasterLedgerToProjectStore — Validation & Normalization", () => {
-    it("should validate input arguments and reject invalid masterLedger structures", async () => {
-      await expect(
-        syncMasterLedgerToProjectStore("", "user-1", {})
-      ).rejects.toThrow("ATMS Decision Ledger: projectId must be a non-empty string.");
+  describe("4. IN-Only Default Graph Queries & Section Governing Decisions", () => {
+    function buildMixedLifecycleLedger(): DecisionLedgerDocument {
+      const rootIn = createTestDecisionNode({
+        decisionId: "dec-in-root",
+        topicSlug: "auth-root",
+        lifecycleStatus: "IN",
+        isLoadBearing: true,
+        conceptTags: ["security"],
+        affectedSections: [{ fileId: "doc-arch", headingSlug: "security" }],
+        changeWeight: { total: 80, structural: 30, provenance: 20, topology: 20, surface: 10 },
+      });
+      const childIn = createTestDecisionNode({
+        decisionId: "dec-in-child",
+        topicSlug: "auth-tokens",
+        lifecycleStatus: "IN",
+        isLoadBearing: false,
+        conceptTags: ["security"],
+        dependsOn: ["dec-in-root"],
+        affectedSections: [{ fileId: "doc-arch", headingSlug: "tokens" }],
+        changeWeight: { total: 40, structural: 15, provenance: 10, topology: 10, surface: 5 },
+      });
+      const staleChild = createTestDecisionNode({
+        decisionId: "dec-stale-child",
+        topicSlug: "auth-stale",
+        lifecycleStatus: "STALE",
+        isLoadBearing: true,
+        conceptTags: ["security"],
+        dependsOn: ["dec-in-root"],
+        affectedSections: [{ fileId: "doc-arch", headingSlug: "tokens" }],
+        changeWeight: { total: 60, structural: 25, provenance: 15, topology: 10, surface: 10 },
+      });
+      const outAncestor = createTestDecisionNode({
+        decisionId: "dec-out-ancestor",
+        topicSlug: "auth-out",
+        lifecycleStatus: "OUT",
+        isLoadBearing: true,
+        conceptTags: ["security"],
+        affectedSections: [{ fileId: "doc-arch", headingSlug: "legacy" }],
+        changeWeight: { total: 90, structural: 35, provenance: 25, topology: 20, surface: 10 },
+      });
+      const supersededNode = createTestDecisionNode({
+        decisionId: "dec-superseded",
+        topicSlug: "auth-superseded",
+        lifecycleStatus: "SUPERSEDED",
+        supersededByDecisionId: "dec-in-root",
+        conceptTags: ["security"],
+        affectedSections: [{ fileId: "doc-arch", headingSlug: "security" }],
+      });
 
-      await expect(
-        syncMasterLedgerToProjectStore("proj-1", "", {})
-      ).rejects.toThrow("ATMS Decision Ledger: userId must be a non-empty string.");
+      return normalizeLedgerGraphIntegrity({
+        schemaVersion: "2.1.0",
+        workspaceId: "ws-queries",
+        updatedAt: "2026-11-29T00:00:00Z",
+        taxonomy: null,
+        nodes: {
+          "dec-in-root": rootIn,
+          "dec-in-child": childIn,
+          "dec-stale-child": staleChild,
+          "dec-out-ancestor": outAncestor,
+          "dec-superseded": supersededNode,
+        },
+        edges: [
+          {
+            edgeId: "e-child-root",
+            sourceDecisionId: "dec-in-child",
+            targetDecisionId: "dec-in-root",
+            relation: "DEPENDS_ON",
+          },
+          {
+            edgeId: "e-stale-root",
+            sourceDecisionId: "dec-stale-child",
+            targetDecisionId: "dec-in-root",
+            relation: "DEPENDS_ON",
+          },
+          {
+            edgeId: "e-child-out",
+            sourceDecisionId: "dec-in-child",
+            targetDecisionId: "dec-out-ancestor",
+            relation: "REFINES",
+          },
+          {
+            edgeId: "e-override",
+            sourceDecisionId: "dec-in-root",
+            targetDecisionId: "dec-superseded",
+            relation: "OVERRIDES",
+          },
+        ],
+      });
+    }
 
-      await expect(
-        syncMasterLedgerToProjectStore("proj-1", "user-1", [] as unknown as Record<string, ATMSDecisionNode>)
-      ).rejects.toThrow("ATMS Decision Ledger: masterLedger must be a valid record object.");
+    it("searchDecisionLedger filters to IN nodes by default and includes STALE/OUT/SUPERSEDED when includeInactive: true", () => {
+      const ledger = buildMixedLifecycleLedger();
+
+      const activeOnly = searchDecisionLedger(ledger, { conceptTags: ["security"] });
+      expect(activeOnly.map((n) => n.decisionId)).toEqual(["dec-in-root", "dec-in-child"]);
+
+      const withInactive = searchDecisionLedger(ledger, {
+        conceptTags: ["security"],
+        includeInactive: true,
+      });
+      expect(withInactive.map((n) => n.decisionId)).toEqual([
+        "dec-out-ancestor",
+        "dec-in-root",
+        "dec-stale-child",
+        "dec-in-child",
+        "dec-superseded",
+      ]);
     });
 
-    it("resolves cleanly for valid masterLedger, optional taxonomy, and options without mutating input", async () => {
-      const taxonomy: ProjectTaxonomyState = {
-        projectId: "proj-1",
-        addedTags: ["graphql_federation"],
-        removedTags: [],
-      };
-      const node = createTestDecisionNode({ decisionId: "dec-1" });
-      const masterLedger: Record<string, ATMSDecisionNode> = {
-        "dec-1": node,
-      };
+    it("getDecisionNodeDetails enforces IN-only node and active structural edge filtering by default", () => {
+      const ledger = buildMixedLifecycleLedger();
 
-      await expect(
-        syncMasterLedgerToProjectStore("proj-1", "user-1", masterLedger, taxonomy, { pruneEvicted: true })
-      ).resolves.toBeUndefined();
+      // Inactive target returns null when includeInactive is omitted
+      expect(getDecisionNodeDetails(ledger, { decisionId: "dec-stale-child" })).toEqual({
+        node: null,
+        incidentEdges: [],
+      });
 
-      await expect(
-        syncMasterLedgerToProjectStore("proj-1", "user-1", {}, null, { pruneEvicted: false })
-      ).resolves.toBeUndefined();
+      // Active root omits incident edges to STALE/SUPERSEDED nodes and OVERRIDES edges by default
+      const activeRootDetails = getDecisionNodeDetails(ledger, { decisionId: "dec-in-root" });
+      expect(activeRootDetails.node?.decisionId).toBe("dec-in-root");
+      expect(activeRootDetails.incidentEdges.map((e) => e.edgeId)).toEqual(["e-child-root"]);
 
-      expect(masterLedger["dec-1"]).toBe(node);
+      // includeInactive: true exposes STALE target and OVERRIDES/inactive incident edges
+      const allRootDetails = getDecisionNodeDetails(ledger, {
+        decisionId: "dec-in-root",
+        includeInactive: true,
+      });
+      expect(allRootDetails.incidentEdges.map((e) => e.edgeId).sort()).toEqual([
+        "e-child-root",
+        "e-override",
+        "e-stale-root",
+      ]);
+      expect(
+        getDecisionNodeDetails(ledger, { decisionId: "dec-stale-child", includeInactive: true })
+          .node?.decisionId,
+      ).toBe("dec-stale-child");
+    });
+
+    it("traverseDecisionDependencies restricts traversal to IN nodes and active structural edges unless includeInactive: true", () => {
+      const ledger = buildMixedLifecycleLedger();
+
+      const activeDownstream = traverseDecisionDependencies(ledger, {
+        decisionId: "dec-in-root",
+        direction: "downstream",
+        maxDepth: "all",
+      });
+      expect(activeDownstream.visitedNodes.map((n) => n.decisionId)).toEqual([
+        "dec-in-root",
+        "dec-in-child",
+      ]);
+      expect(activeDownstream.traversedEdges.map((e) => e.edgeId)).toEqual(["e-child-root"]);
+
+      const activeUpstream = traverseDecisionDependencies(ledger, {
+        decisionId: "dec-in-child",
+        direction: "upstream",
+        maxDepth: "all",
+      });
+      expect(activeUpstream.visitedNodes.map((n) => n.decisionId)).toEqual([
+        "dec-in-child",
+        "dec-in-root",
+      ]);
+
+      const inactiveRootBlocked = traverseDecisionDependencies(ledger, {
+        decisionId: "dec-stale-child",
+        direction: "both",
+        maxDepth: "all",
+      });
+      expect(inactiveRootBlocked.visitedNodes).toEqual([]);
+
+      const withInactive = traverseDecisionDependencies(ledger, {
+        decisionId: "dec-in-root",
+        direction: "downstream",
+        maxDepth: "all",
+        includeInactive: true,
+      });
+      expect(withInactive.visitedNodes.map((n) => n.decisionId).sort()).toEqual([
+        "dec-in-child",
+        "dec-in-root",
+        "dec-stale-child",
+      ]);
+    });
+
+    it("getSectionGoverningDecisions returns IN direct nodes and load-bearing ancestors by default, and includes inactive when includeInactive: true", () => {
+      const ledger = buildMixedLifecycleLedger();
+
+      const activeGoverning = getSectionGoverningDecisions(ledger, {
+        fileId: "doc-arch",
+        headingSlug: "tokens",
+      });
+      expect(activeGoverning.directNodes.map((n) => n.decisionId)).toEqual(["dec-in-child"]);
+      expect(activeGoverning.loadBearingAncestors.map((n) => n.decisionId)).toEqual([
+        "dec-in-root",
+      ]);
+      expect(activeGoverning.allGoverningNodes.map((n) => n.decisionId)).toEqual([
+        "dec-in-root",
+        "dec-in-child",
+      ]);
+
+      const allGoverning = getSectionGoverningDecisions(ledger, {
+        fileId: "doc-arch",
+        headingSlug: "tokens",
+        includeInactive: true,
+      });
+      expect(allGoverning.directNodes.map((n) => n.decisionId)).toEqual([
+        "dec-stale-child",
+        "dec-in-child",
+      ]);
+      expect(allGoverning.loadBearingAncestors.map((n) => n.decisionId)).toEqual([
+        "dec-out-ancestor",
+        "dec-in-root",
+      ]);
     });
   });
 });
@@ -391,40 +914,62 @@ describe("Deterministic Candidate Prior Decisions Retriever (candidate-retriever
       );
     });
 
-    it("should assign hierarchical heading proximity score = 0.5 (weighted = 1.5) for hyphen and slash prefixes", () => {
-      // Test hyphen-delimited hierarchy ("authentication-security" parent of "authentication-security-tokens")
-      const assumptionHyphen: CandidateRetrievalInput = {
-        assumptionId: "asm-hierarchical-hyphen",
+    it("should assign breadcrumb LCA depth proximity when breadcrumbLookup is supplied and 0.0 without matching prefix", () => {
+      const assumptionLca: CandidateRetrievalInput = {
+        assumptionId: "asm-breadcrumb-lca",
         assumptionStatement: "Generic token validation check.",
         conceptTags: [],
         affectedSections: [
-          // "authentication-security-tokens-refresh" is a child of "authentication-security-tokens"
           { fileId: "doc-auth", headingSlug: "authentication-security-tokens-refresh" },
         ],
       };
 
-      const scoredHyphen = scoreCandidatePriorDecisions(assumptionHyphen, testMasterLedger);
-      const authCandidate = scoredHyphen.find((c) => c.node.decisionId === "dec-auth-session");
+      const breadcrumbLookup = new Map<string, readonly string[]>([
+        ["doc-auth#authentication-security", ["Auth", "Security"]],
+        [
+          "doc-auth#authentication-security-tokens-refresh",
+          ["Auth", "Security", "Refresh"],
+        ],
+      ]);
+
+      const scoredLca = scoreCandidatePriorDecisions(assumptionLca, testMasterLedger, {
+        breadcrumbLookup,
+      });
+      const authCandidate = scoredLca.find((c) => c.node.decisionId === "dec-auth-session");
 
       expect(authCandidate).toBeDefined();
-      expect(authCandidate?.astProximityScore).toBe(0.5);
+      // Shared prefix ["Auth", "Security"] has length 2 out of max breadcrumb length 3
+      expect(authCandidate?.astProximityScore).toBeCloseTo(2 / 3, 6);
 
-      // Test slash-delimited hierarchy
-      const slashNode = createTestDecisionNode({
+      // Disjoint breadcrumbs inside same file yield 0.0 (no naive slug prefix heuristic)
+      const scoredWithoutLookup = scoreCandidatePriorDecisions(assumptionLca, testMasterLedger);
+      const authWithoutLookup = scoredWithoutLookup.find(
+        (c) => c.node.decisionId === "dec-auth-session"
+      );
+      expect(authWithoutLookup?.astProximityScore ?? 0).toBe(0);
+
+      // Sibling path under shared root ("Auth" only) scores 1/2 = 0.5
+      const siblingNode = createTestDecisionNode({
         decisionId: "dec-slash-hierarchy",
-        affectedSections: [{ fileId: "doc-slash", headingSlug: "auth/rbac" }],
+        affectedSections: [{ fileId: "doc-slash", headingSlug: "auth-rbac" }],
       });
-      const assumptionSlash: CandidateRetrievalInput = {
-        assumptionId: "asm-hierarchical-slash",
+      const assumptionSibling: CandidateRetrievalInput = {
+        assumptionId: "asm-breadcrumb-sibling",
         assumptionStatement: "Role based permissions check.",
         conceptTags: [],
-        affectedSections: [{ fileId: "doc-slash", headingSlug: "auth/rbac/admin" }],
+        affectedSections: [{ fileId: "doc-slash", headingSlug: "auth-audit" }],
       };
+      const siblingBreadcrumbs = new Map<string, readonly string[]>([
+        ["doc-slash#auth-rbac", ["Auth", "RBAC"]],
+        ["doc-slash#auth-audit", ["Auth", "Audit"]],
+      ]);
 
-      const scoredSlash = scoreCandidatePriorDecisions(assumptionSlash, {
-        [slashNode.decisionId]: slashNode,
-      });
-      expect(scoredSlash[0]?.astProximityScore).toBe(0.5);
+      const scoredSibling = scoreCandidatePriorDecisions(
+        assumptionSibling,
+        { [siblingNode.decisionId]: siblingNode },
+        { breadcrumbLookup: siblingBreadcrumbs }
+      );
+      expect(scoredSibling[0]?.astProximityScore).toBeCloseTo(0.5, 6);
     });
 
     it("should prioritize exact heading match (1.0) when multiple section targets overlap", () => {
@@ -440,14 +985,21 @@ describe("Deterministic Candidate Prior Decisions Retriever (candidate-retriever
         assumptionId: "asm-multi",
         conceptTags: [],
         affectedSections: [
-          { fileId: "doc-shared", headingSlug: "auth-hierarchical-child" }, // hierarchical (0.5)
-          { fileId: "doc-shared", headingSlug: "auth-exact" }, // exact (1.0)
+          { fileId: "doc-shared", headingSlug: "auth-hierarchical-child" },
+          { fileId: "doc-shared", headingSlug: "auth-exact" },
         ],
       };
 
-      const scored = scoreCandidatePriorDecisions(assumption, {
-        [multiSectionNode.decisionId]: multiSectionNode,
-      });
+      const breadcrumbLookup = new Map<string, readonly string[]>([
+        ["doc-shared#auth-hierarchical", ["Auth", "Parent"]],
+        ["doc-shared#auth-hierarchical-child", ["Auth", "Parent", "Child"]],
+      ]);
+
+      const scored = scoreCandidatePriorDecisions(
+        assumption,
+        { [multiSectionNode.decisionId]: multiSectionNode },
+        { breadcrumbLookup }
+      );
 
       expect(scored[0]?.astProximityScore).toBe(1.0);
     });
@@ -527,7 +1079,39 @@ describe("Deterministic Candidate Prior Decisions Retriever (candidate-retriever
       const authCandidate = scored.find((c) => c.node.decisionId === "dec-auth-session");
 
       expect(authCandidate).toBeDefined();
-      expect(authCandidate?.conceptTagScore).toBeCloseTo(0.5, 6);
+      // 3-node ledger: "authentication" df=1, "security" df=2, "cryptography" df=1, "network" df=0 => idf = ln((3+1)/(df+1)) + 1
+      const idfAuth = Math.log(4 / 2) + 1;
+      const idfSec = Math.log(4 / 3) + 1;
+      const idfCrypto = Math.log(4 / 2) + 1;
+      const idfNet = Math.log(4 / 1) + 1;
+      const expectedIdfJaccard =
+        (idfAuth + idfSec) / (idfAuth + idfSec + idfCrypto + idfNet);
+      expect(authCandidate?.conceptTagScore).toBeCloseTo(expectedIdfJaccard, 6);
+
+      // Rare tag overlap outscores ubiquitous tag overlap of equal cardinality
+      const idfLedger: Record<string, ATMSDecisionNode> = {
+        "dec-rare": createTestDecisionNode({
+          decisionId: "dec-rare",
+          conceptTags: ["rare_cryptography"],
+        }),
+        "dec-common-1": createTestDecisionNode({
+          decisionId: "dec-common-1",
+          conceptTags: ["common_tag"],
+        }),
+        "dec-common-2": createTestDecisionNode({
+          decisionId: "dec-common-2",
+          conceptTags: ["common_tag"],
+        }),
+      };
+      const rareMatch = scoreCandidatePriorDecisions(
+        { assumptionId: "asm-rare", conceptTags: ["rare_cryptography", "other_tag"] },
+        idfLedger
+      ).find((c) => c.node.decisionId === "dec-rare");
+      const commonMatch = scoreCandidatePriorDecisions(
+        { assumptionId: "asm-common", conceptTags: ["common_tag", "other_tag"] },
+        idfLedger
+      ).find((c) => c.node.decisionId === "dec-common-1");
+      expect((rareMatch?.conceptTagScore ?? 0)).toBeGreaterThan(commonMatch?.conceptTagScore ?? 0);
     });
 
     it("should normalize candidate tags (case, whitespace, delimiters) before computing intersection", () => {
@@ -633,9 +1217,90 @@ describe("Deterministic Candidate Prior Decisions Retriever (candidate-retriever
       const expectedTotal =
         CANDIDATE_RETRIEVAL_WEIGHTS.astSectionProximity * dbCandidate.astProximityScore +
         CANDIDATE_RETRIEVAL_WEIGHTS.conceptTagOverlap * dbCandidate.conceptTagScore +
-        CANDIDATE_RETRIEVAL_WEIGHTS.lexicalBm25 * dbCandidate.lexicalBm25Score;
+        CANDIDATE_RETRIEVAL_WEIGHTS.lexicalBm25 * dbCandidate.lexicalBm25Score +
+        CANDIDATE_RETRIEVAL_WEIGHTS.graphNeighborhood * dbCandidate.graphNeighborhoodScore +
+        CANDIDATE_RETRIEVAL_WEIGHTS.weightPriorBoost * dbCandidate.weightPriorBoost;
 
       expect(dbCandidate.totalScore).toBeCloseTo(expectedTotal, 8);
+
+      // Verify Signal 4 (1-hop graph neighborhood) + Signal 5 (effectiveTotal prior boost) + IN-only & batch retrieval
+      const neighborLedger: Record<string, ATMSDecisionNode> = {
+        "dec-seed": createTestDecisionNode({
+          decisionId: "dec-seed",
+          dependedBy: ["dec-neighbor"],
+          conceptTags: ["core"],
+          selectionRationale: "Seed decision.",
+        }),
+        "dec-neighbor": createTestDecisionNode({
+          decisionId: "dec-neighbor",
+          dependsOn: ["dec-seed"],
+          conceptTags: [],
+          evaluatedAlternatives: [
+            {
+              optionKey: "RETRY_TOKEN",
+              neutralSummary: "Idempotent retry token",
+              rationaleAndPremises: "Prevents duplicate mutation execution.",
+              technicalConstraints: ["idempotent_retry_token"],
+            },
+          ],
+          changeWeight: {
+            total: 50,
+            baseTotal: 10,
+            effectiveTotal: 50,
+            structural: 10,
+            provenance: 0,
+            topology: 0,
+            surface: 0,
+            grounding: 0,
+            empirical: 0,
+          },
+        }),
+        "dec-stale": createTestDecisionNode({
+          decisionId: "dec-stale",
+          lifecycleStatus: "STALE",
+          conceptTags: ["core"],
+          selectionRationale: "Stale seed decision.",
+        }),
+      };
+
+      const batchDefault = retrieveCandidatePriorDecisionsBatch(
+        [
+          {
+            assumptionId: "asm-neighborhood",
+            assumptionStatement: "idempotent_retry_token behavior",
+            conceptTags: ["core"],
+            candidateDecisionIds: ["dec-seed"],
+          },
+        ],
+        neighborLedger
+      );
+      const defaultCandidates = batchDefault.get("asm-neighborhood") ?? [];
+      expect(defaultCandidates.map((n) => n.decisionId)).toEqual(["dec-seed", "dec-neighbor"]);
+
+      const neighborScored = scoreCandidatePriorDecisions(
+        {
+          assumptionId: "asm-neighborhood",
+          assumptionStatement: "idempotent_retry_token behavior",
+          conceptTags: [],
+          candidateDecisionIds: ["dec-seed"],
+        },
+        neighborLedger
+      );
+      const seedMatch = neighborScored.find((c) => c.node.decisionId === "dec-seed");
+      const neighborMatch = neighborScored.find((c) => c.node.decisionId === "dec-neighbor");
+      expect(seedMatch?.graphNeighborhoodScore).toBe(1.0);
+      expect(neighborMatch?.graphNeighborhoodScore).toBe(0.5);
+      expect(neighborMatch?.lexicalBm25Score).toBeGreaterThan(0); // matched technicalConstraints
+      expect(neighborMatch?.weightPriorBoost).toBeCloseTo(0.5, 6); // effectiveTotal 50 / 100
+
+      const batchWithInactive = retrieveCandidatePriorDecisionsBatch(
+        [{ assumptionId: "asm-inactive", conceptTags: ["core"] }],
+        neighborLedger,
+        { includeInactive: true }
+      );
+      expect(
+        (batchWithInactive.get("asm-inactive") ?? []).map((n) => n.decisionId)
+      ).toContain("dec-stale");
     });
 
     it("should break ties deterministically: (1) isLoadBearing, (2) updatedAt descending, (3) decisionId ascending", () => {
@@ -810,8 +1475,7 @@ describe("Deterministic Candidate Prior Decisions Retriever (candidate-retriever
       );
       expect(allScored.length).toBeGreaterThanOrEqual(1);
 
-      // Default parameter value is 8
-      expect(DEFAULT_MAX_CANDIDATE_DECISIONS).toBe(8);
+      expect(DEFAULT_MAX_CANDIDATE_DECISIONS).toBe(6);
     });
 
     it("should return empty array when masterLedger or assumption is missing or null", () => {
@@ -869,7 +1533,7 @@ describe("Deterministic Candidate Prior Decisions Retriever (candidate-retriever
       expect(testMasterLedger).toEqual(ledgerCopy);
     });
 
-    it("should default to retrieving exactly 8 candidates when maxCandidates is omitted", () => {
+    it("should default to retrieving exactly 6 candidates when maxCandidates is omitted", () => {
       // Build a ledger with 15 scored decisions
       const largeLedger: Record<string, ATMSDecisionNode> = {};
       for (let i = 1; i <= 15; i++) {
@@ -882,12 +1546,12 @@ describe("Deterministic Candidate Prior Decisions Retriever (candidate-retriever
       }
 
       const assumption: CandidateRetrievalInput = {
-        assumptionId: "asm-default-eight",
+        assumptionId: "asm-default-six",
         conceptTags: ["security"],
       };
 
       const candidates = retrieveCandidatePriorDecisions(assumption, largeLedger);
-      expect(candidates).toHaveLength(8);
+      expect(candidates).toHaveLength(6);
     });
   });
 });
@@ -1033,6 +1697,10 @@ describe("Justification-Driven ATMS Relational Linker (relational-linker.ts)", (
       expect(authPair?.assumptionStatement).toBe("We assume stateless JWT tokens for auth verification.");
       expect(authPair?.candidatePrompt).toBe("Which auth mechanism?");
       expect(authPair?.candidateSelectedOption).toBe("SESSION_JWT");
+      expect(authPair?.candidateSelectionRationale).toBe("Stateless JWT tokens");
+      expect(authPair?.candidateAffectedSections).toEqual([
+        { fileId: "doc-auth", headingSlug: "auth-sec" },
+      ]);
       // Verify normalized shared concept tags
       expect(authPair?.sharedConceptTags).toContain("authentication");
       expect(authPair?.sharedConceptTags).toContain("security");
@@ -1042,11 +1710,60 @@ describe("Justification-Driven ATMS Relational Linker (relational-linker.ts)", (
       expect(dbPair?.assumptionStatement).toBe("We assume Postgres database engine with ACID transactions.");
       expect(dbPair?.candidatePrompt).toBe("Which database?");
       expect(dbPair?.candidateSelectedOption).toBe("POSTGRESQL");
+      expect(dbPair?.candidateSelectionRationale).toBe("Relational persistence with ACID guarantees");
 
       // Verify result structure
       expect(result).toHaveLength(2);
       expect(result[0].assumption.assumptionId).toBe("asm-auth");
       expect(result[1].assumption.assumptionId).toBe("asm-db");
+    });
+
+    it("should normalize confidence < 0.45 to INDEPENDENT while preserving edgeStrength and explicit override metadata", async () => {
+      const mockBatch = vi.mocked(evaluateRelationalLinksBatch);
+      mockBatch.mockResolvedValueOnce([
+        {
+          assumptionId: "asm-zone",
+          targetDecisionId: "dec-auth",
+          relationType: "REOPENS_OR_OVERRIDES",
+          confidence: 0.42,
+          justification: "Weak coincidental lexical overlap",
+          edgeStrength: "SOFT_ALIGNMENT",
+          is_explicit_user_override_request: false,
+        },
+        {
+          assumptionId: "asm-zone",
+          targetDecisionId: "dec-db",
+          relationType: "REOPENS_OR_OVERRIDES",
+          confidence: 0.62,
+          justification: "Ambiguous coupling candidate",
+          edgeStrength: "HARD_PREREQUISITE",
+          is_explicit_user_override_request: true,
+        },
+      ]);
+
+      const result = await linkAssumptionsToPriorDecisions(
+        [
+          {
+            assumptionId: "asm-zone",
+            assumptionStatement: "Switch auth and DB persistence stack.",
+            conceptTags: ["authentication", "database"],
+          },
+        ],
+        mockLedger,
+        { maxCandidates: 2 },
+      );
+
+      expect(result).toHaveLength(1);
+      const authRel = result[0].relations.find((r) => r.targetDecisionId === "dec-auth");
+      const dbRel = result[0].relations.find((r) => r.targetDecisionId === "dec-db");
+
+      expect(authRel?.relationType).toBe("INDEPENDENT");
+      expect(authRel?.edgeStrength).toBe("SOFT_ALIGNMENT");
+      expect(authRel?.isExplicitUserOverrideRequest).toBe(false);
+
+      expect(dbRel?.relationType).toBe("REOPENS_OR_OVERRIDES");
+      expect(dbRel?.edgeStrength).toBe("HARD_PREREQUISITE");
+      expect(dbRel?.isExplicitUserOverrideRequest).toBe(true);
     });
   });
 
@@ -1271,12 +1988,15 @@ describe("Contagious Load-Bearing Promotion & Override Cascade BFS (invalidation
 
       const result = resolveATMSCascadeBFS(linkedAssumptions, masterLedger);
 
-      // Verify assumption.dependsOn received the target ID
-      expect(assumptionInput.dependsOn).toEqual(["dec-child-provisional"]);
+      // Pure Mark-Stale: caller assumptionInput.dependsOn is NOT mutated; target recorded in linkedAssumptionDependsOn
+      expect(assumptionInput.dependsOn).toEqual([]);
+      expect(result.linkedAssumptionDependsOn["asm-new-feature"]).toEqual([
+        "dec-child-provisional",
+      ]);
 
-      // Both provisional nodes are promoted and evicted from updatedLedger
-      expect(result.updatedLedger["dec-child-provisional"]).toBeUndefined();
-      expect(result.updatedLedger["dec-root-provisional"]).toBeUndefined();
+      // Both provisional nodes remain in updatedLedger marked STALE (non-destructive)
+      expect(result.updatedLedger["dec-child-provisional"]?.lifecycleStatus).toBe("STALE");
+      expect(result.updatedLedger["dec-root-provisional"]?.lifecycleStatus).toBe("STALE");
 
       expect(result.reopenedOrPromotedNodes).toHaveLength(2);
 
@@ -1284,6 +2004,7 @@ describe("Contagious Load-Bearing Promotion & Override Cascade BFS (invalidation
         (n) => n.decisionId === "dec-child-provisional"
       );
       expect(promotedChild).toBeDefined();
+      expect(promotedChild?.lifecycleStatus).toBe("STALE");
       expect(promotedChild?.impactTier).toBe("CORE_ARCHITECTURAL");
       expect(promotedChild?.isLoadBearing).toBe(true);
       // Alternative preservation
@@ -1293,6 +2014,7 @@ describe("Contagious Load-Bearing Promotion & Override Cascade BFS (invalidation
         (n) => n.decisionId === "dec-root-provisional"
       );
       expect(promotedRoot).toBeDefined();
+      expect(promotedRoot?.lifecycleStatus).toBe("STALE");
       expect(promotedRoot?.impactTier).toBe("CORE_ARCHITECTURAL");
       expect(promotedRoot?.isLoadBearing).toBe(true);
       expect(promotedRoot?.evaluatedAlternatives).toEqual(decRootProvisional.evaluatedAlternatives);
@@ -1331,14 +2053,16 @@ describe("Contagious Load-Bearing Promotion & Override Cascade BFS (invalidation
 
       const result = resolveATMSCascadeBFS(linkedAssumptions, masterLedger);
 
-      // No duplicate in dependsOn
+      // No duplicate in linkedAssumptionDependsOn or mutated assumptionInput
       expect(assumptionInput.dependsOn).toEqual(["dec-prov"]);
+      expect(result.linkedAssumptionDependsOn["asm-refine"]).toEqual(["dec-prov"]);
+      expect(result.updatedLedger["dec-prov"]?.lifecycleStatus).toBe("STALE");
       expect(result.reopenedOrPromotedNodes).toHaveLength(1);
       expect(result.reopenedOrPromotedNodes[0].impactTier).toBe("CORE_ARCHITECTURAL");
       expect(result.reopenedOrPromotedNodes[0].isLoadBearing).toBe(true);
     });
 
-    it("should not evict APPROVED_DIRECT parents during upward promotion but traverse their dependsOn to reach higher provisional nodes", () => {
+    it("should keep APPROVED_DIRECT parents IN during upward promotion while marking provisional ancestors STALE", () => {
       const decGrandparentProv = createTestDecisionNode({
         decisionId: "dec-gp-prov",
         status: "APPROVED_CONSERVATIVE",
@@ -1381,12 +2105,12 @@ describe("Contagious Load-Bearing Promotion & Override Cascade BFS (invalidation
 
       const result = resolveATMSCascadeBFS(linkedAssumptions, masterLedger);
 
-      // Child and Grandparent are provisional -> promoted and evicted
-      expect(result.updatedLedger["dec-child-prov"]).toBeUndefined();
-      expect(result.updatedLedger["dec-gp-prov"]).toBeUndefined();
+      // Child and Grandparent are provisional -> marked STALE in updatedLedger (never evicted)
+      expect(result.updatedLedger["dec-child-prov"]?.lifecycleStatus).toBe("STALE");
+      expect(result.updatedLedger["dec-gp-prov"]?.lifecycleStatus).toBe("STALE");
 
-      // Parent is APPROVED_DIRECT -> remains in updatedLedger
-      expect(result.updatedLedger["dec-parent-direct"]).toBeDefined();
+      // Parent is APPROVED_DIRECT -> remains IN in updatedLedger
+      expect(result.updatedLedger["dec-parent-direct"]?.lifecycleStatus).toBe("IN");
       expect(result.reopenedOrPromotedNodes.map((n) => n.decisionId).sort()).toEqual([
         "dec-child-prov",
         "dec-gp-prov",
@@ -1459,13 +2183,84 @@ describe("Contagious Load-Bearing Promotion & Override Cascade BFS (invalidation
       expect(reopenedRoot.impactTier).toBe("CORE_ARCHITECTURAL");
       expect(reopenedRoot.isLoadBearing).toBe(true);
 
-      // Downward cascaded dependents via BFS: dec-child-1, dec-child-2, dec-grandchild-1
-      expect(result.cascadedDependentNodes).toHaveLength(3);
+      // Direct active structural dependents marked STALE: dec-child-1, dec-child-2 (grandchild stays IN)
+      expect(result.cascadedDependentNodes).toHaveLength(2);
       const cascadedIds = result.cascadedDependentNodes.map((n) => n.decisionId).sort();
-      expect(cascadedIds).toEqual(["dec-child-1", "dec-child-2", "dec-grandchild-1"]);
+      expect(cascadedIds).toEqual(["dec-child-1", "dec-child-2"]);
 
-      // updatedLedger contains ONLY the surviving unrelated node
-      expect(Object.keys(result.updatedLedger)).toEqual(["dec-unrelated"]);
+      expect(result.updatedLedger["dec-root"]?.lifecycleStatus).toBe("STALE");
+      expect(result.updatedLedger["dec-child-1"]?.lifecycleStatus).toBe("STALE");
+      expect(result.updatedLedger["dec-child-2"]?.lifecycleStatus).toBe("STALE");
+      expect(result.updatedLedger["dec-grandchild-1"]?.lifecycleStatus).toBe("IN");
+      expect(result.updatedLedger["dec-unrelated"]?.lifecycleStatus).toBe("IN");
+    });
+
+    it("should ignore OVERRIDES and cycleGuardDowngraded edges when identifying direct structural dependents", () => {
+      const decRoot = createTestDecisionNode({
+        decisionId: "dec-root-edges",
+        dependedBy: ["dec-structural", "dec-override-child", "dec-downgraded-child"],
+      });
+      const masterLedger: Record<string, ATMSDecisionNode> = {
+        "dec-root-edges": decRoot,
+        "dec-structural": createTestDecisionNode({
+          decisionId: "dec-structural",
+          dependsOn: ["dec-root-edges"],
+        }),
+        "dec-override-child": createTestDecisionNode({
+          decisionId: "dec-override-child",
+          dependsOn: ["dec-root-edges"],
+        }),
+        "dec-downgraded-child": createTestDecisionNode({
+          decisionId: "dec-downgraded-child",
+          dependsOn: ["dec-root-edges"],
+        }),
+      };
+      const edges: DirectedDecisionEdge[] = [
+        {
+          edgeId: "edge-structural",
+          sourceDecisionId: "dec-structural",
+          targetDecisionId: "dec-root-edges",
+          relation: "DEPENDS_ON",
+          edgeStrength: "HARD_PREREQUISITE",
+          confidence: 0.9,
+          source: "SYSTEM1_RELATIONAL_LINKER",
+        },
+        {
+          edgeId: "edge-override",
+          sourceDecisionId: "dec-override-child",
+          targetDecisionId: "dec-root-edges",
+          relation: "OVERRIDES",
+          edgeStrength: "SOFT_ALIGNMENT",
+          confidence: 0.9,
+          source: "USER_EXPLICIT_HITL",
+        },
+        {
+          edgeId: "edge-downgraded",
+          sourceDecisionId: "dec-downgraded-child",
+          targetDecisionId: "dec-root-edges",
+          relation: "DEPENDS_ON",
+          edgeStrength: "SOFT_ALIGNMENT",
+          confidence: 0.5,
+          cycleGuardDowngraded: true,
+          source: "CYCLE_GUARD_DOWNGRADE",
+        },
+      ];
+
+      const result = resolveATMSCascadeBFS(
+        [
+          {
+            assumption: { assumptionId: "asm-edge-filter", conceptTags: [] },
+            relations: [{ targetDecisionId: "dec-root-edges", relationType: "REOPENS_OR_OVERRIDES" }],
+          },
+        ],
+        masterLedger,
+        edges
+      );
+
+      expect(result.cascadedDependentNodes.map((n) => n.decisionId)).toEqual(["dec-structural"]);
+      expect(result.updatedLedger["dec-structural"]?.lifecycleStatus).toBe("STALE");
+      expect(result.updatedLedger["dec-override-child"]?.lifecycleStatus).toBe("IN");
+      expect(result.updatedLedger["dec-downgraded-child"]?.lifecycleStatus).toBe("IN");
     });
 
     it("should prioritize promotion over cascadedDependentMap if a node is both promoted and depended upon", () => {
@@ -1545,7 +2340,8 @@ describe("Contagious Load-Bearing Promotion & Override Cascade BFS (invalidation
       expect(result.reopenedOrPromotedNodes).toHaveLength(2);
       const promotedIds = result.reopenedOrPromotedNodes.map((n) => n.decisionId).sort();
       expect(promotedIds).toEqual(["dec-c1", "dec-c2"]);
-      expect(result.updatedLedger).toEqual({});
+      expect(result.updatedLedger["dec-c1"]?.lifecycleStatus).toBe("STALE");
+      expect(result.updatedLedger["dec-c2"]?.lifecycleStatus).toBe("STALE");
     });
 
     it("should terminate safely without infinite recursion or loop when dependedBy has cyclic edges", () => {
@@ -1580,7 +2376,8 @@ describe("Contagious Load-Bearing Promotion & Override Cascade BFS (invalidation
       expect(result.reopenedOrPromotedNodes[0].decisionId).toBe("dec-d1");
       expect(result.cascadedDependentNodes).toHaveLength(1);
       expect(result.cascadedDependentNodes[0].decisionId).toBe("dec-d2");
-      expect(result.updatedLedger).toEqual({});
+      expect(result.updatedLedger["dec-d1"]?.lifecycleStatus).toBe("STALE");
+      expect(result.updatedLedger["dec-d2"]?.lifecycleStatus).toBe("STALE");
     });
 
     it("should safely handle self-referencing decision loops (dependsOn self, dependedBy self)", () => {
@@ -1610,8 +2407,8 @@ describe("Contagious Load-Bearing Promotion & Override Cascade BFS (invalidation
     });
   });
 
-  describe("5. Graph Hygiene & Immutability Verification", () => {
-    it("should cleanly prune evicted node IDs from dependsOn and dependedBy of surviving nodes in updatedLedger", () => {
+  describe("5. Graph Hygiene, Mark-Stale Preservation & Isomorphic Purity", () => {
+    it("should preserve all nodes and dependency edges while marking target and direct dependents STALE", () => {
       const decEvictedPromoted = createTestDecisionNode({
         decisionId: "dec-evicted-promoted",
         status: "APPROVED_CONSERVATIVE",
@@ -1677,21 +2474,31 @@ describe("Contagious Load-Bearing Promotion & Override Cascade BFS (invalidation
 
       const result = resolveATMSCascadeBFS(linkedAssumptions, masterLedger);
 
-      // Verify evicted: dec-evicted-promoted & dec-evicted-override (reopened/promoted)
-      // and dec-evicted-child (downward cascade)
       const promotedIds = result.reopenedOrPromotedNodes.map((n) => n.decisionId).sort();
       expect(promotedIds).toEqual(["dec-evicted-override", "dec-evicted-promoted"]);
 
       const cascadedIds = result.cascadedDependentNodes.map((n) => n.decisionId);
       expect(cascadedIds).toEqual(["dec-evicted-child"]);
 
-      // Verify surviving nodes: dec-survivor, dec-other-survivor, dec-other-survivor-2
-      const surviving = result.updatedLedger["dec-survivor"];
-      expect(surviving).toBeDefined();
+      // Non-destructive Mark-Stale keeps all nodes and edge topology intact for audit & recovery
+      expect(result.updatedLedger["dec-evicted-promoted"]?.lifecycleStatus).toBe("STALE");
+      expect(result.updatedLedger["dec-evicted-override"]?.lifecycleStatus).toBe("STALE");
+      expect(result.updatedLedger["dec-evicted-child"]?.lifecycleStatus).toBe("STALE");
 
-      // Clean graph hygiene: evicted node IDs are stripped!
-      expect(surviving.dependsOn).toEqual(["dec-other-survivor"]);
-      expect(surviving.dependedBy).toEqual(["dec-other-survivor-2"]);
+      const surviving = result.updatedLedger["dec-survivor"];
+      expect(surviving.lifecycleStatus).toBe("IN");
+      expect(surviving.dependsOn).toEqual(["dec-evicted-promoted", "dec-other-survivor"]);
+      expect(surviving.dependedBy).toEqual(["dec-evicted-child", "dec-other-survivor-2"]);
+    });
+
+    it("should keep invalidation.ts 100% pure isomorphic TypeScript without @/server, node:*, or drizzle-orm imports", () => {
+      const invalidationSource = readFileSync(
+        path.resolve(process.cwd(), "src/core/agent/atms/invalidation.ts"),
+        "utf8"
+      );
+      expect(invalidationSource).not.toMatch(/from\s+["']@\/server\//);
+      expect(invalidationSource).not.toMatch(/from\s+["']node:/);
+      expect(invalidationSource).not.toMatch(/from\s+["']drizzle-orm/);
     });
 
     it("should strictly preserve input masterLedger immutability without side effects", () => {
