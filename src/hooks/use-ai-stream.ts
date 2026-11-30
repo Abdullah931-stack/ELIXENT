@@ -180,15 +180,15 @@ function normalizeQuestionsList(
     }
 
     const normalized: Array<{
-        readonly questionId: string;
-        readonly topicSlug: string;
-        readonly questionPrompt: string;
-        readonly options: ReadonlyArray<{
-            readonly optionKey: string;
-            readonly neutralSummary: string;
-            readonly rationaleAndPremises: string;
+        questionId: string;
+        topicSlug: string;
+        questionPrompt: string;
+        options: Array<{
+            optionKey: string;
+            neutralSummary: string;
+            rationaleAndPremises: string;
         }>;
-        readonly contextExplanation?: string;
+        contextExplanation?: string;
     }> = [];
 
     for (const item of rawQuestions) {

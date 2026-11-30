@@ -14,6 +14,7 @@
  */
 
 import crypto from "node:crypto";
+import zlib from "node:zlib";
 import type { AgentGraphState } from "@/core/agent/state";
 import { getActiveEphemeralVaultPlaintexts } from "@/lib/vault/ephemeral-memory-map";
 
@@ -33,17 +34,38 @@ export class CheckpointVaultLeakError extends Error {
 }
 
 /**
- * Serialization envelope format for AES-256-GCM encrypted checkpoints.
+ * Legacy v1 serialization envelope format for uncompressed AES-256-GCM encrypted checkpoints.
  */
-export interface EncryptedCheckpointEnvelope {
+export interface EncryptedCheckpointEnvelopeV1 {
   __elixentEncrypted: true;
   v: 1;
   alg: "AES-256-GCM";
   innerType: string;
   iv: string; // Base64 encoded 12-byte initialization vector
   tag: string; // Base64 encoded 16-byte GCM authentication tag
-  ct: string; // Base64 encoded ciphertext
+  ct: string; // Base64 encoded ciphertext of uncompressed UTF-8 JSON
 }
+
+/**
+ * Current v2 serialization envelope format for gzip-compressed AES-256-GCM encrypted checkpoints.
+ */
+export interface EncryptedCheckpointEnvelopeV2 {
+  __elixentEncrypted: true;
+  v: 2;
+  alg: "AES-256-GCM";
+  encoding: "gzip";
+  innerType: string;
+  iv: string; // Base64 encoded 12-byte initialization vector
+  tag: string; // Base64 encoded 16-byte GCM authentication tag
+  ct: string; // Base64 encoded ciphertext of gzip-compressed UTF-8 JSON
+}
+
+/**
+ * Union of supported AES-256-GCM encrypted checkpoint envelope formats (v1 legacy and v2 gzip).
+ */
+export type EncryptedCheckpointEnvelope =
+  | EncryptedCheckpointEnvelopeV1
+  | EncryptedCheckpointEnvelopeV2;
 
 /**
  * Configuration options for checkpoint encryption and decryption.
@@ -67,7 +89,7 @@ export interface EncryptedCheckpointSerializerOptions {
 }
 
 /**
- * Type guard validating whether a value conforms to `EncryptedCheckpointEnvelope`.
+ * Type guard validating whether a value conforms to `EncryptedCheckpointEnvelope` (v1 or v2).
  */
 export function isEncryptedCheckpointEnvelope(
   value: unknown,
@@ -76,15 +98,27 @@ export function isEncryptedCheckpointEnvelope(
     return false;
   }
   const candidate = value as Record<string, unknown>;
-  return (
+  const hasBaseFields =
     candidate.__elixentEncrypted === true &&
-    candidate.v === 1 &&
     candidate.alg === "AES-256-GCM" &&
     typeof candidate.innerType === "string" &&
     typeof candidate.iv === "string" &&
     typeof candidate.tag === "string" &&
-    typeof candidate.ct === "string"
-  );
+    typeof candidate.ct === "string";
+
+  if (!hasBaseFields) {
+    return false;
+  }
+
+  if (candidate.v === 1) {
+    return candidate.encoding === undefined;
+  }
+
+  if (candidate.v === 2) {
+    return candidate.encoding === "gzip";
+  }
+
+  return false;
 }
 
 /**
@@ -183,8 +217,8 @@ export function assertNoVaultPlaintextLeak(content: string): void {
 const DEFAULT_INNER_TYPE = "agent_graph_state";
 
 /**
- * Serializes and encrypts an `AgentGraphState` into an AES-256-GCM `Buffer`
- * suitable for storage in `agent_checkpoints.encrypted_state_blob`.
+ * Serializes, gzip-compresses, and encrypts an `AgentGraphState` into an AES-256-GCM
+ * v2 envelope `Buffer` suitable for storage in `agent_checkpoints.encrypted_state_blob`.
  *
  * @throws {CheckpointVaultLeakError} If raw vault plaintexts appear in the serialized state.
  */
@@ -201,17 +235,18 @@ export function encryptAgentGraphState(
   const aad = Buffer.from(`elixent:v1:checkpoint:${DEFAULT_INNER_TYPE}`, "utf-8");
   cipher.setAAD(aad);
 
-  const plaintextBytes = Buffer.from(serializedStr, "utf-8");
+  const compressedBytes = zlib.gzipSync(Buffer.from(serializedStr, "utf-8"));
   const ciphertext = Buffer.concat([
-    cipher.update(plaintextBytes),
+    cipher.update(compressedBytes),
     cipher.final(),
   ]);
   const tag = cipher.getAuthTag();
 
-  const envelope: EncryptedCheckpointEnvelope = {
+  const envelope: EncryptedCheckpointEnvelopeV2 = {
     __elixentEncrypted: true,
-    v: 1,
+    v: 2,
     alg: "AES-256-GCM",
+    encoding: "gzip",
     innerType: DEFAULT_INNER_TYPE,
     iv: iv.toString("base64"),
     tag: tag.toString("base64"),
@@ -222,7 +257,8 @@ export function encryptAgentGraphState(
 }
 
 /**
- * Decrypts and parses an AES-256-GCM checkpoint `Buffer` back into `AgentGraphState`.
+ * Decrypts and parses an AES-256-GCM checkpoint `Buffer` (v1 uncompressed or v2 gzip-compressed)
+ * back into `AgentGraphState`.
  */
 export function decryptAgentGraphState(
   blob: Buffer,
@@ -249,5 +285,19 @@ export function decryptAgentGraphState(
     decipher.final(),
   ]);
 
-  return JSON.parse(decryptedBuffer.toString("utf-8")) as AgentGraphState;
+  let payloadBuffer: Buffer;
+  if (parsed.v === 2) {
+    try {
+      payloadBuffer = zlib.gunzipSync(decryptedBuffer);
+    } catch (err) {
+      const reason = err instanceof Error ? err.message : String(err);
+      throw new Error(
+        `Failed to decompress v2 encrypted checkpoint payload (corrupt or invalid gzip stream): ${reason}`,
+      );
+    }
+  } else {
+    payloadBuffer = decryptedBuffer;
+  }
+
+  return JSON.parse(payloadBuffer.toString("utf-8")) as AgentGraphState;
 }

@@ -13,10 +13,19 @@
  *    search evidence, assumptions, inspection paths, and section targets.
  */
 
-import type { ATMSDecisionNode } from "@/core/agent/atms/dag";
+import type {
+  ATMSDecisionNode,
+  DecisionProvenance,
+  EvaluatedAlternativeRecord,
+  ScopedSemanticNogood,
+} from "@/core/agent/atms/dag";
 import { isSystemReservedDecisionId } from "@/core/agent/taxonomy/predefined-tags";
 import type { ProjectTaxonomyState } from "@/core/agent/taxonomy/predefined-tags";
-import type { SectionTarget } from "@/core/agent/schemas/decision-schemas";
+import type {
+  QuestionQueue,
+  SearchEvidenceKind,
+  SectionTarget,
+} from "@/core/agent/schemas/decision-schemas";
 
 // ---------------------------------------------------------------------------
 // 1. Locally Defined Types
@@ -48,6 +57,8 @@ export interface SearchReportEvidence {
   readonly breadcrumb: readonly string[];
   readonly textExcerpt: string;
   readonly vaultRef?: string;
+  readonly ownBodyHash?: string;
+  readonly evidenceKind?: SearchEvidenceKind;
 }
 
 /**
@@ -57,6 +68,77 @@ export interface SearchReport {
   readonly evidenceItems: readonly SearchReportEvidence[];
   readonly inspectedPaths: readonly string[];
   readonly summary: string;
+}
+
+/**
+ * Origin of a supplementary search loop (`G04_EVIDENCE_GAP` or `G05_VACUUM`).
+ */
+export type SearchLoopOrigin = "G04_EVIDENCE_GAP" | "G05_VACUUM" | null;
+
+/**
+ * Section invalidation target supporting prose-ref-only synchronization flags.
+ */
+export interface SectionInvalidationTarget extends SectionTarget {
+  readonly proseRefSyncOnly?: boolean;
+}
+
+/**
+ * Pending ownBodyHash refresh entry queued after section re-anchoring.
+ */
+export interface PendingHashRefresh {
+  readonly decisionId: string;
+  readonly fileId: string;
+  readonly headingSlug: string;
+  readonly previousOwnBodyHash: string;
+  readonly updatedOwnBodyHash: string;
+}
+
+/**
+ * V2 conformal & re-evaluation extensions for scored decision candidates.
+ */
+export interface ScoredDecisionCandidateV2Extensions {
+  readonly reopenedFromDecisionId?: string;
+  readonly predictionSetOut?: readonly string[];
+  readonly predictionSetIn?: readonly string[];
+  readonly evaluatedByModelId?: string;
+  readonly conformalRiskTier?: "STRICT_05" | "MODERATE_10" | "RELAXED_20";
+}
+
+/**
+ * Normalized intermediate representation of a scored decision candidate.
+ */
+export interface ScoredDecisionCandidate
+  extends ScoredDecisionCandidateV2Extensions {
+  readonly decisionId: string;
+  readonly topicSlug?: string;
+  readonly questionPrompt?: string;
+  readonly conceptTags?: readonly string[];
+  readonly status?: "APPROVED_DIRECT" | "APPROVED_CONSERVATIVE" | "UNRESOLVED";
+  readonly provenance?: DecisionProvenance | string;
+  readonly impactTier?: "CORE_ARCHITECTURAL" | "PERIPHERAL";
+  readonly isLoadBearing?: boolean;
+  readonly selectedOptionKey?: string | null;
+  readonly selectionRationale?: string;
+  readonly runnerUpOptionKey?: string | null;
+  readonly evaluatedAlternatives?: readonly EvaluatedAlternativeRecord[];
+  readonly predictionSetCore?: readonly string[];
+  readonly predictionSetPeriph?: readonly string[];
+  readonly dominanceMargin?: number;
+  readonly evidenceGrounding?: number;
+  readonly probabilities?: Record<string, number>;
+  readonly options?: ReadonlyArray<{
+    readonly optionKey: string;
+    readonly neutralSummary: string;
+    readonly rationaleAndPremises: string;
+  }>;
+  readonly couplingLevel?: number;
+  readonly rollbackCost?: number;
+  readonly dependsOnDecisionIds?: readonly string[];
+  readonly affectedSections?: ReadonlyArray<{
+    readonly fileId: string;
+    readonly headingSlug: string;
+  }>;
+  readonly reason?: string;
 }
 
 /**
@@ -95,20 +177,7 @@ export interface UnresolvedDecision {
 /**
  * Structured clarifying question batch for human-in-the-loop interrupts.
  */
-export interface ClarifyingQuestionBatch {
-  readonly questions: ReadonlyArray<{
-    readonly questionId: string;
-    readonly topicSlug: string;
-    readonly questionPrompt: string;
-    readonly options: ReadonlyArray<{
-      readonly optionKey: string;
-      readonly neutralSummary: string;
-      readonly rationaleAndPremises?: string;
-      readonly technicalConstraints?: readonly string[];
-    }>;
-    readonly contextExplanation?: string;
-  }>;
-}
+export type ClarifyingQuestionBatch = QuestionQueue;
 
 // ---------------------------------------------------------------------------
 // 2. Constants
@@ -117,8 +186,102 @@ export interface ClarifyingQuestionBatch {
 /** Maximum number of supplementary search loops before escalation to user. */
 export const MAX_SEARCH_LOOPS = 3;
 
+/** Maximum number of ATMS revalidation waves before deferring stale children. */
+export const MAX_REVALIDATION_WAVES = 4;
+
+/** Precedence ranking for search report evidence kinds (higher wins). */
+export const SEARCH_EVIDENCE_KIND_RANK: Readonly<
+  Record<SearchEvidenceKind, number>
+> = {
+  section_body: 3,
+  lexical_match: 2,
+  heading_stub: 1,
+};
+
+/**
+ * Returns the precedence rank for a search evidence entry, defaulting
+ * omitted `evidenceKind` to `heading_stub` (rank 1).
+ */
+export function getEvidenceRank(entry: SearchReportEvidence): number {
+  return SEARCH_EVIDENCE_KIND_RANK[entry.evidenceKind ?? "heading_stub"] ?? 1;
+}
+
 // ---------------------------------------------------------------------------
-// 3. Pure Reducer Functions
+// 3. Internal Helpers
+// ---------------------------------------------------------------------------
+
+/**
+ * Deterministically upserts items by a computed key while preserving insertion
+ * order: existing keys are replaced in place and new keys are appended.
+ */
+function upsertByKey<T>(
+  current: readonly T[],
+  update: readonly T[],
+  getKey: (item: T) => string,
+): T[] {
+  const indexByKey = new Map<string, number>();
+  const merged: T[] = [];
+
+  for (const item of current) {
+    indexByKey.set(getKey(item), merged.length);
+    merged.push(item);
+  }
+
+  for (const item of update) {
+    const key = getKey(item);
+    const existingIdx = indexByKey.get(key);
+    if (existingIdx !== undefined) {
+      merged[existingIdx] = item;
+    } else {
+      indexByKey.set(key, merged.length);
+      merged.push(item);
+    }
+  }
+
+  return merged;
+}
+
+/**
+ * Merges string ID arrays via deduplicated set union, treating an empty
+ * `update` array (`[]`) as an explicit-clear signal.
+ */
+function mergeUniqueIdsWithExplicitClear(
+  current: readonly string[],
+  update: readonly string[],
+): string[] {
+  if (update.length === 0) {
+    return [];
+  }
+  return Array.from(new Set([...current, ...update]));
+}
+
+/**
+ * Merges two search evidence entries for the same `(fileId, headingSlug)` key,
+ * enforcing strict rank precedence (`section_body > lexical_match > heading_stub`)
+ * and preserving `ownBodyHash` across rank transitions.
+ */
+function mergeEvidenceEntry(
+  existing: SearchReportEvidence | undefined,
+  incoming: SearchReportEvidence,
+): SearchReportEvidence {
+  if (!existing) {
+    return incoming;
+  }
+
+  const existingRank = getEvidenceRank(existing);
+  const incomingRank = getEvidenceRank(incoming);
+  const winner = incomingRank < existingRank ? existing : incoming;
+  const loser = incomingRank < existingRank ? incoming : existing;
+  const resolvedHash = winner.ownBodyHash ?? loser.ownBodyHash;
+
+  if (resolvedHash !== undefined && winner.ownBodyHash !== resolvedHash) {
+    return { ...winner, ownBodyHash: resolvedHash };
+  }
+  return winner;
+}
+
+// ---------------------------------------------------------------------------
+// 4. Pure Reducer Functions
 // ---------------------------------------------------------------------------
 
 /**
@@ -133,30 +296,14 @@ export function reduceMessages(
   current: readonly AgentConversationMessage[],
   update: readonly AgentConversationMessage[],
 ): AgentConversationMessage[] {
-  const indexById = new Map<string, number>();
-  const merged: AgentConversationMessage[] = [];
-
-  for (const msg of current) {
-    indexById.set(msg.id, merged.length);
-    merged.push(msg);
-  }
-
-  for (const msg of update) {
-    const existingIdx = indexById.get(msg.id);
-    if (existingIdx !== undefined) {
-      merged[existingIdx] = msg;
-    } else {
-      indexById.set(msg.id, merged.length);
-      merged.push(msg);
-    }
-  }
-
-  return merged;
+  return upsertByKey(current, update, (msg) => msg.id);
 }
 
 /**
  * Deep-merges search report evidence entries, deduplicating by composite key
- * `${fileId}:${headingSlug}`. Newer entries overwrite older duplicates.
+ * `${fileId}:${headingSlug}` with strict rank precedence
+ * (`section_body > lexical_match > heading_stub`) so stubs never overwrite
+ * body-backed excerpts, while preserving `ownBodyHash`.
  * Inspected paths are merged via set union. Summary is replaced by the update.
  *
  * @param current - The existing search report state.
@@ -171,12 +318,12 @@ export function reduceSearchReport(
 
   for (const entry of current.evidenceItems) {
     const key = `${entry.fileId}:${entry.headingSlug}`;
-    evidenceMap.set(key, entry);
+    evidenceMap.set(key, mergeEvidenceEntry(evidenceMap.get(key), entry));
   }
 
   for (const entry of update.evidenceItems) {
     const key = `${entry.fileId}:${entry.headingSlug}`;
-    evidenceMap.set(key, entry);
+    evidenceMap.set(key, mergeEvidenceEntry(evidenceMap.get(key), entry));
   }
 
   const mergedPaths = Array.from(
@@ -281,31 +428,33 @@ export function reduceProjectTaxonomy(
  * @returns A new record with merged and deduplicated section targets per decision ID.
  */
 export function reduceInvalidationMap(
-  current: Record<string, SectionTarget[]>,
-  update: Record<string, SectionTarget[]>,
-): Record<string, SectionTarget[]> {
-  const merged: Record<string, SectionTarget[]> = {};
+  current: Record<string, SectionInvalidationTarget[]>,
+  update: Record<string, SectionInvalidationTarget[]>,
+): Record<string, SectionInvalidationTarget[]> {
+  const merged: Record<string, SectionInvalidationTarget[]> = {};
 
   // Copy current entries
   for (const [decisionId, sections] of Object.entries(current)) {
     merged[decisionId] = [...sections];
   }
 
-  // Merge update entries with deduplication
+  // Merge update entries with deduplication and proseRefSyncOnly -> full-synthesis upgrade
   for (const [decisionId, sections] of Object.entries(update)) {
     const existing = merged[decisionId] ?? [];
-    const seenKeys = new Set<string>();
+    const indexByKey = new Map<string, number>();
+    const deduped: SectionInvalidationTarget[] = [];
 
-    for (const section of existing) {
-      seenKeys.add(`${section.fileId}:${section.headingSlug}`);
-    }
-
-    const deduped = [...existing];
-    for (const section of sections) {
+    for (const section of [...existing, ...sections]) {
       const key = `${section.fileId}:${section.headingSlug}`;
-      if (!seenKeys.has(key)) {
-        seenKeys.add(key);
+      const existingIdx = indexByKey.get(key);
+      if (existingIdx === undefined) {
+        indexByKey.set(key, deduped.length);
         deduped.push(section);
+      } else if (
+        deduped[existingIdx]?.proseRefSyncOnly === true &&
+        !section.proseRefSyncOnly
+      ) {
+        deduped[existingIdx] = section;
       }
     }
 
@@ -349,4 +498,145 @@ export function reduceSearchLoopCount(
   delta: number,
 ): number {
   return Math.min(current + delta, MAX_SEARCH_LOOPS);
+}
+
+/**
+ * Deterministic immutable upsert-merge for `scored_decisions`, keyed by
+ * `decisionId` while preserving insertion order.
+ */
+export function reduceScoredDecisions(
+  current: readonly ScoredDecisionCandidate[],
+  update: readonly ScoredDecisionCandidate[],
+): ScoredDecisionCandidate[] {
+  return upsertByKey(current, update, (candidate) => candidate.decisionId);
+}
+
+/**
+ * Upserts pending nogood mutations by `nogoodId` while preserving insertion order,
+ * treating an empty `update` array (`[]`) as an explicit-clear signal.
+ */
+export function reducePendingNogoodMutations(
+  current: readonly ScopedSemanticNogood[],
+  update: readonly ScopedSemanticNogood[],
+): ScopedSemanticNogood[] {
+  if (update.length === 0) {
+    return [];
+  }
+  return upsertByKey(current, update, (nogood) => nogood.nogoodId);
+}
+
+/**
+ * Upserts pending `ownBodyHash` refresh requests by `${decisionId}:${fileId}:${headingSlug}`,
+ * treating an empty `update` array (`[]`) as an explicit-clear signal.
+ */
+export function reducePendingHashRefreshes(
+  current: readonly PendingHashRefresh[],
+  update: readonly PendingHashRefresh[],
+): PendingHashRefresh[] {
+  if (update.length === 0) {
+    return [];
+  }
+  return upsertByKey(
+    current,
+    update,
+    (refresh) => `${refresh.decisionId}:${refresh.fileId}:${refresh.headingSlug}`,
+  );
+}
+
+/**
+ * Last-write replacement for the active `nogoods` channel.
+ */
+export function reduceNogoods(
+  _current: readonly ScopedSemanticNogood[],
+  update: readonly ScopedSemanticNogood[],
+): ScopedSemanticNogood[] {
+  return [...update];
+}
+
+/**
+ * Deduplicated set-union for `deferredStaleDecisionIds` with explicit-clear (`[]`).
+ */
+export function reduceDeferredStaleDecisionIds(
+  current: readonly string[],
+  update: readonly string[],
+): string[] {
+  return mergeUniqueIdsWithExplicitClear(current, update);
+}
+
+/**
+ * Deduplicated set-union for `cutoff_surviving_ids` with explicit-clear (`[]`).
+ */
+export function reduceCutoffSurvivingIds(
+  current: readonly string[],
+  update: readonly string[],
+): string[] {
+  return mergeUniqueIdsWithExplicitClear(current, update);
+}
+
+/**
+ * Upserts prose-reference sync targets by `${fileId}:${headingSlug}`,
+ * treating an empty `update` array (`[]`) as an explicit-clear signal.
+ */
+export function reduceProseRefSyncTargets(
+  current: readonly SectionInvalidationTarget[],
+  update: readonly SectionInvalidationTarget[],
+): SectionInvalidationTarget[] {
+  if (update.length === 0) {
+    return [];
+  }
+  return upsertByKey(
+    current,
+    update,
+    (target) => `${target.fileId}:${target.headingSlug}`,
+  );
+}
+
+/**
+ * Deduplicated set-union for `stale_regeneration_queue` with explicit-clear (`[]`).
+ */
+export function reduceStaleRegenerationQueue(
+  current: readonly string[],
+  update: readonly string[],
+): string[] {
+  return mergeUniqueIdsWithExplicitClear(current, update);
+}
+
+/**
+ * Deduplicated set-union for `regenerated_decision_ids` with explicit-clear (`[]`).
+ */
+export function reduceRegeneratedDecisionIds(
+  current: readonly string[],
+  update: readonly string[],
+): string[] {
+  return mergeUniqueIdsWithExplicitClear(current, update);
+}
+
+/**
+ * Clamps `revalidation_wave_depth` within `[0, MAX_REVALIDATION_WAVES]`.
+ */
+export function reduceRevalidationWaveDepth(
+  _current: number,
+  update: number,
+): number {
+  return Math.max(0, Math.min(MAX_REVALIDATION_WAVES, update));
+}
+
+/**
+ * Last-write replacement for `searchLoopOrigin`.
+ */
+export function reduceSearchLoopOrigin(
+  _current: SearchLoopOrigin,
+  update: SearchLoopOrigin,
+): SearchLoopOrigin {
+  return update;
+}
+
+/**
+ * Last-write replacement for `bypassRelationalLinkingForStaleChild`.
+ */
+export function reduceBypassRelationalLinkingForStaleChild(
+  _current: boolean,
+  update: boolean,
+): boolean {
+  return update;
 }
