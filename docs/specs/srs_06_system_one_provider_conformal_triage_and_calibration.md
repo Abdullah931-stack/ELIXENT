@@ -8,7 +8,7 @@
 | **Companion ADRs & SRS** | [`ADR-010`](../architecture/adrs/adr_010_replay_safe_node_boundary_topology.md), [`ADR-014`](../architecture/adrs/adr_014_deterministic_change_weight_and_anti_domino_gate.md), [`ADR-015`](../architecture/adrs/adr_015_two_tier_workspace_undo_and_turn_rollback.md), [`ADR-017`](../architecture/adrs/adr_017_elixent_htms_paradigm_lifecycle_and_atomic_projection.md), [`ADR-018`](../architecture/adrs/adr_018_scoped_semantic_nogood_registry_and_hard_veto.md), [`ADR-019`](../architecture/adrs/adr_019_post_discovery_lazy_semantic_drift_guard.md) · [`SRS-01`](./srs_01_agent_orchestration_decision_graph_and_weight_engine.md), [`SRS-03`](./srs_03_editor_tabs_multi_ghost_review_and_two_tier_undo.md), [`SRS-04`](./srs_04_multi_provider_ai_gateway_and_wallet_metering.md), [`SRS-05`](./srs_05_htms_truth_maintenance_nogoods_and_drift_guard.md) |
 | **Reference Baseline** | `Elixent v0.29.0` (`Vite 6 SPA + TanStack Router + Hono RPC`) |
 | **Target Repository Scope** | `../../src/lib/jev/client.ts`, `../../src/lib/jev/conformal-classifier.ts`, `../../src/lib/jev/calibration-store.ts`, `../../src/core/agent/nodes/jev-scoring-nodes.ts`, `../../src/core/agent/nodes/hitl-nodes.ts`, `../../src/core/agent/schemas/decision-schemas.ts`, `../../src/config/models.config.json`, `../../src/components/agent/hitl-question-card.tsx` |
-| **Status** | `PLANNED / ACCEPTED — Architectural Stabilization` |
+| **Status** | `Phase 4 Core Implemented (v0.33.0 — SystemOneProvider, Dual-Space Conformal Triage & CalibrationStore v2 in src/lib/jev/{client,conformal-classifier,calibration-store}.ts; calibrationPriors Retired from models.config.json & derivation.ts); Node 4/5/6/PSVG, UI Wiring & Facade Removal Planned (Phases 5–6)` |
 
 ---
 
@@ -148,6 +148,7 @@ export interface SystemOneProvider {
     workspaceEvidence?: readonly GroundedWorkspaceEvidence[],
   ): SystemOneLocale;
   getActiveMaxQuestionsPerRequest(): number;
+  setEmpiricalEceDegraded(degraded: boolean): void;
   evaluateDecisionsPass1(
     items: readonly GroundedDecisionEvaluationRequestItem[],
     options?: { readonly abortSignal?: AbortSignal },
@@ -432,6 +433,7 @@ export interface NoulTriageResult {
   readonly runnerUpOptionKey: string | null;
   readonly dominanceMargin: number; // p_(1) - p_(2)
   readonly clampedProbabilities: Readonly<Record<string, number>>;
+  readonly requiresTier2Escalation?: boolean; // Set true when Gate #2 jaggedness escalates disagreeing winners to Pass 2 / Tier 2
   readonly vetoedByNogoodId?: string; // Matches SRS-05 §3.4 findViolatedActiveNogood contract
   readonly reason?: string;
 }
@@ -735,7 +737,7 @@ Files: `../../src/config/models.config.json` & `../../src/lib/jev/calibration-st
    - Every registered `SINGLE_PASS_DECISION` model MUST ship an offline paired calibration table built on **$N_0 \ge 200$** exchangeable labeled decisions with **`>= 30%` Arabic/RTL workspace stratification** (`arabicShareRatio >= 0.30`), raised to **$N_0 = 400$** if bootstrap variance exceeds `±0.05` (Gate #5).
    - Conditional Pass-2 quantile $\hat{q}_{\text{APS}}^{\text{cond}}$ MUST be calibrated on **$N_{0,\text{pass2}} \ge 200$** real Pass-1 escalated decisions evaluated over $\mathcal{C}_{\text{out}}(x) \cup \{\text{"equally\_viable\_user\_preference"}\}$ (`>= 30%` Arabic/RTL).
 4. **Monotonic Quantile Ordering Validation & `models.config.json` / `ModelRegistryEntry` Mapping (Fixes Legacy `qHatCore05 < qHatPeriph20` Inversion):**
-   - In `../../src/config/models.config.json` and `ModelRegistryEntry` (`../../src/lib/metering/derivation.ts:19–27`, coordinated with [`SRS-04`](./srs_04_multi_provider_ai_gateway_and_wallet_metering.md)), add `readonly offlineCalibration?: ModelOfflineCalibrationTable | null;` alongside the deprecated legacy `calibrationPriors` field (retained nullable during migration and superseded by `offlineCalibration` for all `SINGLE_PASS_DECISION` models).
+   - In `../../src/config/models.config.json` and `ModelRegistryEntry` (`../../src/lib/metering/derivation.ts`, coordinated with [`SRS-04`](./srs_04_multi_provider_ai_gateway_and_wallet_metering.md)), `readonly offlineCalibration?: ModelOfflineCalibrationTable | null;` is the sole calibration schema on all `SINGLE_PASS_DECISION` models (`calibrationPriors` was retired cleanly in Phase 4 `v0.33.0`).
    - `validateOfflineCalibrationTable(table)` MUST execute at module initialization / load time and throw a fail-closed configuration error if monotonic ordering is violated:
      - `tiers.STRICT_05.qHatPlus >= tiers.MODERATE_10.qHatPlus >= tiers.RELAXED_20.qHatPlus`
      - `tiers.STRICT_05.qHatMinus >= tiers.MODERATE_10.qHatMinus >= tiers.RELAXED_20.qHatMinus`

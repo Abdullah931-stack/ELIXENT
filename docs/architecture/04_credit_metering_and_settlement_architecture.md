@@ -4,7 +4,7 @@
 | :--- | :--- |
 | **Document ID** | `ELIXENT-ARCH-04` |
 | **Classification** | `LIVING SUBSYSTEM SPEC` (`src/lib/metering/*`, `src/server/services/ai-settlement-service.ts`, `src/server/services/billing-service.ts`) |
-| **Version & Status** | `v3.2 — Updated in Phase 1 (v0.30.0 — Multi-Provider Model Registry, AI Gateway Resilience, Lua Hardening & Balance Reconciliation)` |
+| **Version & Status** | `v3.3 — Updated in Phase 1 (v0.30.0 — Multi-Provider Model Registry, AI Gateway Resilience, Lua Hardening & Balance Reconciliation) & Phase 4 (v0.33.0 — calibrationPriors Retired & Multi-Model SystemOneProvider Cost Aggregation)` |
 | **SSOT Scope** | Economic model specification (`Micro-Credits` / `BigInt`), Lean Dynamic Model Registry (`Lean Model Registry`), automatic derivation equations for the three execution modes, idempotent pre-node gate wrapper (`withMeteredNodeGate`), stream governor and backpressure valve (`StreamGovernor`), bifurcated settlement engine (`Redis Lua + scheduleAfterResponse()`), and cold-start protocol (`Flush-First Cold Start`). |
 | **Suite Index** | • [01_architecture_vision_and_adrs](./01_architecture_vision_and_adrs.md)<br>• [02_agent_orchestration_and_decision_engine](./02_agent_orchestration_and_decision_engine.md)<br>• [03_workspace_ast_editor_and_vault_integration](./03_workspace_ast_editor_and_vault_integration.md)<br>• [05_data_contracts_and_lugx_migration_plan](./05_data_contracts_and_lugx_migration_plan.md) |
 
@@ -54,8 +54,7 @@ The model registry in `src/config/models.config.json` is indexed by unique model
 | **`creditsPer1kCacheRead`** | `number \| null` | Pricing rate per $1,000$ cached input tokens read from prompt cache. Explicitly `null` when the model/provider does not support context caching (cached tokens bill at `creditsPer1kInput`). |
 | **`creditsPer1kOutput`** | `number` | Pricing rate per $1,000$ output tokens including visible text and reasoning tokens (`0` for all five `SINGLE_PASS_DECISION` entries). |
 | **`fallbackModelIds`** | `string[] \| undefined` | Ordered fallback candidates traversed on `503` overload or `CircuitBreakerOpenError` failover on `STREAMING_GENERATIVE` models (`visitedModels` prevents cycles). |
-| **`offlineCalibration`** | `ModelOfflineCalibrationTable \| null \| undefined` | Paired offline conformal calibration table (`unified` + optional `localePartitions.en`/`ar` with `STRICT_05`, `MODERATE_10`, `RELAXED_20` quantile entries) for System 1 triage models; `null` for System 2 generative models. |
-| **`calibrationPriors`** | `CalibrationPriors \| null` | *(Deprecated; retained nullable during migration in favor of `offlineCalibration`)* Legacy baseline priors (`{ qHatCore05: number, qHatPeriph20: number }`). |
+| **`offlineCalibration`** | `ModelOfflineCalibrationTable \| null \| undefined` | Paired offline conformal calibration table (`unified` + optional `localePartitions.en`/`ar` with `STRICT_05`, `MODERATE_10`, `RELAXED_20` quantile entries, validated fail-closed at startup by `validateOfflineCalibrationTable` in `src/lib/jev/calibration-store.ts`) for System 1 triage models; `null` for System 2 generative models. *(Legacy `calibrationPriors` retired in Phase 4 `v0.33.0`.)* |
 
 ```json
 {
@@ -82,8 +81,7 @@ The model registry in `src/config/models.config.json` is indexed by unique model
           "enablePass2StrictAutoApproval": false,
           "calibratedAt": "2026-11-01T00:00:00.000Z"
         }
-      },
-      "calibrationPriors": null
+      }
     },
     "google/gemini-3.1-pro": {
       "modelId": "google/gemini-3.1-pro",
@@ -93,8 +91,7 @@ The model registry in `src/config/models.config.json` is indexed by unique model
       "creditsPer1kCacheRead": 0.3125,
       "creditsPer1kOutput": 5.00,
       "fallbackModelIds": ["google/gemini-3.8-flash"],
-      "offlineCalibration": null,
-      "calibrationPriors": null
+      "offlineCalibration": null
     }
   }
 }
@@ -245,6 +242,7 @@ In Phase 11, user-facing quota displays were migrated from legacy word-count met
   - `src/lib/metering/cold-start.ts` — `ensureWalletLoadedFlushFirst`
   - `src/lib/metering/stream-governor.ts` — `StreamGovernor` (`initializeLease`, 500ms Local Hold & Abort)
   - `src/lib/metering/node-gate.ts` — `withMeteredNodeGate` (Higher-Order Metered Node Gate)
+  - `src/lib/jev/client.ts` — `computeSystemOneMultiModelCostMicro` (`$0`-output multi-model input/cache-read cost aggregation for `SystemOneProvider`)
   - `src/server/services/ai-settlement-service.ts` — `flushPendingSettlementsToPostgres`, `getUserCreditBalance`, `getEffectiveUserCreditBalance`
   - `src/config/tiers.config.ts` — `creditAllocationMicro` and `creditsDisplay` per tier
   - `src/server/services/billing-service.ts` — `recordCreditTopup`, `executeRedisDualWrite`
@@ -262,5 +260,5 @@ In Phase 11, user-facing quota displays were migrated from legacy word-count met
   - `src/test/ai/ai-wave1-gateway.test.ts` — Multi-provider `resolveLanguageModel`, key cooldown scoping, pre-TTFT stream replay, and acyclic fallback chain tests
   - `src/test/server/billing-service.test.ts` — Billing service and top-up unit tests
   - `src/test/api/stripe-webhook.test.ts` — Stripe webhook and dual-write tests
-- **Phase Closure Dossiers:** [`docs/records/closures/elixent-execution/phase-04-flush-first-cold-start-and-settlement.md`](../records/closures/elixent-execution/phase-04-flush-first-cold-start-and-settlement.md), [`docs/records/closures/architectural-stabilization/phase-01-multi-provider-model-registry-ai-gateway-resilience-and-metering-hardening.md`](../records/closures/architectural-stabilization/phase-01-multi-provider-model-registry-ai-gateway-resilience-and-metering-hardening.md)
+- **Phase Closure Dossiers:** [`docs/records/closures/elixent-execution/phase-04-flush-first-cold-start-and-settlement.md`](../records/closures/elixent-execution/phase-04-flush-first-cold-start-and-settlement.md), [`docs/records/closures/architectural-stabilization/phase-01-multi-provider-model-registry-ai-gateway-resilience-and-metering-hardening.md`](../records/closures/architectural-stabilization/phase-01-multi-provider-model-registry-ai-gateway-resilience-and-metering-hardening.md), [`docs/records/closures/architectural-stabilization/phase-04-unified-system-one-provider-dual-space-conformal-triage-and-calibration.md`](../records/closures/architectural-stabilization/phase-04-unified-system-one-provider-dual-space-conformal-triage-and-calibration.md)
 
