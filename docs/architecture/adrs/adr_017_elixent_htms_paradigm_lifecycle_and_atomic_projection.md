@@ -4,7 +4,7 @@
 | :--- | :--- |
 | **ADR Identifier** | `ADR-017` (`ELIXENT-ADR-017`) |
 | **Classification** | `STANDALONE ARCHITECTURAL DECISION RECORD (ADR)` |
-| **Status** | `Accepted (Planned / New)` |
+| **Status** | `Accepted — Core Types, Mark-Stale, Provisional Projection & IN-Only Helpers Implemented in Phase 2 (v0.31.0); Runtime & UI Wiring Planned (Phases 3–6)` |
 | **Supersedes / Amends** | Amends [`ADR-002`](../01_architecture_vision_and_adrs.md) (§3.2), destructive cascade eviction and eager ledger mutation in [`02_agent_orchestration_and_decision_engine.md`](../02_agent_orchestration_and_decision_engine.md) (§5.2), [`ADR-010`](./adr_010_replay_safe_node_boundary_topology.md), [`ADR-012`](./adr_012_json_decision_ledger_and_graph_traversal.md), and [`ADR-014`](./adr_014_deterministic_change_weight_and_anti_domino_gate.md) |
 | **Companion ADRs** | [`ADR-013`](./adr_013_epistemic_framing_decoupling_system2_system1.md) · [`ADR-015`](./adr_015_two_tier_workspace_undo_and_turn_rollback.md) · [`ADR-016`](./adr_016_zk_encryption_granularity_and_ephemeral_ai_bridge.md) · [`ADR-018`](./adr_018_scoped_semantic_nogood_registry_and_hard_veto.md) *(Planned / New)* · [`ADR-019`](./adr_019_post_discovery_lazy_semantic_drift_guard.md) *(Planned / New)* · [`ADR-021`](./adr_021_dual_space_conformal_triage_and_hitl_pruning.md) *(Planned / New)* |
 | **Governing Execution Plan** | `ELIXENT-EXECUTION-PLAN` |

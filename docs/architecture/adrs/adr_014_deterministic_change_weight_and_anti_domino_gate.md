@@ -4,7 +4,7 @@
 | :--- | :--- |
 | **ADR Identifier** | `ADR-014` (`ELIXENT-ADR-014`) |
 | **Classification** | `STANDALONE ARCHITECTURAL DECISION RECORD (ADR)` |
-| **Status** | `Accepted (4-Source Baseline Superseded by 6-Component Locally Monotonic Model; Planned / New Extensions Marked)` |
+| **Status** | `Accepted — 6-Component Weight, Post-Order DFS EE2, 3-Zone Routing & Hybrid Retrieval Implemented in Phase 2 (v0.31.0); Node 4/5/7 Runtime Wiring Planned (Phase 5)` |
 | **Supersedes / Amends** | Supersedes prior `ADR-014` (`[45, 25, 20, 10]` 4-source formula); amends `REOPENS_OR_OVERRIDES` eviction in [`02_agent_orchestration_and_decision_engine.md`](../02_agent_orchestration_and_decision_engine.md) (§5.2), `../../src/core/agent/atms/invalidation.ts`, `../../src/core/agent/atms/candidate-retriever.ts`, `../../src/core/agent/nodes/assumption-and-linker-nodes.ts`, and `../../src/core/agent/schemas/decision-schemas.ts` |
 | **Governing Execution Plan** | `ELIXENT-EXECUTION-PLAN` |
 | **Companion ADRs** | [`ADR-010`](./adr_010_replay_safe_node_boundary_topology.md), [`ADR-017`](./adr_017_elixent_htms_paradigm_lifecycle_and_atomic_projection.md) *(Planned / New)*, [`ADR-019`](./adr_019_post_discovery_lazy_semantic_drift_guard.md) *(Planned / New)*, [`ADR-021`](./adr_021_dual_space_conformal_triage_and_hitl_pruning.md) *(Planned / New)*, [`ADR-022`](./adr_022_offline_conformal_calibration_and_dual_layer_drift_monitoring.md) *(Planned / New)* |

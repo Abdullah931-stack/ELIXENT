@@ -4,7 +4,7 @@
 | :--- | :--- |
 | **Document ID** | `ELIXENT-ARCH-03` |
 | **Classification** | `LIVING SUBSYSTEM SPEC` (`src/core/workspace/*`, `src/core/ast/*`, `src/components/editor/markdown/*`, `src/lib/vault/*`) |
-| **Version & Status** | `v3.3 — Updated in Phase 5 (v0.28.0)` |
+| **Version & Status** | `v3.4 — Updated in Stabilization Phase 2 (v0.31.0)` |
 | **SSOT Scope** | Unified Workspace Provider contract (`IWorkspaceProvider`), Hybrid AST and Lexical Search Engine (`Hybrid AST + Lexical/BM25 Search`), Fence-Aware Heading Slicer (`Fence-Aware Slicer`), Multi-Hunk Ghost Preview protocol (`Multi-Hunk Ghost`) and Incremental Sync with `Diff3` and `ETag`, and Zero-Knowledge Vault boundaries (`vault_ref://` and `EphemeralVaultMemoryMap`). |
 | **Suite Index** | • [01_architecture_vision_and_adrs](./01_architecture_vision_and_adrs.md)<br>• [02_agent_orchestration_and_decision_engine](./02_agent_orchestration_and_decision_engine.md)<br>• [04_credit_metering_and_settlement_architecture](./04_credit_metering_and_settlement_architecture.md)<br>• [05_data_contracts_and_lugx_migration_plan](./05_data_contracts_and_lugx_migration_plan.md) |
 
@@ -24,7 +24,8 @@ export interface HeadingNode {
   endLine: number;
   startOffset: number;
   endOffset: number;
-  contentHash: string;
+  contentHash: string; // 64-char full-subtree SHA-256 (retained for Diff3)
+  readonly ownBodyHash: string; // 32-char direct-body-only SHA-256 prefix (ADR-019)
 }
 
 export interface LexicalMatchResult {
@@ -58,12 +59,12 @@ export interface WorkspaceTreeEntry {
   readonly updatedAt: string;
 }
 
-export interface DecisionLedgerDocument {
-  schemaVersion: string;
-  workspaceId: string;
-  updatedAt: string;
-  decisions: Record<string, unknown>;
-  [key: string]: unknown;
+export type { DecisionLedgerDocument } from "@/core/agent/atms/dag";
+
+export interface DecisionLedgerReadResult {
+  readonly document: DecisionLedgerDocument;
+  readonly version: number;
+  readonly etag: string;
 }
 
 export interface SectionReadResult {
@@ -73,6 +74,7 @@ export interface SectionReadResult {
   contentOrVaultRef: string;
   isVaultRef: boolean;
   readonly sectionHash: string;
+  readonly ownBodyHash: string;
   readonly fileEtag: string;
   readonly fileVersion: number;
 }
@@ -134,8 +136,8 @@ export interface IWorkspaceProvider {
     fileId: string;
   }): Promise<{ fileId: string; deletedAt: string }>;
 
-  /** Reads the workspace's canonical decisions.ledger.json document (initializing v2.0 if absent) */
-  readDecisionLedger(): Promise<DecisionLedgerDocument>;
+  /** Reads the workspace's canonical decisions.ledger.json document alongside OCC tokens (initializing v2.1.0 if absent) */
+  readDecisionLedger(): Promise<DecisionLedgerReadResult>;
 
   /** Atomically writes the updated decisions.ledger.json document with optional OCC checks */
   writeDecisionLedger(
@@ -181,7 +183,7 @@ export class DecisionLedgerConflictError extends Error {
 | Operational Dimension | Cloud Implementation (`CloudPostgresWorkspaceProvider`) | Desktop Implementation (`DesktopLocalFsWorkspaceProvider`) |
 | :--- | :--- | :--- |
 | **File Source** | PostgreSQL `files` table (`src/server/db/schema/files.ts`) scoped strictly to `(userId, workspaceId)`, excluding `deletedAt IS NOT NULL` and `isAiExcluded = true`, plus transient `EphemeralVaultMemoryMap` and `liveDocumentSnapshots` (for open editor tabs). Closed unencrypted clean merges persist directly to `schema.files` with `eq(schema.files.version, file.version)` OCC (`409 FILE_VERSION_CONFLICT`). | Local filesystem (`node:fs/promises`) + local `SQLite` index in Electron. |
-| **Permission & Workspace Verification** | Verifies `files.userId === userId` (`404 WorkspaceFileAccessDeniedError` on missing/excluded), enforces `files.workspaceId === this.workspaceId` (`403 CrossWorkspaceAccessForbiddenError` on cross-workspace access), blocks `decision_ledger` deletion (`403 DECISION_LEDGER_DELETE_FORBIDDEN`), enforces OCC on `writeDecisionLedger` (`409 DecisionLedgerConflictError`), and checks `userVaultProfiles.allowAIOnEncryptedFiles` (`403 VaultAIAccessDeniedError`). | Local OS permissions for the open workspace directory. |
+| **Permission & Workspace Verification** | Verifies `files.userId === userId` (`404 WorkspaceFileAccessDeniedError` on missing/excluded), enforces `files.workspaceId === this.workspaceId` (`403 CrossWorkspaceAccessForbiddenError` on cross-workspace access), blocks `decision_ledger` deletion (`403 DECISION_LEDGER_DELETE_FORBIDDEN`), enforces atomic SQL `OCC` (`WHERE ... eq(schema.files.version, expectedVersion)` + `.returning({ id })`) and compact `v2.1.0` JSON serialization on `writeDecisionLedger` (`409 DecisionLedgerConflictError`), blocks plaintext `writeDecisionLedger` in encrypted workspaces/ledgers (`403 VaultAIAccessDeniedError`), and checks `userVaultProfiles.allowAIOnEncryptedFiles` (`403 VaultAIAccessDeniedError`). | Local OS permissions for the open workspace directory. |
 | **Lexical Search Engine** | Fast in-memory `BM25 / Regex` scanner over `fileIds` (or all non-excluded workspace documents when `fileIds` is omitted). | `SQLite FTS5` index + `Tree-sitter` AST for large code repositories. |
 
 ## 2. Hybrid AST and Lexical Search Engine (`Hybrid AST + Lexical/BM25 Engine`)
@@ -197,7 +199,7 @@ Therefore, `src/core/ast/heading-slicer.ts` implements a CommonMark §4.2 and §
 2. **Section Span Calculation (`Section Span Calculation`):** The span of each heading $H_k$ (at level $L \in [1, 6]$) extends from its starting line up to the line immediately preceding the next heading with a level **less than or equal to $L$** ($L_{\text{next}} \le L$), guaranteeing that the section encapsulates all of its paragraphs and sub-headings (`Sub-headings`) as a cohesive structural unit.
 3. **Parent Heading Breadcrumb Generation (`Heading Breadcrumb`):** The slicer maintains a hierarchical stack (`Heading Stack`) during scanning to generate the full structural path for every section and sub-heading (e.g., `"3. Economic Model > 3.4. Derivation Equations"`).
 4. **Unicode Heading Slug Generation (`generateHeadingSlug`):** Produces URL-friendly slugs preserving Arabic, Latin, and numeric characters while resolving duplicate collisions within the document via numeric suffixing (`base-1`, `base-2`).
-5. **Pure TypeScript FIPS 180-4 SHA-256 Hashing (`computeSectionHash`):** Computes a deterministic 64-character lowercase hex SHA-256 digest of normalized section content (`\0` removed, CRLF/CR to LF, Unicode NFC). Uses a pure bitwise implementation with zero `node:crypto` imports, guaranteeing 100% browser client bundle safety.
+5. **Pure TypeScript FIPS 180-4 SHA-256 Hashing (`computeSectionHash` & `ownBodyHash`):** Computes a deterministic 64-character lowercase hex SHA-256 digest of normalized section content (`\0` removed, CRLF/CR to LF, Unicode NFC) for `HeadingNode.contentHash` (retained intact for `Diff3`), alongside `OWN_BODY_HASH_HEX_LENGTH = 32` (`HeadingNode.ownBodyHash`, 128-bit prefix over normalized direct-body lines stopping before the first subsequent heading of any level per [`ADR-019`](./adrs/adr_019_post_discovery_lazy_semantic_drift_guard.md)). Uses a pure bitwise implementation with zero `node:crypto` imports, guaranteeing 100% browser client bundle safety.
 6. **Section Extraction (`extractSectionBySlug`):** Extracts targeted section metadata, full `sectionContent`, and subordinate `sectionBody` excluding the heading line.
 
 ### 2.2. Hybrid Search Coupled with Structural Breadcrumb (`Lexical BM25 + AST Breadcrumb`)
@@ -434,11 +436,16 @@ Because the `files.content` column in PostgreSQL stores `AES-256-GCM` ciphertext
    - Sliced sections are stored transiently via `storeEphemeralVaultSection(fileId, headingSlug, plaintext)`, which returns an opaque pointer formatted as:
      $$\text{vault\_ref://}\{fileId\}\#\{headingSlug\}$$
    - Pointer formatting and inspection are validated by `formatVaultRef(fileId, headingSlug)` and `isVaultRef(value)`.
-3. **Just-In-Time Prompt Resolution (`resolveVaultRefJustInTime`):**
-   - When `assumption_analyzer_node` or `document_writer_node` needs to pass evidence to the LLM or retrieve `baseSectionContent` for 3-way merge, the prompt builder (`Prompt Resolver`) dereferences the `vault_ref://` pointer from `EphemeralVaultMemoryMap` in transient memory at the exact moment of dispatch without mutating the `state` object:
+3. **Just-In-Time Prompt Resolution & Pre-Checkpoint Redaction (`resolveVaultRefJustInTime`, `redactVaultPlaintextsForState`):**
+   - When prompt compilers or `document_writer_node` need to pass evidence to an LLM or retrieve `baseSectionContent` for 3-way merge, the caller dereferences the `vault_ref://` pointer from `EphemeralVaultMemoryMap` in transient memory at the exact moment of dispatch without mutating the `state` object:
      ```typescript
-     export function resolveVaultRefJustInTime(text: string): string;
+     export function resolveVaultRefJustInTime(
+       text: string,
+       options?: { maxChars?: number }
+     ): string;
+     export function redactVaultPlaintextsForState(input: string): string;
      ```
+   - `options.maxChars` allows LLM prompt callers to truncate dereferenced excerpts (e.g. `2,400` chars) while `mergeSectionThreeWay` dereferences full un-truncated `Diff3` content. `redactVaultPlaintextsForState` scrubs active vault plaintexts (`>= 4` chars, raw/trimmed/JSON-escaped) with `"[REDACTED_VAULT_CONTEXT]"` prior to `AgentGraphState` / ledger persistence.
    - Invariant 1 (Fast-Path): If `text` contains no `vault_ref://` prefix, returns immediately without allocating maps.
    - Invariant 2 (Scope Check): If text contains pointers but executes outside an active scope, throws `EphemeralVaultResolutionError`.
    - Invariant 3 (Zeroed Memory Rejection): Throws `EphemeralVaultResolutionError` if the target buffer has been wiped.

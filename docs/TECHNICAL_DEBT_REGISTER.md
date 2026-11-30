@@ -2,10 +2,10 @@
 
 Living register of known technical debt, accepted risks, and deferred work.
 Each entry records the decision owner and the mitigation currently in place.
-Last reviewed: 2026-11-29 (v0.30.0 — Phase 1: Multi-Provider Model Registry, AI Gateway Resilience, Metering Lua Hardening & Credit Balance Reconciliation).
+Last reviewed: 2026-11-29 (v0.31.0 — Phase 1 AI Gateway & Metering + Phase 2 AST ownBodyHash, Workspace Ledger OCC v2.1.0, Elixent HTMS Core, ScopedSemanticNogood & 6-Component Change Weight).
 
 <!-- BEGIN:SSOT_TEST_METRICS_INLINE -->
-**Active Verification Baseline:** 167 unit suites (3423 tests) · 22 live suites (101 tests) · 18 E2E specs (20 journeys) — 100% Passing.
+**Active Verification Baseline:** 168 unit suites (3477 tests) · 22 live suites (101 tests) · 18 E2E specs (20 journeys) — 100% Passing.
 <!-- END:SSOT_TEST_METRICS_INLINE -->
 
 ---
