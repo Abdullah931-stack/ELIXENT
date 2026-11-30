@@ -70,7 +70,7 @@ const {
   mockSyncUserToDatabase,
   mockGetUserProfile,
   mockUpdateUserProfile,
-  mockGetUserCreditBalance,
+  mockGetEffectiveUserCreditBalance,
   mockGetUser,
   mockListUserWorkspaces,
   mockCreateWorkspace,
@@ -103,7 +103,7 @@ const {
   mockSyncUserToDatabase: vi.fn(),
   mockGetUserProfile: vi.fn(),
   mockUpdateUserProfile: vi.fn(),
-  mockGetUserCreditBalance: vi.fn(),
+  mockGetEffectiveUserCreditBalance: vi.fn(),
   mockGetUser: vi.fn(),
   mockListUserWorkspaces: vi.fn(),
   mockCreateWorkspace: vi.fn(),
@@ -153,7 +153,8 @@ vi.mock("@/server/actions/auth-actions", () => ({
 }));
 
 vi.mock("@/server/services/ai-settlement-service", () => ({
-  getUserCreditBalance: (...args: unknown[]) => mockGetUserCreditBalance(...args),
+  getEffectiveUserCreditBalance: (...args: unknown[]) =>
+    mockGetEffectiveUserCreditBalance(...args),
 }));
 
 vi.mock("@/server/actions/workspaces", () => ({
@@ -1181,12 +1182,12 @@ describe("Wave 3.2 Hono RPC Routes (src/server/routes/rpc.routes.ts)", () => {
       expect(res.status).toBe(401);
       const json = await res.json();
       expect(json).toEqual({ success: false, error: "Unauthorized" });
-      expect(mockGetUserCreditBalance).not.toHaveBeenCalled();
+      expect(mockGetEffectiveUserCreditBalance).not.toHaveBeenCalled();
     });
 
     it("GET /billing/credit-balance: returns 200 with balanceMicro string when user is authenticated", async () => {
       mockGetUser.mockResolvedValueOnce({ id: "usr_billing_verified" });
-      mockGetUserCreditBalance.mockResolvedValueOnce(BigInt(250000000));
+      mockGetEffectiveUserCreditBalance.mockResolvedValueOnce(BigInt(250000000));
 
       const res = await rpcRoutes.request("/billing/credit-balance", { method: "GET" });
 
@@ -1196,7 +1197,7 @@ describe("Wave 3.2 Hono RPC Routes (src/server/routes/rpc.routes.ts)", () => {
         success: true,
         balanceMicro: "250000000",
       });
-      expect(mockGetUserCreditBalance).toHaveBeenCalledWith("usr_billing_verified");
+      expect(mockGetEffectiveUserCreditBalance).toHaveBeenCalledWith("usr_billing_verified");
     });
   });
 

@@ -1,6 +1,7 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
 import {
   getUserCreditBalance,
+  getEffectiveUserCreditBalance,
   flushPendingSettlementsToPostgres,
   computeRequestHash,
 } from "@/server/services/ai-settlement-service";
@@ -142,6 +143,23 @@ const mockDb = vi.hoisted(() => {
   };
 });
 
+const { mockIsRedisConfigured, mockRedisClient, mockRedisPending } = vi.hoisted(() => {
+  const mockRedisPending = new Map<string, Map<string, string>>();
+  const mockIsRedisConfigured = vi.fn(() => false);
+  const mockRedisClient = {
+    hgetall: vi.fn(async (key: string) => {
+      const map = mockRedisPending.get(key);
+      return map ? Object.fromEntries(map.entries()) : {};
+    }),
+  };
+  return { mockIsRedisConfigured, mockRedisClient, mockRedisPending };
+});
+
+vi.mock("@/lib/redis", () => ({
+  isRedisConfigured: mockIsRedisConfigured,
+  redis: mockRedisClient,
+}));
+
 vi.mock("@/server/db", () => ({
   db: mockDb,
 }));
@@ -221,6 +239,12 @@ describe("AI Settlement Service & Flush Engine (ai-settlement-service.ts)", () =
 
   beforeEach(() => {
     vi.clearAllMocks();
+    mockIsRedisConfigured.mockReturnValue(false);
+    mockRedisPending.clear();
+    mockRedisClient.hgetall.mockImplementation(async (key: string) => {
+      const map = mockRedisPending.get(key);
+      return map ? Object.fromEntries(map.entries()) : {};
+    });
     usersTable = new Map();
     ledgerTable = new Map();
 
@@ -263,6 +287,48 @@ describe("AI Settlement Service & Flush Engine (ai-settlement-service.ts)", () =
 
       const balance = await getUserCreditBalance(userId);
       expect(balance).toBe(largeBalance);
+    });
+  });
+
+  describe("getEffectiveUserCreditBalance (Wave 1.2)", () => {
+    it("combines PG balance with signed deltaMicro and legacy actualTotalCostMicro/actualCostMicro pending settlements", async () => {
+      mockIsRedisConfigured.mockReturnValue(true);
+      const pendingKey = REDIS_KEYS.pendingSettlements(userId);
+      mockRedisPending.set(
+        pendingKey,
+        new Map([
+          ["op_signed", JSON.stringify({ deltaMicro: "-150000" })],
+          ["op_legacy_total", JSON.stringify({ actualTotalCostMicro: 50_000 })],
+          ["op_legacy_cost", JSON.stringify({ actualCostMicro: 25_000 })],
+          ["op_corrupt_json", "{not-valid-json"],
+        ])
+      );
+
+      // 5_000_000 - 150_000 - 50_000 - 25_000 = 4_775_000
+      const effective = await getEffectiveUserCreditBalance(userId);
+      expect(effective).toBe(BigInt(4_775_000));
+    });
+
+    it("clamps effective balance to 0n when pending deductions exceed PG balance", async () => {
+      mockIsRedisConfigured.mockReturnValue(true);
+      mockRedisPending.set(
+        REDIS_KEYS.pendingSettlements(userId),
+        new Map([["op_large", JSON.stringify({ deltaMicro: "-9000000" })]])
+      );
+
+      const effective = await getEffectiveUserCreditBalance(userId);
+      expect(effective).toBe(BigInt(0));
+    });
+
+    it("degrades safely to PG balance when Redis is unconfigured or hgetall throws", async () => {
+      // Case 1: Redis unconfigured
+      mockIsRedisConfigured.mockReturnValue(false);
+      expect(await getEffectiveUserCreditBalance(userId)).toBe(BigInt(5_000_000));
+
+      // Case 2: Redis configured, hgetall fails
+      mockIsRedisConfigured.mockReturnValue(true);
+      mockRedisClient.hgetall.mockRejectedValueOnce(new Error("ECONNREFUSED"));
+      expect(await getEffectiveUserCreditBalance(userId)).toBe(BigInt(5_000_000));
     });
   });
 

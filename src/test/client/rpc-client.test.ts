@@ -95,7 +95,7 @@ const {
   mockServerGetUserProfile,
   mockServerUpdateUserProfile,
   mockServerGetUser,
-  mockServerGetUserCreditBalance,
+  mockServerGetEffectiveUserCreditBalance,
   mockServerListUserWorkspaces,
   mockServerCreateWorkspace,
   mockServerUpdateWorkspace,
@@ -128,7 +128,7 @@ const {
   mockServerGetUserProfile: vi.fn(),
   mockServerUpdateUserProfile: vi.fn(),
   mockServerGetUser: vi.fn(),
-  mockServerGetUserCreditBalance: vi.fn(),
+  mockServerGetEffectiveUserCreditBalance: vi.fn(),
   mockServerListUserWorkspaces: vi.fn(),
   mockServerCreateWorkspace: vi.fn(),
   mockServerUpdateWorkspace: vi.fn(),
@@ -177,7 +177,10 @@ vi.mock("@/server/actions/auth-actions", () => ({
 }));
 
 vi.mock("@/server/services/ai-settlement-service", () => ({
-  getUserCreditBalance: (...args: unknown[]) => mockServerGetUserCreditBalance(...args),
+  getEffectiveUserCreditBalance: (...args: unknown[]) =>
+    mockServerGetEffectiveUserCreditBalance(...args),
+  getUserCreditBalance: (...args: unknown[]) =>
+    mockServerGetEffectiveUserCreditBalance(...args),
 }));
 
 vi.mock("@/server/actions/workspaces", () => ({
@@ -553,11 +556,11 @@ describe("Typed RPC Client (`src/client/rpc-client.ts`)", () => {
 
     it("routes getCreditBalance through Hono /api/rpc/billing/credit-balance in loopback mode", async () => {
       mockServerGetUser.mockResolvedValueOnce({ id: "usr_active_credit" });
-      mockServerGetUserCreditBalance.mockResolvedValueOnce(BigInt(88000000));
+      mockServerGetEffectiveUserCreditBalance.mockResolvedValueOnce(BigInt(88000000));
 
       const balance = await getCreditBalance();
       expect(balance).toBe(BigInt(88000000));
-      expect(mockServerGetUserCreditBalance).toHaveBeenCalledWith("usr_active_credit");
+      expect(mockServerGetEffectiveUserCreditBalance).toHaveBeenCalledWith("usr_active_credit");
     });
 
     it("returns 0n from getCreditBalance when Hono returns HTTP 401 for missing session", async () => {
@@ -565,7 +568,7 @@ describe("Typed RPC Client (`src/client/rpc-client.ts`)", () => {
 
       const balance = await getCreditBalance();
       expect(balance).toBe(BigInt(0));
-      expect(mockServerGetUserCreditBalance).not.toHaveBeenCalled();
+      expect(mockServerGetEffectiveUserCreditBalance).not.toHaveBeenCalled();
     });
   });
 
@@ -896,16 +899,16 @@ describe("Typed RPC Client (`src/client/rpc-client.ts`)", () => {
     });
 
     it("executes full RPC round-trip for getCreditBalance parsing balanceMicro into BigInt", async () => {
-      mockServerGetUserCreditBalance.mockResolvedValueOnce(BigInt(500000000));
+      mockServerGetEffectiveUserCreditBalance.mockResolvedValueOnce(BigInt(500000000));
 
       const balance = await getCreditBalance();
 
       expect(balance).toBe(BigInt(500000000));
-      expect(mockServerGetUserCreditBalance).toHaveBeenCalledWith("usr_loopback");
+      expect(mockServerGetEffectiveUserCreditBalance).toHaveBeenCalledWith("usr_loopback");
     });
 
     it("executes full RPC round-trip for getCreditBalanceResult in loopback mode", async () => {
-      mockServerGetUserCreditBalance.mockResolvedValueOnce(BigInt(990000000));
+      mockServerGetEffectiveUserCreditBalance.mockResolvedValueOnce(BigInt(990000000));
 
       const result = await getCreditBalanceResult();
       expect(result).toEqual({
@@ -913,7 +916,7 @@ describe("Typed RPC Client (`src/client/rpc-client.ts`)", () => {
         balanceMicro: "990000000",
         balance: BigInt(990000000),
       });
-      expect(mockServerGetUserCreditBalance).toHaveBeenCalledWith("usr_loopback");
+      expect(mockServerGetEffectiveUserCreditBalance).toHaveBeenCalledWith("usr_loopback");
     });
 
     it("executes getCreditBalanceResult in loopback mode returning unauthorized status when unauthenticated", async () => {
@@ -926,7 +929,7 @@ describe("Typed RPC Client (`src/client/rpc-client.ts`)", () => {
         statusCode: 401,
         error: "Unauthorized",
       });
-      expect(mockServerGetUserCreditBalance).not.toHaveBeenCalled();
+      expect(mockServerGetEffectiveUserCreditBalance).not.toHaveBeenCalled();
     });
 
     it("routes workspace CRUD and decrypt-all RPCs through Hono HTTP loopback transport", async () => {

@@ -6,6 +6,7 @@ import {
   deriveStreamingGenerativeReservation,
   deriveModelReservationParameters,
   getModelRegistryEntry,
+  type ModelRegistryEntry,
 } from "@/lib/metering/derivation";
 import {
   countRawTokens,
@@ -162,21 +163,45 @@ export class InMemoryRedisEvalClient implements RedisEvalClient {
         }
       }
 
-      // 6. Allocation
+      // 6. Allocation with non-negative clamping (Wave 1.1)
       let resOutput = 0;
       if (desOutput > 0) {
         if (bal >= reqInput + desOutput) {
           resOutput = desOutput;
         } else if (zeroDust === 1) {
-          resOutput = Math.max(0, bal - reqInput);
+          const affordableOutput = Math.max(0, bal - reqInput);
+          if (affordableOutput <= 0) {
+            return JSON.stringify({
+              status: "INSUFFICIENT_CREDITS",
+              available: bal,
+              required: reqInput + Math.max(1, minOutput),
+            }) as unknown as T;
+          }
+          resOutput = affordableOutput;
         } else {
-          resOutput = desOutput;
+          const affordableOutput = Math.max(0, bal - reqInput);
+          if (affordableOutput < minOutput) {
+            return JSON.stringify({
+              status: "INSUFFICIENT_CREDITS",
+              available: bal,
+              required: reqInput + minOutput,
+            }) as unknown as T;
+          }
+          resOutput = affordableOutput;
         }
       }
 
       const totalRes = reqInput + resOutput;
+      if (totalRes > bal) {
+        return JSON.stringify({
+          status: "INSUFFICIENT_CREDITS",
+          available: bal,
+          required: totalRes,
+        }) as unknown as T;
+      }
       const newBal = bal - totalRes;
       this.wallets.set(walletKey, newBal);
+      this.ttls.set(walletKey, 86400);
 
       const existingLease = this.leases.get(leaseKey) || {};
       const updatedLease = {
@@ -204,16 +229,32 @@ export class InMemoryRedisEvalClient implements RedisEvalClient {
 
     if (script === SETTLE_OPERATION_LUA) {
       const [walletKey, leaseKey, pendingKey, _dirtyKey, stepDoneKey] = keys;
-      const [operationId, actualCostStr, payloadJson, userId] = args;
+      const [operationId, actualCostStr, payloadJson, userId, writeStepDoneStr] = args;
 
       const lease = this.leases.get(leaseKey);
       const totalReserved = Number(lease?.totalReservedMicro || 0);
       const actualCost = Number(actualCostStr);
+      const writeStepDone =
+        writeStepDoneStr !== undefined ? Number(writeStepDoneStr) : 1;
       const refund = Math.max(0, totalReserved - actualCost);
+      const overrunNeeded = Math.max(0, actualCost - totalReserved);
+      let overrunDebited = 0;
 
-      if (refund > 0) {
-        const currentBal = this.wallets.get(walletKey) ?? 0;
-        this.wallets.set(walletKey, currentBal + refund);
+      const walletExists = this.wallets.has(walletKey);
+      let newBal: number | null = null;
+      if (walletExists) {
+        if (refund > 0) {
+          const currentBal = this.wallets.get(walletKey) ?? 0;
+          this.wallets.set(walletKey, currentBal + refund);
+        } else if (overrunNeeded > 0) {
+          const currentBal = this.wallets.get(walletKey) ?? 0;
+          overrunDebited = Math.min(Math.max(0, currentBal), overrunNeeded);
+          if (overrunDebited > 0) {
+            this.wallets.set(walletKey, currentBal - overrunDebited);
+          }
+        }
+        this.ttls.set(walletKey, 86400);
+        newBal = this.wallets.get(walletKey) ?? 0;
       }
 
       this.leases.delete(leaseKey);
@@ -226,16 +267,18 @@ export class InMemoryRedisEvalClient implements RedisEvalClient {
       pending.set(String(operationId), String(payloadJson));
 
       this.dirtyWallets.add(String(userId));
-      this.stepDone.set(stepDoneKey, String(payloadJson));
-
-      const newBal = this.wallets.get(walletKey) ?? 0;
+      if (writeStepDone === 1) {
+        this.stepDone.set(stepDoneKey, String(payloadJson));
+      }
 
       return JSON.stringify({
         status: "SETTLED",
         refundMicro: refund,
+        overrunDebitedMicro: overrunDebited,
         totalReservedMicro: totalReserved,
         actualCostMicro: actualCost,
         newBalanceMicro: newBal,
+        walletWarm: walletExists,
       }) as unknown as T;
     }
 
@@ -267,18 +310,28 @@ export class InMemoryRedisEvalClient implements RedisEvalClient {
 describe("Mathematical Derivations & Tokenizer Unit Tests", () => {
   describe("Model Registry Specifications", () => {
     it("retrieves valid model specifications including velocity, context, and pricing rates", () => {
+      const geminiDecision = getModelRegistryEntry("google/gemini-decision-1");
+      expect(geminiDecision.modelId).toBe("google/gemini-decision-1");
+      expect(geminiDecision.executionMode).toBe("SINGLE_PASS_DECISION");
+      expect(geminiDecision.V).toBe(0);
+      expect(geminiDecision.creditsPer1kInput).toBe(0.10);
+      expect(geminiDecision.creditsPer1kCacheRead).toBeNull();
+      expect(geminiDecision.creditsPer1kOutput).toBe(0);
+
       const decisionModel = getModelRegistryEntry("microsoft/decision-1");
       expect(decisionModel.modelId).toBe("microsoft/decision-1");
       expect(decisionModel.executionMode).toBe("SINGLE_PASS_DECISION");
       expect(decisionModel.V).toBe(0);
       expect(decisionModel.creditsPer1kInput).toBe(0.10);
+      expect(decisionModel.creditsPer1kCacheRead).toBe(0.02);
       expect(decisionModel.creditsPer1kOutput).toBe(0);
 
       const jev = getModelRegistryEntry("typesafe/jev-1.13");
       expect(jev.modelId).toBe("typesafe/jev-1.13");
       expect(jev.executionMode).toBe("SINGLE_PASS_DECISION");
       expect(jev.V).toBe(0);
-      expect(jev.creditsPer1kInput).toBe(0.15);
+      expect(jev.creditsPer1kInput).toBe(0.042);
+      expect(jev.creditsPer1kCacheRead).toBeNull();
       expect(jev.creditsPer1kOutput).toBe(0);
 
       const flash = getModelRegistryEntry("google/gemini-3.8-flash");
@@ -286,14 +339,17 @@ describe("Mathematical Derivations & Tokenizer Unit Tests", () => {
       expect(flash.executionMode).toBe("STREAMING_GENERATIVE");
       expect(flash.V).toBe(120);
       expect(flash.creditsPer1kInput).toBe(0.15);
+      expect(flash.creditsPer1kCacheRead).toBe(0.0375);
       expect(flash.creditsPer1kOutput).toBe(0.60);
+      expect(flash.fallbackModelIds).toEqual(["google/gemini-3.1-pro"]);
 
       const glide = getModelRegistryEntry("fastino/glide");
       expect(glide.modelId).toBe("fastino/glide");
-      expect(glide.executionMode).toBe("DISCRETE_THINKING");
-      expect(glide.V).toBe(85);
-      expect(glide.creditsPer1kInput).toBe(0.25);
-      expect(glide.creditsPer1kOutput).toBe(0.80);
+      expect(glide.executionMode).toBe("SINGLE_PASS_DECISION");
+      expect(glide.V).toBe(0);
+      expect(glide.creditsPer1kInput).toBe(0.15);
+      expect(glide.creditsPer1kCacheRead).toBeNull();
+      expect(glide.creditsPer1kOutput).toBe(0);
 
       expect(() => getModelRegistryEntry("non-existent-model")).toThrow(
         /not found in model registry/
@@ -320,9 +376,11 @@ describe("Mathematical Derivations & Tokenizer Unit Tests", () => {
 
   describe("MTR-01: Single-Pass Decision Model Reservations", () => {
     const decisionModels = [
+      "google/gemini-decision-1",
       "typesafe/jev-1.13",
       "microsoft/decision-1",
       "openai/gpt-6-luna-decisions",
+      "fastino/glide",
     ];
 
     it.each(decisionModels)(
@@ -358,19 +416,19 @@ describe("Mathematical Derivations & Tokenizer Unit Tests", () => {
 
     it("evaluates affordability correctly for single-pass models", () => {
       const model = getModelRegistryEntry("typesafe/jev-1.13");
-      const inputTokens = 1000; // 1000 * 0.15 * 1000 = 150,000 micro-credits
+      const inputTokens = 1000; // 1000 * 0.042 * 1000 = 42,000 micro-credits
 
       const affordable = deriveSinglePassReservation(
         inputTokens,
         model,
-        BigInt(150_000)
+        BigInt(42_000)
       );
       expect(affordable.canAfford).toBe(true);
 
       const unaffordable = deriveSinglePassReservation(
         inputTokens,
         model,
-        BigInt(149_999)
+        BigInt(41_999)
       );
       expect(unaffordable.canAfford).toBe(false);
     });
@@ -378,8 +436,15 @@ describe("Mathematical Derivations & Tokenizer Unit Tests", () => {
 
   describe("Discrete Thinking Model Reservations", () => {
     it("allocates discrete ceiling and reserves input plus discrete output", () => {
-      const model = getModelRegistryEntry("fastino/glide");
-      expect(model.executionMode).toBe("DISCRETE_THINKING");
+      const model: ModelRegistryEntry = {
+        modelId: "test/discrete-reasoning",
+        executionMode: "DISCRETE_THINKING",
+        V: 85,
+        creditsPer1kInput: 0.25,
+        creditsPer1kCacheRead: null,
+        creditsPer1kOutput: 0.80,
+        calibrationPriors: null,
+      };
 
       const inputTokens = 500;
 
@@ -492,12 +557,19 @@ describe("Mathematical Derivations & Tokenizer Unit Tests", () => {
       );
       expect(decisionRes.executionMode).toBe("SINGLE_PASS_DECISION");
 
-      const discreteRes = deriveModelReservationParameters(
+      const glideRes = deriveModelReservationParameters(
         "fastino/glide",
         500,
         BigInt(2_000_000)
       );
-      expect(discreteRes.executionMode).toBe("DISCRETE_THINKING");
+      expect(glideRes.executionMode).toBe("SINGLE_PASS_DECISION");
+
+      const geminiDecisionRes = deriveModelReservationParameters(
+        "google/gemini-decision-1",
+        500,
+        BigInt(2_000_000)
+      );
+      expect(geminiDecisionRes.executionMode).toBe("SINGLE_PASS_DECISION");
 
       const streamingRes = deriveModelReservationParameters(
         "google/gemini-3.8-flash",
@@ -961,6 +1033,207 @@ describe("Atomic Redis Lua Scripts & Execution Wrappers", () => {
 
       const finalLease = redis.leases.get(REDIS_KEYS.lease(operationId));
       expect(finalLease?.totalReservedMicro).toBe(500_000);
+    });
+  });
+
+  describe("Wave 1.1 Hardened Lua Contracts (Non-Negative Clamping, Overrun Debit, Eviction Guard, Conditional step_done)", () => {
+    it("rejects zero-dust reservation when balance only covers input and desiredOutput > 0", async () => {
+      const redis = new InMemoryRedisEvalClient();
+      const userId = "user-zero-dust-empty-output";
+      redis.setWallet(userId, 50_000);
+
+      const res = await executeReserveOrExtend(
+        {
+          userId,
+          operationId: "op-zero-dust-empty",
+          stepKey: "step-zero-dust-empty",
+          requiredInputMicro: 50_000,
+          desiredOutputMicro: 100_000,
+          minAllowedOutputMicro: 25_000,
+          isZeroDustAllowed: true,
+        },
+        redis
+      );
+
+      expect(res.status).toBe("INSUFFICIENT_CREDITS");
+      expect(redis.getWallet(userId)).toBe(50_000);
+      expect(redis.leases.has(REDIS_KEYS.lease("op-zero-dust-empty"))).toBe(false);
+    });
+
+    it("clamps non-zero-dust output reservation to affordableOutput when min <= affordable < desired", async () => {
+      const redis = new InMemoryRedisEvalClient();
+      const userId = "user-clamp-output";
+      redis.setWallet(userId, 120_000);
+
+      const res = await executeReserveOrExtend(
+        {
+          userId,
+          operationId: "op-clamp",
+          stepKey: "step-clamp",
+          requiredInputMicro: 50_000,
+          desiredOutputMicro: 100_000,
+          minAllowedOutputMicro: 40_000,
+          isZeroDustAllowed: false,
+        },
+        redis
+      );
+
+      expect(res).toEqual({
+        status: "SUCCESS",
+        reservedInputMicro: 50_000,
+        reservedOutputMicro: 70_000,
+        totalReservedMicro: 120_000,
+        newBalanceMicro: 0,
+      });
+      expect(redis.getWallet(userId)).toBe(0);
+    });
+
+    it("omits credit:step_done when writeStepDone is false and writes it when true or omitted", async () => {
+      const redis = new InMemoryRedisEvalClient();
+      const userId = "user-write-step-done";
+      redis.setWallet(userId, 500_000);
+
+      await executeReserveOrExtend(
+        {
+          userId,
+          operationId: "op-aborted",
+          stepKey: "step-aborted",
+          requiredInputMicro: 100_000,
+          desiredOutputMicro: 0,
+          minAllowedOutputMicro: 0,
+          isZeroDustAllowed: false,
+        },
+        redis
+      );
+
+      const abortSettle = await executeSettleOperation(
+        {
+          userId,
+          operationId: "op-aborted",
+          stepKey: "step-aborted",
+          actualTotalCostMicro: 0,
+          settlementPayload: { status: "ABORTED" },
+          writeStepDone: false,
+        },
+        redis
+      );
+
+      expect(abortSettle.status).toBe("SETTLED");
+      expect(abortSettle.refundMicro).toBe(100_000);
+      expect(abortSettle.overrunDebitedMicro).toBe(0);
+      expect(abortSettle.walletWarm).toBe(true);
+      expect(abortSettle.newBalanceMicro).toBe(500_000);
+      expect(redis.stepDone.has(REDIS_KEYS.stepDone("step-aborted"))).toBe(false);
+
+      // Step can be re-executed cleanly because step_done was not poisoned
+      const replayReserve = await executeReserveOrExtend(
+        {
+          userId,
+          operationId: "op-retry",
+          stepKey: "step-aborted",
+          requiredInputMicro: 100_000,
+          desiredOutputMicro: 0,
+          minAllowedOutputMicro: 0,
+          isZeroDustAllowed: false,
+        },
+        redis
+      );
+      expect(replayReserve.status).toBe("SUCCESS");
+    });
+
+    it("debits overrun from warm wallet clamped at zero without overdraft", async () => {
+      const redis = new InMemoryRedisEvalClient();
+      const userId = "user-overrun";
+      redis.setWallet(userId, 150_000);
+
+      await executeReserveOrExtend(
+        {
+          userId,
+          operationId: "op-overrun",
+          stepKey: "step-overrun",
+          requiredInputMicro: 100_000,
+          desiredOutputMicro: 0,
+          minAllowedOutputMicro: 0,
+          isZeroDustAllowed: false,
+        },
+        redis
+      );
+      expect(redis.getWallet(userId)).toBe(50_000);
+
+      // Actual cost is 180_000 (overrunNeeded = 80_000), warm wallet only has 50_000
+      const settleRes = await executeSettleOperation(
+        {
+          userId,
+          operationId: "op-overrun",
+          stepKey: "step-overrun",
+          actualTotalCostMicro: 180_000,
+          settlementPayload: { status: "SETTLED" },
+        },
+        redis
+      );
+
+      expect(settleRes).toEqual({
+        status: "SETTLED",
+        refundMicro: 0,
+        overrunDebitedMicro: 50_000,
+        totalReservedMicro: 100_000,
+        actualCostMicro: 180_000,
+        newBalanceMicro: 0,
+        walletWarm: true,
+      });
+      expect(redis.getWallet(userId)).toBe(0);
+    });
+
+    it("guards evicted wallets during settlement without resurrecting phantom keys", async () => {
+      const redis = new InMemoryRedisEvalClient();
+      const userId = "user-evicted-wallet";
+      const opId = "op-evicted";
+      const stepKey = "step-evicted";
+
+      redis.setWallet(userId, 300_000);
+      await executeReserveOrExtend(
+        {
+          userId,
+          operationId: opId,
+          stepKey,
+          requiredInputMicro: 100_000,
+          desiredOutputMicro: 100_000,
+          minAllowedOutputMicro: 0,
+          isZeroDustAllowed: false,
+        },
+        redis
+      );
+
+      // Simulate Redis TTL eviction or flush of the wallet key before settlement
+      redis.wallets.delete(REDIS_KEYS.wallet(userId));
+
+      const settleRes = await executeSettleOperation(
+        {
+          userId,
+          operationId: opId,
+          stepKey,
+          actualTotalCostMicro: 120_000,
+          settlementPayload: { status: "SETTLED" },
+        },
+        redis
+      );
+
+      expect(settleRes).toEqual({
+        status: "SETTLED",
+        refundMicro: 80_000,
+        overrunDebitedMicro: 0,
+        totalReservedMicro: 200_000,
+        actualCostMicro: 120_000,
+        newBalanceMicro: null,
+        walletWarm: false,
+      });
+      expect(redis.wallets.has(REDIS_KEYS.wallet(userId))).toBe(false);
+      expect(redis.leases.has(REDIS_KEYS.lease(opId))).toBe(false);
+      expect(
+        redis.pendingSettlements.get(REDIS_KEYS.pendingSettlements(userId))?.has(opId)
+      ).toBe(true);
+      expect(redis.dirtyWallets.has(userId)).toBe(true);
+      expect(redis.stepDone.has(REDIS_KEYS.stepDone(stepKey))).toBe(true);
     });
   });
 });

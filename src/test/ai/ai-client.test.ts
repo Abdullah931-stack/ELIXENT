@@ -2,6 +2,7 @@ import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { z } from 'zod';
 import type { ToolSet } from 'ai';
 import modelsConfig from '@/config/models.config.json';
+import { REDIS_KEYS } from '@/lib/metering/constants';
 
 // =========================================================================
 // Mock Setup using vi.hoisted for Redis and Vercel AI SDK v7 boundaries
@@ -89,10 +90,6 @@ const { mockStore, mockRedis, resetRedisMocks, sdkMocks } = vi.hoisted(() => {
 
 vi.mock('@/lib/redis', () => ({
     redis: mockRedis,
-    REDIS_KEYS: {
-        CURRENT_KEY_INDEX: 'gemini:current_key_index',
-        USAGE_COUNT_PREFIX: 'gemini:usage_count:',
-    },
 }));
 
 vi.mock('ai', () => ({
@@ -137,10 +134,11 @@ describe('AI Client (Vercel AI SDK v7 Gateway & Model Registry)', () => {
     describe('Model Registry (models.config.json)', () => {
         it('defines all canonical Elixent execution models with valid executionMode and credit rates', () => {
             const models = modelsConfig.models;
+            expect(models['google/gemini-decision-1'].executionMode).toBe('SINGLE_PASS_DECISION');
             expect(models['openai/gpt-6-luna-decisions'].executionMode).toBe('SINGLE_PASS_DECISION');
             expect(models['microsoft/decision-1'].executionMode).toBe('SINGLE_PASS_DECISION');
             expect(models['typesafe/jev-1.13'].executionMode).toBe('SINGLE_PASS_DECISION');
-            expect(models['fastino/glide'].executionMode).toBe('DISCRETE_THINKING');
+            expect(models['fastino/glide'].executionMode).toBe('SINGLE_PASS_DECISION');
             expect(models['google/gemini-4-argon'].executionMode).toBe('STREAMING_GENERATIVE');
             expect(models['google/gemini-3.8-flash'].executionMode).toBe('STREAMING_GENERATIVE');
             expect(models['google/gemini-3.1-pro'].executionMode).toBe('STREAMING_GENERATIVE');
@@ -148,7 +146,9 @@ describe('AI Client (Vercel AI SDK v7 Gateway & Model Registry)', () => {
             for (const entry of Object.values(models)) {
                 expect(entry.modelId).toBeTruthy();
                 expect(entry.creditsPer1kInput).toBeGreaterThanOrEqual(0);
-                expect(entry.creditsPer1kCacheRead).toBeGreaterThanOrEqual(0);
+                expect(
+                    entry.creditsPer1kCacheRead === null || entry.creditsPer1kCacheRead >= 0
+                ).toBe(true);
                 expect(entry.creditsPer1kOutput).toBeGreaterThanOrEqual(0);
             }
         });
@@ -271,7 +271,9 @@ describe('AI Client (Vercel AI SDK v7 Gateway & Model Registry)', () => {
             );
 
             // 503 failure records circuit failure under full qualifiedModelId, not stripped name
-            sdkMocks.generateTextMock.mockRejectedValueOnce(new Error('503 Service Unavailable'));
+            sdkMocks.generateTextMock
+                .mockRejectedValueOnce(new Error('503 Service Unavailable'))
+                .mockRejectedValueOnce(new Error('503 Service Unavailable'));
             await expect(
                 executeStructuredGeneration({
                     modelId: 'google/gemini-3.8-flash',
@@ -280,11 +282,12 @@ describe('AI Client (Vercel AI SDK v7 Gateway & Model Registry)', () => {
                 })
             ).rejects.toThrow('503 Service Unavailable');
 
-            expect(mockStore.get('gemini:model_failures:google/gemini-3.8-flash')).toBe(1);
-            expect(mockStore.get('gemini:model_failures:gemini-3.8-flash')).toBeUndefined();
+            expect(mockStore.get(REDIS_KEYS.aiModelFailures('google/gemini-3.8-flash'))).toBe(1);
+            expect(mockStore.get(REDIS_KEYS.aiModelFailures('gemini-3.8-flash'))).toBeUndefined();
 
             // Open circuit keyed by full qualifiedModelId blocks execution before SDK call
-            mockStore.set('gemini:circuit_breaker:google/gemini-3.8-flash', 'open');
+            mockStore.set(REDIS_KEYS.aiCircuitBreaker('google/gemini-3.8-flash'), 'open');
+            mockStore.set(REDIS_KEYS.aiCircuitBreaker('google/gemini-3.1-pro'), 'open');
             await expect(
                 executeStructuredGeneration({
                     modelId: 'google/gemini-3.8-flash',
@@ -292,7 +295,7 @@ describe('AI Client (Vercel AI SDK v7 Gateway & Model Registry)', () => {
                     prompt: 'Blocked check',
                 })
             ).rejects.toThrow(CircuitBreakerOpenError);
-            expect(sdkMocks.generateTextMock).toHaveBeenCalledTimes(1);
+            expect(sdkMocks.generateTextMock).toHaveBeenCalledTimes(2);
         });
 
         it.each([
@@ -325,18 +328,19 @@ describe('AI Client (Vercel AI SDK v7 Gateway & Model Registry)', () => {
         ])(
             '%s normalizes untrimmed modelId when checking circuit-breaker state',
             async (_fnName, invokeGateway) => {
-                mockStore.set('gemini:circuit_breaker:google/gemini-3.8-flash', 'open');
+                mockStore.set(REDIS_KEYS.aiCircuitBreaker('google/gemini-3.8-flash'), 'open');
+                mockStore.set(REDIS_KEYS.aiCircuitBreaker('google/gemini-3.1-pro'), 'open');
 
-                await expect(invokeGateway()).rejects.toThrow(
-                    new CircuitBreakerOpenError('google/gemini-3.8-flash')
-                );
+                await expect(invokeGateway()).rejects.toThrow(CircuitBreakerOpenError);
                 expect(sdkMocks.generateTextMock).not.toHaveBeenCalled();
                 expect(sdkMocks.streamTextMock).not.toHaveBeenCalled();
             }
         );
 
         it('normalizes untrimmed modelId for failure recording and returned modelId', async () => {
-            sdkMocks.generateTextMock.mockRejectedValueOnce(new Error('503 Service Unavailable'));
+            sdkMocks.generateTextMock
+                .mockRejectedValueOnce(new Error('503 Service Unavailable'))
+                .mockRejectedValueOnce(new Error('503 Service Unavailable'));
 
             await expect(
                 executeToolAgentGeneration({
@@ -346,8 +350,8 @@ describe('AI Client (Vercel AI SDK v7 Gateway & Model Registry)', () => {
                 })
             ).rejects.toThrow('503 Service Unavailable');
 
-            expect(mockStore.get('gemini:model_failures:google/gemini-3.8-flash')).toBe(1);
-            expect(mockStore.get('gemini:model_failures:  google/gemini-3.8-flash  ')).toBeUndefined();
+            expect(mockStore.get(REDIS_KEYS.aiModelFailures('google/gemini-3.8-flash'))).toBe(1);
+            expect(mockStore.get(REDIS_KEYS.aiModelFailures('  google/gemini-3.8-flash  '))).toBeUndefined();
 
             sdkMocks.generateTextMock.mockResolvedValueOnce({
                 output: { ok: true },
@@ -361,7 +365,8 @@ describe('AI Client (Vercel AI SDK v7 Gateway & Model Registry)', () => {
                 prompt: 'Success check',
             });
             expect(res.modelId).toBe('google/gemini-3.8-flash');
-            expect(mockStore.get('gemini:model_failures:google/gemini-3.8-flash')).toBeUndefined();
+            expect(res.executedModelId).toBe('google/gemini-3.8-flash');
+            expect(mockStore.get(REDIS_KEYS.aiModelFailures('google/gemini-3.8-flash'))).toBeUndefined();
         });
     });
 
@@ -391,11 +396,11 @@ describe('AI Client (Vercel AI SDK v7 Gateway & Model Registry)', () => {
             expect(res.object).toEqual({ intent: 'edit', confidence: 0.98 });
             expect(res.usage).toEqual({ inputTokens: 120, outputTokens: 30, totalTokens: 150 });
             expect(res.modelId).toBe('gemini-3.8-flash');
-            expect(mockStore.get('gemini:usage_count:0')).toBe(1);
+            expect(mockStore.get(REDIS_KEYS.aiKeyUsageCount(0))).toBe(1);
         });
 
         it('throws CircuitBreakerOpenError immediately when model circuit is open', async () => {
-            mockStore.set('gemini:circuit_breaker:gemini-3.8-flash', 'open');
+            mockStore.set(REDIS_KEYS.aiCircuitBreaker('gemini-3.8-flash'), 'open');
 
             await expect(
                 executeStructuredGeneration({
@@ -425,8 +430,8 @@ describe('AI Client (Vercel AI SDK v7 Gateway & Model Registry)', () => {
             });
 
             expect(res.object.intent).toBe('chat');
-            expect(mockStore.get('gemini:current_key_index')).toBe(1);
-            expect(mockStore.get('gemini:usage_count:1')).toBe(1);
+            expect(mockStore.get(REDIS_KEYS.aiCurrentKeyIndex())).toBe(1);
+            expect(mockStore.get(REDIS_KEYS.aiKeyUsageCount(1))).toBe(1);
         });
 
         it('fails fast on 400 Bad Request without rotating keys', async () => {
@@ -441,7 +446,7 @@ describe('AI Client (Vercel AI SDK v7 Gateway & Model Registry)', () => {
                 })
             ).rejects.toThrow('400 Bad Request');
 
-            expect(mockStore.get('gemini:current_key_index')).toBeUndefined();
+            expect(mockStore.get(REDIS_KEYS.aiCurrentKeyIndex())).toBeUndefined();
         });
 
         it('fails fast on 404 model-not-found without rotating keys or retrying', async () => {
@@ -460,7 +465,7 @@ describe('AI Client (Vercel AI SDK v7 Gateway & Model Registry)', () => {
             ).rejects.toThrow('is not found');
 
             expect(sdkMocks.generateTextMock).toHaveBeenCalledTimes(1);
-            expect(mockStore.get('gemini:current_key_index')).toBeUndefined();
+            expect(mockStore.get(REDIS_KEYS.aiCurrentKeyIndex())).toBeUndefined();
         });
 
         it('records model failure and rethrows on 503 overload', async () => {
@@ -475,7 +480,7 @@ describe('AI Client (Vercel AI SDK v7 Gateway & Model Registry)', () => {
                 })
             ).rejects.toThrow('503 Service Unavailable');
 
-            expect(mockStore.get('gemini:model_failures:gemini-3.8-flash')).toBe(1);
+            expect(mockStore.get(REDIS_KEYS.aiModelFailures('gemini-3.8-flash'))).toBe(1);
         });
 
         it('propagates AbortSignal cancellation before execution', async () => {
@@ -520,11 +525,11 @@ describe('AI Client (Vercel AI SDK v7 Gateway & Model Registry)', () => {
             expect(res.text).toBe('Completed workspace inspection.');
             expect(res.usage.totalTokens).toBe(280);
             expect(sdkMocks.stepCountIsMock).toHaveBeenCalledWith(4);
-            expect(mockStore.get('gemini:usage_count:0')).toBe(1);
+            expect(mockStore.get(REDIS_KEYS.aiKeyUsageCount(0))).toBe(1);
         });
 
         it('allows single probe during half-open circuit state and resets failures on success', async () => {
-            mockStore.set('gemini:model_failures:gemini-3.1-pro', 2);
+            mockStore.set(REDIS_KEYS.aiModelFailures('gemini-3.1-pro'), 2);
             sdkMocks.generateTextMock.mockResolvedValueOnce({
                 text: 'Probe succeeded',
                 toolCalls: [],
@@ -541,7 +546,7 @@ describe('AI Client (Vercel AI SDK v7 Gateway & Model Registry)', () => {
             });
 
             expect(res.text).toBe('Probe succeeded');
-            expect(mockStore.has('gemini:model_failures:gemini-3.1-pro')).toBe(false);
+            expect(mockStore.has(REDIS_KEYS.aiModelFailures('gemini-3.1-pro'))).toBe(false);
         });
     });
 
@@ -571,7 +576,7 @@ describe('AI Client (Vercel AI SDK v7 Gateway & Model Registry)', () => {
             expect(sdkMocks.streamTextMock).toHaveBeenCalledTimes(1);
 
             await capturedOnFinish?.();
-            expect(mockStore.get('gemini:usage_count:0')).toBe(1);
+            expect(mockStore.get(REDIS_KEYS.aiKeyUsageCount(0))).toBe(1);
         });
 
         it('rejects immediately if AbortSignal is already aborted before stream initialization', async () => {

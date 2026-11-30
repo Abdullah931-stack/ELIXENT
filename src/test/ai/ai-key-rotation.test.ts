@@ -1,9 +1,11 @@
 import { describe, it, test, expect, vi, beforeEach, afterEach } from 'vitest';
 
+import { REDIS_KEYS } from '@/lib/metering/constants';
+
 // =========================================================================
 // Mock Setup using vi.hoisted for Redis
 // =========================================================================
-const { mockStore, mockExpires, mockRedis, MOCK_REDIS_KEYS, resetMocks } = vi.hoisted(() => {
+const { mockStore, mockExpires, mockRedis, resetMocks } = vi.hoisted(() => {
     const mockStore: Map<string, unknown> = new Map();
     const mockExpires: Map<string, number> = new Map();
 
@@ -44,11 +46,6 @@ const { mockStore, mockExpires, mockRedis, MOCK_REDIS_KEYS, resetMocks } = vi.ho
         ttl: vi.fn(defaultTtlImpl),
     };
 
-    const MOCK_REDIS_KEYS = {
-        CURRENT_KEY_INDEX: 'gemini:current_key_index',
-        USAGE_COUNT_PREFIX: 'gemini:usage_count:',
-    };
-
     const resetMocks = () => {
         mockStore.clear();
         mockExpires.clear();
@@ -61,13 +58,12 @@ const { mockStore, mockExpires, mockRedis, MOCK_REDIS_KEYS, resetMocks } = vi.ho
         mockRedis.ttl.mockImplementation(defaultTtlImpl);
     };
 
-    return { mockStore, mockExpires, mockRedis, MOCK_REDIS_KEYS, resetMocks };
+    return { mockStore, mockExpires, mockRedis, resetMocks };
 });
 
 // Mock Redis module
 vi.mock('@/lib/redis', () => ({
     redis: mockRedis,
-    REDIS_KEYS: MOCK_REDIS_KEYS,
 }));
 
 // Import module under test after setting up mocks
@@ -120,8 +116,8 @@ describe('Key Rotation & Circuit Breaker System (Hardened)', () => {
         });
 
         it('should report key as exhausted when usage reaches limit (20)', async () => {
-            mockStore.set(`${MOCK_REDIS_KEYS.USAGE_COUNT_PREFIX}0`, 20);
-            mockExpires.set(`${MOCK_REDIS_KEYS.USAGE_COUNT_PREFIX}0`, 36000);
+            mockStore.set(REDIS_KEYS.aiKeyUsageCount(0), 20);
+            mockExpires.set(REDIS_KEYS.aiKeyUsageCount(0), 36000);
 
             const state = await getKeyState(0);
             expect(state.status).toBe('exhausted');
@@ -131,7 +127,7 @@ describe('Key Rotation & Circuit Breaker System (Hardened)', () => {
 
         it('should report key as in cooldown when cooldown TTL is active', async () => {
             await markKeyCooldown(0, 300, 'Rate limit 429');
-            mockExpires.set('gemini:key_cooldown:0', 300);
+            mockExpires.set(REDIS_KEYS.aiKeyCooldown('default', 0), 300);
 
             const state = await getKeyState(0);
             expect(state.status).toBe('cooldown');
@@ -176,7 +172,7 @@ describe('Key Rotation & Circuit Breaker System (Hardened)', () => {
 
         it('should skip keys in cooldown and select next healthy key', async () => {
             await markKeyCooldown(0, 300, '429 Rate Limit');
-            mockExpires.set('gemini:key_cooldown:0', 300);
+            mockExpires.set(REDIS_KEYS.aiKeyCooldown('default', 0), 300);
 
             const result = await getApiKeyForRequest();
             expect(result.index).toBe(1);
@@ -184,7 +180,7 @@ describe('Key Rotation & Circuit Breaker System (Hardened)', () => {
         });
 
         it('should skip exhausted keys and select next healthy key', async () => {
-            mockStore.set(`${MOCK_REDIS_KEYS.USAGE_COUNT_PREFIX}0`, 20);
+            mockStore.set(REDIS_KEYS.aiKeyUsageCount(0), 20);
 
             const result = await getApiKeyForRequest();
             expect(result.index).toBe(1);
@@ -192,11 +188,11 @@ describe('Key Rotation & Circuit Breaker System (Hardened)', () => {
         });
 
         it('should throw AllKeysExhaustedError with retryAfter when all keys unavailable', async () => {
-            mockStore.set(`${MOCK_REDIS_KEYS.USAGE_COUNT_PREFIX}0`, 20);
-            mockExpires.set(`${MOCK_REDIS_KEYS.USAGE_COUNT_PREFIX}0`, 1200);
+            mockStore.set(REDIS_KEYS.aiKeyUsageCount(0), 20);
+            mockExpires.set(REDIS_KEYS.aiKeyUsageCount(0), 1200);
 
             await markKeyCooldown(1, 300, '429 Rate limit');
-            mockExpires.set('gemini:key_cooldown:1', 300);
+            mockExpires.set(REDIS_KEYS.aiKeyCooldown('default', 1), 300);
 
             await markKeyDisabled(2, '401 Invalid Key');
 
@@ -227,13 +223,13 @@ describe('Key Rotation & Circuit Breaker System (Hardened)', () => {
         it('should increment usage counter and establish 24h window on first request', async () => {
             await confirmApiKeyUsage(0);
 
-            const usageKey = `${MOCK_REDIS_KEYS.USAGE_COUNT_PREFIX}0`;
+            const usageKey = REDIS_KEYS.aiKeyUsageCount(0);
             expect(mockStore.get(usageKey)).toBe(1);
             expect(mockRedis.expire).toHaveBeenCalledWith(usageKey, 86400);
         });
 
         it('should NOT reset or extend 24h TTL on subsequent requests', async () => {
-            const usageKey = `${MOCK_REDIS_KEYS.USAGE_COUNT_PREFIX}0`;
+            const usageKey = REDIS_KEYS.aiKeyUsageCount(0);
             mockStore.set(usageKey, 5);
             mockExpires.set(usageKey, 54000);
 
@@ -249,33 +245,66 @@ describe('Key Rotation & Circuit Breaker System (Hardened)', () => {
     // =========================================================================
     describe('forceKeyRotationAndGetKey', () => {
         it('should disable key and rotate when triggered by 401 error', async () => {
-            mockStore.set(MOCK_REDIS_KEYS.CURRENT_KEY_INDEX, 0);
+            mockStore.set(REDIS_KEYS.aiCurrentKeyIndex(), 0);
 
             const error401 = new Error('API key not valid (401)');
             const nextKey = await forceKeyRotationAndGetKey(error401);
 
             expect(nextKey.index).toBe(1);
-            expect(mockStore.get('gemini:key_disabled:0')).toBeDefined();
+            expect(mockStore.get(REDIS_KEYS.aiKeyDisabled(0))).toBeDefined();
         });
 
         it('should put key into cooldown and rotate when triggered by 429 error', async () => {
-            mockStore.set(MOCK_REDIS_KEYS.CURRENT_KEY_INDEX, 0);
+            mockStore.set(REDIS_KEYS.aiCurrentKeyIndex(), 0);
 
             const error429 = new Error('429 Too Many Requests: quota exceeded');
             const nextKey = await forceKeyRotationAndGetKey(error429);
 
             expect(nextKey.index).toBe(1);
-            expect(mockStore.get('gemini:key_cooldown:0')).toBeDefined();
+            expect(mockStore.get(REDIS_KEYS.aiKeyCooldown('default', 0))).toBeDefined();
         });
 
         it('should preserve existing usage counts of new healthy key', async () => {
-            mockStore.set(MOCK_REDIS_KEYS.CURRENT_KEY_INDEX, 0);
-            mockStore.set(`${MOCK_REDIS_KEYS.USAGE_COUNT_PREFIX}1`, 15);
+            mockStore.set(REDIS_KEYS.aiCurrentKeyIndex(), 0);
+            mockStore.set(REDIS_KEYS.aiKeyUsageCount(1), 15);
 
             const nextKey = await forceKeyRotationAndGetKey();
 
             expect(nextKey.index).toBe(1);
-            expect(mockStore.get(`${MOCK_REDIS_KEYS.USAGE_COUNT_PREFIX}1`)).toBe(15);
+            expect(mockStore.get(REDIS_KEYS.aiKeyUsageCount(1))).toBe(15);
+        });
+
+        it('scopes 429 cooldown per modelId without blocking other models while keeping 401 revocation key-global', async () => {
+            mockStore.set(REDIS_KEYS.aiCurrentKeyIndex(), 2);
+            const error429 = new Error('429 Too Many Requests');
+
+            // Target failedKeyIndex=0 on flash even though current_key_index is 2
+            const rotated = await forceKeyRotationAndGetKey(
+                error429,
+                'google/gemini-3.8-flash',
+                0
+            );
+            expect(rotated.index).toBe(1);
+            expect(mockStore.get(REDIS_KEYS.aiKeyCooldown('google/gemini-3.8-flash', 0))).toBeDefined();
+            expect(mockStore.get(REDIS_KEYS.aiKeyCooldown('default', 0))).toBeUndefined();
+            expect(mockStore.get(REDIS_KEYS.aiKeyCooldown('undefined', 0))).toBeUndefined();
+
+            // Key 0 is in cooldown for flash, but healthy for pro
+            expect((await getKeyState(0, 'google/gemini-3.8-flash')).status).toBe('cooldown');
+            expect((await getKeyState(0, 'google/gemini-3.1-pro')).status).toBe('healthy');
+
+            // Blank modelId normalizes to "default"
+            await markKeyCooldown(1, 120, '429 blank model', '   ');
+            expect(mockStore.get(REDIS_KEYS.aiKeyCooldown('default', 1))).toBeDefined();
+
+            // 401 revocation is key-global across all models
+            await forceKeyRotationAndGetKey(
+                new Error('401 Unauthorized'),
+                'google/gemini-3.8-flash',
+                0
+            );
+            expect((await getKeyState(0, 'google/gemini-3.8-flash')).status).toBe('disabled');
+            expect((await getKeyState(0, 'google/gemini-3.1-pro')).status).toBe('disabled');
         });
     });
 
@@ -301,21 +330,21 @@ describe('Key Rotation & Circuit Breaker System (Hardened)', () => {
         });
 
         it('should transition to HALF-OPEN state when OPEN TTL expires', async () => {
-            mockStore.set(`gemini:model_failures:${model}`, 2);
-            mockStore.delete(`gemini:circuit_breaker:${model}`);
+            mockStore.set(REDIS_KEYS.aiModelFailures(model), 2);
+            mockStore.delete(REDIS_KEYS.aiCircuitBreaker(model));
 
             const state = await getModelCircuitState(model);
             expect(state).toBe('half-open');
         });
 
         it('should atomically permit only ONE single probe in HALF-OPEN state via SET NX with 300s TTL', async () => {
-            mockStore.set(`gemini:model_failures:${model}`, 2);
+            mockStore.set(REDIS_KEYS.aiModelFailures(model), 2);
 
             // First concurrent probe request wins
             const probe1 = await tryAcquireHalfOpenProbe(model);
             expect(probe1).toBe(true);
             expect(mockRedis.set).toHaveBeenCalledWith(
-                `gemini:circuit_probe:${model}`,
+                REDIS_KEYS.aiCircuitProbe(model),
                 'probing',
                 expect.objectContaining({ nx: true, ex: 300 })
             );
@@ -327,10 +356,10 @@ describe('Key Rotation & Circuit Breaker System (Hardened)', () => {
 
         it('should explicitly release probe lock via releaseProbeLock', async () => {
             await tryAcquireHalfOpenProbe(model);
-            expect(mockStore.has(`gemini:circuit_probe:${model}`)).toBe(true);
+            expect(mockStore.has(REDIS_KEYS.aiCircuitProbe(model))).toBe(true);
 
             await releaseProbeLock(model);
-            expect(mockStore.has(`gemini:circuit_probe:${model}`)).toBe(false);
+            expect(mockStore.has(REDIS_KEYS.aiCircuitProbe(model))).toBe(false);
         });
 
         it('should reset to CLOSED state on recorded success', async () => {
@@ -345,14 +374,14 @@ describe('Key Rotation & Circuit Breaker System (Hardened)', () => {
         });
 
         it('should trip back to OPEN state with backoff and clear probe lock if probe fails', async () => {
-            mockStore.set(`gemini:model_failures:${model}`, 2);
+            mockStore.set(REDIS_KEYS.aiModelFailures(model), 2);
             await tryAcquireHalfOpenProbe(model);
-            expect(mockStore.has(`gemini:circuit_probe:${model}`)).toBe(true);
+            expect(mockStore.has(REDIS_KEYS.aiCircuitProbe(model))).toBe(true);
 
             await recordModelFailure(model);
 
             expect(await isModelCircuitOpen(model)).toBe(true);
-            expect(mockStore.has(`gemini:circuit_probe:${model}`)).toBe(false);
+            expect(mockStore.has(REDIS_KEYS.aiCircuitProbe(model))).toBe(false);
         });
     });
 

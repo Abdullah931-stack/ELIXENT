@@ -13,6 +13,7 @@
 
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { z } from "zod";
+import { REDIS_KEYS } from "@/lib/metering/constants";
 
 // =========================================================================
 // System Boundary Mocks (Redis, AI SDK, Google Provider)
@@ -20,7 +21,6 @@ import { z } from "zod";
 const {
   mockStore,
   mockRedis,
-  MOCK_REDIS_KEYS,
   resetRedisMocks,
   mockGenerateText,
   mockStreamText,
@@ -72,11 +72,6 @@ const {
     ttl: vi.fn(defaultTtlImpl),
   };
 
-  const MOCK_REDIS_KEYS = {
-    CURRENT_KEY_INDEX: "gemini:current_key_index",
-    USAGE_COUNT_PREFIX: "gemini:usage_count:",
-  };
-
   const mockGenerateText = vi.fn();
   const mockStreamText = vi.fn();
   const mockCreateGoogleGenerativeAI = vi.fn((config: { apiKey: string }) => {
@@ -106,7 +101,6 @@ const {
     mockStore,
     mockExpires,
     mockRedis,
-    MOCK_REDIS_KEYS,
     resetRedisMocks,
     mockGenerateText,
     mockStreamText,
@@ -118,7 +112,6 @@ const {
 
 vi.mock("@/lib/redis", () => ({
   redis: mockRedis,
-  REDIS_KEYS: MOCK_REDIS_KEYS,
   isRedisConfigured: () => true,
 }));
 
@@ -334,7 +327,7 @@ describe("Modern AI SDK v7 Gateway & GEMINI_API_KEY Fallback", () => {
       expect(mockOutput.object).toHaveBeenCalledWith({ schema: TestSchema });
 
       // Verifying usage was confirmed in Redis
-      expect(mockStore.get("gemini:usage_count:0")).toBe(1);
+      expect(mockStore.get(REDIS_KEYS.aiKeyUsageCount(0))).toBe(1);
     });
 
     it("should rotate key and retry when encountering 429 quota exhaustion error", async () => {
@@ -366,7 +359,7 @@ describe("Modern AI SDK v7 Gateway & GEMINI_API_KEY Fallback", () => {
       expect(mockGenerateText).toHaveBeenCalledTimes(2);
 
       // Usage must be confirmed on rotated key index 1
-      expect(mockStore.get("gemini:usage_count:1")).toBe(1);
+      expect(mockStore.get(REDIS_KEYS.aiKeyUsageCount(1))).toBe(1);
     });
 
     it("should rotate key and retry when encountering 400 invalid API key error", async () => {
@@ -413,10 +406,10 @@ describe("Modern AI SDK v7 Gateway & GEMINI_API_KEY Fallback", () => {
       // Only 1 attempt because 503 is an infrastructure overload, not a key quota issue
       expect(mockGenerateText).toHaveBeenCalledTimes(1);
       // Model failure count recorded
-      expect(mockStore.get("gemini:model_failures:gemini-2.5-pro")).toBe(1);
+      expect(mockStore.get(REDIS_KEYS.aiModelFailures("gemini-2.5-pro"))).toBe(1);
     });
 
-    it("should fail and record circuit failure when max retries are exhausted", async () => {
+    it("should fail without tripping model circuit breaker when 429 retries are exhausted", async () => {
       vi.stubEnv("GEMINI_KEY_3", "key-struct-3");
       const quotaError = new Error("Quota exceeded 429");
       (quotaError as any).status = 429;
@@ -433,7 +426,9 @@ describe("Modern AI SDK v7 Gateway & GEMINI_API_KEY Fallback", () => {
       ).rejects.toThrow("Quota exceeded 429");
 
       expect(mockGenerateText).toHaveBeenCalledTimes(2);
-      expect(mockStore.get("gemini:model_failures:gemini-2.5-pro")).toBe(1);
+      expect(mockStore.get(REDIS_KEYS.aiModelFailures("gemini-2.5-pro"))).toBeUndefined();
+      expect(mockStore.get(REDIS_KEYS.aiKeyCooldown("gemini-2.5-pro", 0))).toBeDefined();
+      expect(mockStore.get(REDIS_KEYS.aiKeyCooldown("gemini-2.5-pro", 1))).toBeDefined();
     });
   });
 
@@ -509,7 +504,7 @@ describe("Modern AI SDK v7 Gateway & GEMINI_API_KEY Fallback", () => {
 
       expect(mockStepCountIs).toHaveBeenCalledWith(4);
       expect(mockGenerateText).toHaveBeenCalledTimes(1);
-      expect(mockStore.get("gemini:usage_count:0")).toBe(1);
+      expect(mockStore.get(REDIS_KEYS.aiKeyUsageCount(0))).toBe(1);
     });
 
     it("should rotate key and retry tool generation when encountering retryable quota error", async () => {
@@ -535,7 +530,7 @@ describe("Modern AI SDK v7 Gateway & GEMINI_API_KEY Fallback", () => {
 
       expect(response.text).toBe("Tool agent succeeded on rotated key");
       expect(mockGenerateText).toHaveBeenCalledTimes(2);
-      expect(mockStore.get("gemini:usage_count:1")).toBe(1);
+      expect(mockStore.get(REDIS_KEYS.aiKeyUsageCount(1))).toBe(1);
     });
   });
 
@@ -594,9 +589,9 @@ describe("Modern AI SDK v7 Gateway & GEMINI_API_KEY Fallback", () => {
       await capturedOnFinish!();
 
       // Usage confirmed on key index 0
-      expect(mockStore.get("gemini:usage_count:0")).toBe(1);
+      expect(mockStore.get(REDIS_KEYS.aiKeyUsageCount(0))).toBe(1);
       // Circuit success recorded
-      expect(mockStore.get("gemini:circuit:gemini-2.5-pro:failures")).toBeUndefined();
+      expect(mockStore.get(REDIS_KEYS.aiModelFailures("gemini-2.5-pro"))).toBeUndefined();
     });
 
     it("should trigger onError hook and record model failure on 503 overload error during streaming", async () => {
@@ -622,7 +617,7 @@ describe("Modern AI SDK v7 Gateway & GEMINI_API_KEY Fallback", () => {
       await new Promise((resolve) => setTimeout(resolve, 10));
 
       // Model failure count recorded
-      expect(mockStore.get("gemini:model_failures:gemini-2.5-pro")).toBe(1);
+      expect(mockStore.get(REDIS_KEYS.aiModelFailures("gemini-2.5-pro"))).toBe(1);
     });
 
     it("should reject with CircuitBreakerOpenError when circuit is open", async () => {

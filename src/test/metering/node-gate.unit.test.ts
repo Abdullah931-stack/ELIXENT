@@ -166,11 +166,13 @@ class InMemoryGateRedis implements RedisEvalClient {
 
     if (script === SETTLE_OPERATION_LUA) {
       const [walletKey, leaseKey, pendingKey, , stepDoneKey] = keys;
-      const [operationId, actualCostStr, payloadJson, userId] = args;
+      const [operationId, actualCostStr, payloadJson, userId, writeStepDoneStr] = args;
 
       const lease = this.leases.get(leaseKey);
       const totalReserved = Number(lease?.totalReservedMicro ?? 0);
       const actualCost = Number(actualCostStr);
+      const writeStepDone =
+        writeStepDoneStr !== undefined ? Number(writeStepDoneStr) : 1;
       const refund = Math.max(0, totalReserved - actualCost);
 
       if (refund > 0) {
@@ -202,14 +204,18 @@ class InMemoryGateRedis implements RedisEvalClient {
       pending.set(String(operationId), String(payloadJson));
 
       this.dirtyWallets.add(String(userId));
-      this.stepDone.set(stepDoneKey, String(payloadJson));
+      if (writeStepDone === 1) {
+        this.stepDone.set(stepDoneKey, String(payloadJson));
+      }
 
       return JSON.stringify({
         status: "SETTLED",
         refundMicro: refund,
+        overrunDebitedMicro: 0,
         totalReservedMicro: totalReserved,
         actualCostMicro: actualCost,
         newBalanceMicro: this.wallets.get(walletKey) ?? 0,
+        walletWarm: this.wallets.has(walletKey),
       }) as unknown as T;
     }
 
@@ -577,6 +583,231 @@ describe("Native Higher-Order Metered Node Gate (node-gate.ts)", () => {
       } else {
         expect(Number(redis.settleCalls[0].payload.inputTokens)).toBeGreaterThan(0);
       }
+    });
+  });
+
+  describe("8. Wave 1.2 Exact Accounting, Loop-Safe stepAttempt, Cache & Rollback Hygiene", () => {
+    it("incorporates search_report and active master_ledger entries (excluding superseded) in pessimistic input extraction", async () => {
+      const redis = new InMemoryGateRedis();
+      redis.wallets.set(REDIS_KEYS.wallet(userId), 20_000_000);
+
+      const baseState = createTestState("Audit doc");
+      const supersededEntry = {
+        id: "dec_superseded",
+        statement: "Superseded legacy PBKDF2 decision text that must be excluded from input estimate",
+        supersededByDecisionId: "dec_active",
+      } as unknown as AgentGraphState["master_ledger"][string];
+
+      const supersededOnlyState = createTestState("Audit doc", {
+        master_ledger: { dec_superseded: supersededEntry },
+      });
+
+      const richState = createTestState("Audit doc", {
+        search_report: {
+          evidenceItems: [
+            {
+              fileId: "file-1",
+              headingSlug: "security",
+              breadcrumb: ["Security"],
+              textExcerpt: "Zero-knowledge master key never leaves client memory.",
+            },
+          ],
+          inspectedPaths: ["docs/security.md#zero-knowledge"],
+          summary: "Security evidence summary",
+        },
+        master_ledger: {
+          dec_active: {
+            id: "dec_active",
+            statement: "Use Argon2id for client vault key derivation",
+          } as unknown as AgentGraphState["master_ledger"][string],
+          dec_superseded: supersededEntry,
+        },
+      });
+
+      const nodeFn: AgentGraphNodeFn = async () => ({
+        status: "COMPLETED",
+        stateDelta: {},
+      });
+
+      await withMeteredNodeGate(nodeName, modelId, nodeFn, { customRedis: redis })(
+        baseState,
+        createRuntimeContext({ userId, turnId: "turn-base" }),
+      );
+      await withMeteredNodeGate(nodeName, modelId, nodeFn, { customRedis: redis })(
+        supersededOnlyState,
+        createRuntimeContext({ userId, turnId: "turn-superseded" }),
+      );
+      await withMeteredNodeGate(nodeName, modelId, nodeFn, { customRedis: redis })(
+        richState,
+        createRuntimeContext({ userId, turnId: "turn-rich" }),
+      );
+
+      expect(redis.settleCalls).toHaveLength(3);
+      const baseTokens = Number(redis.settleCalls[0].payload.inputTokens);
+      const supersededTokens = Number(redis.settleCalls[1].payload.inputTokens);
+      const richTokens = Number(redis.settleCalls[2].payload.inputTokens);
+
+      expect(supersededTokens).toBe(baseTokens);
+      expect(richTokens).toBeGreaterThan(baseTokens);
+    });
+
+    it("uses ctx.currentStepIndex for loop-safe stepAttempt while remaining idempotent on same stepIndex", async () => {
+      const redis = new InMemoryGateRedis();
+      redis.wallets.set(REDIS_KEYS.wallet(userId), 20_000_000);
+
+      let execCount = 0;
+      const nodeFn: AgentGraphNodeFn = async () => {
+        execCount++;
+        return {
+          status: "COMPLETED",
+          stateDelta: {},
+          usage: { inputTokens: 100, outputTokens: 10 },
+        };
+      };
+
+      const gated = withMeteredNodeGate(nodeName, modelId, nodeFn, {
+        customRedis: redis,
+        pessimisticInputTokens: 100,
+      });
+
+      await gated(
+        createTestState("Loop pass 1"),
+        createRuntimeContext({ userId, threadId: "th-loop", turnId: "turn-loop", currentStepIndex: 1 }),
+      );
+      // Crash replay at same currentStepIndex=1 hits step_done idempotency
+      await gated(
+        createTestState("Loop pass 1"),
+        createRuntimeContext({ userId, threadId: "th-loop", turnId: "turn-loop", currentStepIndex: 1 }),
+      );
+      // Loop re-entry at currentStepIndex=2 computes distinct stepKey and executes again
+      await gated(
+        createTestState("Loop pass 2"),
+        createRuntimeContext({ userId, threadId: "th-loop", turnId: "turn-loop", currentStepIndex: 2 }),
+      );
+
+      expect(execCount).toBe(3);
+      expect(redis.settleCalls).toHaveLength(2);
+      expect(redis.settleCalls[0].operationId).not.toBe(redis.settleCalls[1].operationId);
+    });
+
+    it("bills executedModelId fallback rates, bills outputTokens once inclusive of reasoningTokens, and respects nullable cache rates", async () => {
+      const redis = new InMemoryGateRedis();
+      redis.wallets.set(REDIS_KEYS.wallet(userId), 50_000_000);
+
+      // 1. Primary google/gemini-4-argon falls back to google/gemini-3.8-flash
+      //    1000 inputTokens (400 cached @ 0.0375 + 600 uncached @ 0.15) + 500 outputTokens (incl 200 reasoning) @ 0.60
+      //    = 15_000 + 90_000 + 300_000 = 405_000 micro-credits
+      const fallbackNode: AgentGraphNodeFn = async () =>
+        ({
+          status: "COMPLETED",
+          stateDelta: {},
+          usage: {
+            executedModelId: "google/gemini-3.8-flash",
+            inputTokens: 1000,
+            cachedInputTokens: 400,
+            outputTokens: 500,
+            reasoningTokens: 200,
+          },
+        }) as NodeExecutionResult;
+
+      await withMeteredNodeGate(nodeName, "google/gemini-4-argon", fallbackNode, {
+        customRedis: redis,
+        pessimisticInputTokens: 1000,
+      })(createTestState("Fallback"), createRuntimeContext({ userId, turnId: "turn-fb" }));
+
+      const fbSettle = redis.settleCalls[0];
+      expect(fbSettle.actualCost).toBe(405_000);
+      expect(fbSettle.payload.modelId).toBe("google/gemini-3.8-flash");
+      expect(fbSettle.payload.cachedInputTokens).toBe(400);
+      expect(fbSettle.payload.outputTokens).toBe(500);
+      expect(fbSettle.payload.reasoningTokens).toBe(200);
+      expect(fbSettle.payload.deltaMicro).toBe("-405000");
+
+      // 2. Non-caching model (google/gemini-decision-1, creditsPer1kCacheRead: null) bills all 1000 inputTokens @ 0.10 = 100_000
+      const nonCachingNode: AgentGraphNodeFn = async () =>
+        ({
+          status: "COMPLETED",
+          stateDelta: {},
+          usage: {
+            inputTokens: 1000,
+            cachedInputTokens: 500,
+            outputTokens: 0,
+          },
+        }) as NodeExecutionResult;
+
+      await withMeteredNodeGate(nodeName, "google/gemini-decision-1", nonCachingNode, {
+        customRedis: redis,
+        pessimisticInputTokens: 1000,
+      })(createTestState("Non-cache"), createRuntimeContext({ userId, turnId: "turn-nc" }));
+
+      expect(redis.settleCalls[1].actualCost).toBe(100_000);
+      expect(redis.settleCalls[1].payload.deltaMicro).toBe("-100000");
+    });
+
+    it("settles multi-model actualTotalCostMicro directly and settles zero-usage at 0n", async () => {
+      const redis = new InMemoryGateRedis();
+      redis.wallets.set(REDIS_KEYS.wallet(userId), 20_000_000);
+
+      const multiModelNode: AgentGraphNodeFn = async () =>
+        ({
+          status: "COMPLETED",
+          stateDelta: {},
+          actualTotalCostMicro: 77_500,
+          usage: { inputTokens: 1000, outputTokens: 1000 },
+        }) as NodeExecutionResult;
+
+      await withMeteredNodeGate(nodeName, modelId, multiModelNode, {
+        customRedis: redis,
+        pessimisticInputTokens: 1000,
+      })(createTestState("Multi"), createRuntimeContext({ userId, turnId: "turn-multi" }));
+
+      expect(redis.settleCalls[0].actualCost).toBe(77_500);
+      expect(redis.settleCalls[0].payload.deltaMicro).toBe("-77500");
+
+      const zeroUsageNode: AgentGraphNodeFn = async () =>
+        ({
+          status: "COMPLETED",
+          stateDelta: {},
+          usage: { inputTokens: 0, outputTokens: 0 },
+        }) as NodeExecutionResult;
+
+      await withMeteredNodeGate(nodeName, modelId, zeroUsageNode, {
+        customRedis: redis,
+        pessimisticInputTokens: 500,
+      })(createTestState("Zero"), createRuntimeContext({ userId, turnId: "turn-zero" }));
+
+      expect(redis.settleCalls[1].actualCost).toBe(0);
+      expect(redis.settleCalls[1].payload.deltaMicro).toBe("0");
+    });
+
+    it("omits credit:step_done on ABORTED rollback so subsequent retries execute normally", async () => {
+      const redis = new InMemoryGateRedis();
+      const initialBalance = 20_000_000;
+      redis.wallets.set(REDIS_KEYS.wallet(userId), initialBalance);
+
+      const flakyNode = vi
+        .fn<AgentGraphNodeFn>()
+        .mockRejectedValueOnce(new Error("Transient 500"))
+        .mockResolvedValueOnce({
+          status: "COMPLETED",
+          stateDelta: { classified_intent: "CHAT_ONLY" },
+          usage: { inputTokens: 100, outputTokens: 20 },
+        } as NodeExecutionResult);
+
+      const gated = withMeteredNodeGate(nodeName, modelId, flakyNode, {
+        customRedis: redis,
+        pessimisticInputTokens: 100,
+      });
+
+      const ctx = createRuntimeContext({ userId, threadId: "th-abort", turnId: "turn-abort" });
+      await expect(gated(createTestState("Retryable"), ctx)).rejects.toThrow("Transient 500");
+      expect(redis.stepDone.size).toBe(0);
+      expect(redis.wallets.get(REDIS_KEYS.wallet(userId))).toBe(initialBalance);
+
+      const retryRes = await gated(createTestState("Retryable"), ctx);
+      expect(retryRes.status).toBe("COMPLETED");
+      expect(flakyNode).toHaveBeenCalledTimes(2);
+      expect(redis.stepDone.size).toBe(1);
     });
   });
 });

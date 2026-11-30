@@ -2,6 +2,7 @@ import { describe, it, expect, vi, beforeEach } from 'vitest';
 import {
     tokensToMicroCredits,
     getModelRegistryEntry,
+    deriveDiscreteThinkingReservation,
     deriveStreamingGenerativeReservation,
     deriveModelReservationParameters,
 } from '@/lib/metering/derivation';
@@ -221,19 +222,39 @@ describe('AI Quota Derivation & Idempotent Settlement State Machine (Elixent Met
             expect(derived.canAfford).toBe(true);
         });
 
-        it('derives DISCRETE_THINKING reservation with bounded discrete output ceiling', () => {
-            const derived = deriveModelReservationParameters(
+        it('derives SINGLE_PASS_DECISION reservation for fastino/glide and DISCRETE_THINKING with bounded output ceiling', () => {
+            const glideDerived = deriveModelReservationParameters(
                 'fastino/glide',
                 1000,
-                BigInt(2_000_000),
-                1000
+                BigInt(2_000_000)
             );
 
-            expect(derived.executionMode).toBe('DISCRETE_THINKING');
-            expect(derived.requiredInputMicro).toBe(BigInt(250_000));
-            expect(derived.desiredOutputMicro).toBe(BigInt(800_000));
-            expect(derived.totalReservedMicro).toBe(BigInt(1_050_000));
-            expect(derived.canAfford).toBe(true);
+            expect(glideDerived.executionMode).toBe('SINGLE_PASS_DECISION');
+            expect(glideDerived.requiredInputMicro).toBe(BigInt(150_000));
+            expect(glideDerived.desiredOutputMicro).toBe(BigInt(0));
+            expect(glideDerived.totalReservedMicro).toBe(BigInt(150_000));
+            expect(glideDerived.canAfford).toBe(true);
+
+            const discreteDerived = deriveDiscreteThinkingReservation(
+                1000,
+                {
+                    modelId: 'test/discrete-thinking',
+                    executionMode: 'DISCRETE_THINKING',
+                    V: 85,
+                    creditsPer1kInput: 0.25,
+                    creditsPer1kCacheRead: null,
+                    creditsPer1kOutput: 0.80,
+                    calibrationPriors: null,
+                },
+                1000,
+                BigInt(2_000_000)
+            );
+
+            expect(discreteDerived.executionMode).toBe('DISCRETE_THINKING');
+            expect(discreteDerived.requiredInputMicro).toBe(BigInt(250_000));
+            expect(discreteDerived.desiredOutputMicro).toBe(BigInt(800_000));
+            expect(discreteDerived.totalReservedMicro).toBe(BigInt(1_050_000));
+            expect(discreteDerived.canAfford).toBe(true);
         });
 
         it('derives STREAMING_GENERATIVE reservation and enforces Zero-Dust Drain when capacity < L_min', () => {
