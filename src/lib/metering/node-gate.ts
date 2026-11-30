@@ -79,6 +79,8 @@ async function getStepDoneReceipt(
 
 /**
  * Extracts pessimistic input token estimate from `AgentGraphState`.
+ * Incorporates prompt, conversation messages, serialized `search_report`
+ * (`evidenceItems`, `inspectedPaths`), and active `master_ledger` entries.
  */
 function extractPessimisticInputTokens(
   state: Readonly<AgentGraphState>,
@@ -97,6 +99,30 @@ function extractPessimisticInputTokens(
     }
   }
 
+  if (state.search_report) {
+    const evidenceItems = Array.isArray(state.search_report.evidenceItems)
+      ? state.search_report.evidenceItems
+      : [];
+    const inspectedPaths = Array.isArray(state.search_report.inspectedPaths)
+      ? state.search_report.inspectedPaths
+      : [];
+    if (evidenceItems.length > 0) {
+      parts.push(JSON.stringify(evidenceItems));
+    }
+    if (inspectedPaths.length > 0) {
+      parts.push(JSON.stringify(inspectedPaths));
+    }
+  }
+
+  if (state.master_ledger && typeof state.master_ledger === "object") {
+    const activeLedgerEntries = Object.values(state.master_ledger).filter(
+      (entry) => entry && !entry.supersededByDecisionId,
+    );
+    if (activeLedgerEntries.length > 0) {
+      parts.push(JSON.stringify(activeLedgerEntries));
+    }
+  }
+
   if (parts.length === 0) {
     return 0;
   }
@@ -106,6 +132,9 @@ function extractPessimisticInputTokens(
 
 /**
  * Calculates actual micro-credit cost based on execution result and model registry.
+ * Bills `outputTokens` once (inclusive of `reasoningTokens` per ADR-004 / AI SDK v7),
+ * bills `cachedInputTokens` at `creditsPer1kCacheRead` only when non-null, and
+ * settles zero-usage responses at `0n` without falling back to `fallbackReservedMicro`.
  */
 function calculateCost(
   nodeResult: NodeExecutionResult,
@@ -122,20 +151,52 @@ function calculateCost(
   }
   if (res.usage && typeof res.usage === "object") {
     const usage = res.usage as Record<string, unknown>;
-    const inTokens = Number(
-      usage.inputTokens ?? usage.prompt_tokens ?? inputTokens,
+    const promptDetails =
+      typeof usage.prompt_tokens_details === "object" &&
+      usage.prompt_tokens_details !== null
+        ? (usage.prompt_tokens_details as Record<string, unknown>)
+        : null;
+    const inTokens = Math.max(
+      0,
+      Number(usage.inputTokens ?? usage.prompt_tokens ?? inputTokens),
     );
-    const outTokens = Number(
-      usage.outputTokens ?? usage.completion_tokens ?? 0,
+    const outTokens = Math.max(
+      0,
+      Number(usage.outputTokens ?? usage.completion_tokens ?? 0),
     );
+    if (inTokens === 0 && outTokens === 0) {
+      return BigInt(0);
+    }
+
+    const rawCachedTokens = Math.max(
+      0,
+      Number(usage.cachedInputTokens ?? promptDetails?.cached_tokens ?? 0),
+    );
+
     try {
       const model = getModelRegistryEntry(modelId);
-      const inMicro = tokensToMicroCredits(inTokens, model.creditsPer1kInput);
+      const effectiveCachedTokens =
+        model.creditsPer1kCacheRead !== null
+          ? Math.min(rawCachedTokens, inTokens)
+          : 0;
+      const uncachedInputTokens = Math.max(0, inTokens - effectiveCachedTokens);
+
+      const inMicro = tokensToMicroCredits(
+        uncachedInputTokens,
+        model.creditsPer1kInput,
+      );
+      const cacheReadMicro =
+        model.creditsPer1kCacheRead !== null && effectiveCachedTokens > 0
+          ? tokensToMicroCredits(
+              effectiveCachedTokens,
+              model.creditsPer1kCacheRead,
+            )
+          : BigInt(0);
       const outMicro = tokensToMicroCredits(
         outTokens,
         model.creditsPer1kOutput,
       );
-      return inMicro + outMicro;
+      return inMicro + cacheReadMicro + outMicro;
     } catch {
       // Fallback to reserved amount
     }
@@ -168,7 +229,7 @@ export function withMeteredNodeGate(
     const threadId = ctx.threadId || "default_thread";
     const checkpointId =
       options?.checkpointId ?? (ctx.turnId || "default_checkpoint");
-    const stepAttempt = options?.stepAttempt ?? 1;
+    const stepAttempt = options?.stepAttempt ?? ctx.currentStepIndex ?? 1;
 
     const customRedis = options?.customRedis;
     const client = customRedis || (isRedisConfigured() ? redis : null);
@@ -298,6 +359,7 @@ export function withMeteredNodeGate(
             operationId: stepKey,
             stepKey,
             actualTotalCostMicro: 0,
+            writeStepDone: false,
             settlementPayload: {
               operationId: stepKey,
               userId,
@@ -306,6 +368,7 @@ export function withMeteredNodeGate(
               modelId: effectiveModelId,
               status: "ABORTED",
               actualTotalCostMicro: 0,
+              deltaMicro: "0",
               error: error instanceof Error ? error.message : String(error),
               created_at_ms: Date.now(),
             },
@@ -319,23 +382,29 @@ export function withMeteredNodeGate(
     }
 
     // 9. Compute actual cost and finalize settlement
+    const resultRecord = nodeResult as unknown as Record<string, unknown>;
+    const usage =
+      typeof resultRecord.usage === "object" && resultRecord.usage !== null
+        ? (resultRecord.usage as Record<string, unknown>)
+        : null;
+    const billingModelId =
+      typeof usage?.executedModelId === "string" &&
+      usage.executedModelId.trim().length > 0
+        ? usage.executedModelId
+        : effectiveModelId;
+
     let actualCostMicro: bigint | number;
     if (options?.calculateActualCostMicro) {
       actualCostMicro = options.calculateActualCostMicro(nodeResult, state);
     } else {
       actualCostMicro = calculateCost(
         nodeResult,
-        effectiveModelId,
+        billingModelId,
         inputTokens,
         reserveResult.totalReservedMicro,
       );
     }
 
-    const resultRecord = nodeResult as unknown as Record<string, unknown>;
-    const usage =
-      typeof resultRecord.usage === "object" && resultRecord.usage !== null
-        ? (resultRecord.usage as Record<string, unknown>)
-        : null;
     const promptDetails =
       usage &&
       typeof usage.prompt_tokens_details === "object" &&
@@ -349,14 +418,19 @@ export function withMeteredNodeGate(
         ? (usage.completion_tokens_details as Record<string, unknown>)
         : null;
 
+    const actualCostBigInt = BigInt(actualCostMicro);
+    const deltaMicroBigInt = -actualCostBigInt;
+
     const settlementPayload = {
       operationId: stepKey,
       userId,
       threadId,
       nodeName,
-      modelId: effectiveModelId,
+      modelId: billingModelId,
       executionMode: derived.executionMode,
-      inputTokens,
+      inputTokens: Number(
+        usage?.inputTokens ?? usage?.prompt_tokens ?? inputTokens,
+      ),
       cachedInputTokens: Number(
         usage?.cachedInputTokens ?? promptDetails?.cached_tokens ?? 0,
       ),
@@ -366,8 +440,8 @@ export function withMeteredNodeGate(
       reasoningTokens: Number(
         usage?.reasoningTokens ?? completionDetails?.reasoning_tokens ?? 0,
       ),
-      actualTotalCostMicro: Number(actualCostMicro),
-      deltaMicro: -Number(actualCostMicro),
+      actualTotalCostMicro: Number(actualCostBigInt),
+      deltaMicro: deltaMicroBigInt.toString(),
       status: "SETTLED",
       created_at_ms: Date.now(),
     };

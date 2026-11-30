@@ -1,15 +1,16 @@
-import { redis, REDIS_KEYS } from "../redis";
+import { redis } from "../redis";
+import { REDIS_KEYS } from "@/lib/metering/constants";
 
 // =========================================================================
 // Configuration & Constants
 // =========================================================================
 export const TWENTY_FOUR_HOURS_IN_SECONDS = 86400; // 24 hours per key lifecycle
 const DEFAULT_MAX_REQUESTS_PER_KEY = 20;
-const CIRCUIT_BREAKER_PREFIX = "gemini:circuit_breaker:";
-const MODEL_FAILURES_PREFIX = "gemini:model_failures:";
-const KEY_COOLDOWN_PREFIX = "gemini:key_cooldown:";
-const KEY_DISABLED_PREFIX = "gemini:key_disabled:";
-const CIRCUIT_PROBE_PREFIX = "gemini:circuit_probe:";
+
+function normalizeCooldownModelId(modelId?: string): string {
+    const trimmed = modelId?.trim();
+    return trimmed && trimmed.length > 0 ? trimmed : "default";
+}
 
 export const DEFAULT_CIRCUIT_TTL_SECONDS = 600; // 10 minutes circuit cooldown on repeated failures
 export const DEFAULT_KEY_COOLDOWN_SECONDS = 300; // 5 minutes key cooldown on 429 rate limit
@@ -446,11 +447,12 @@ export function shouldRotateOnError(errorOrCode: unknown): boolean {
  * Inspect individual key state in Redis.
  * Enforces Fail-Closed behavior if Redis connection fails.
  */
-export async function getKeyState(keyIndex: number): Promise<KeyStateInfo> {
+export async function getKeyState(keyIndex: number, modelId?: string): Promise<KeyStateInfo> {
     const requestsPerKey = getRequestsPerKey();
-    const usageKey = `${REDIS_KEYS.USAGE_COUNT_PREFIX}${keyIndex}`;
-    const cooldownKey = `${KEY_COOLDOWN_PREFIX}${keyIndex}`;
-    const disabledKey = `${KEY_DISABLED_PREFIX}${keyIndex}`;
+    const scopeModelId = normalizeCooldownModelId(modelId);
+    const usageKey = REDIS_KEYS.aiKeyUsageCount(keyIndex);
+    const cooldownKey = REDIS_KEYS.aiKeyCooldown(scopeModelId, keyIndex);
+    const disabledKey = REDIS_KEYS.aiKeyDisabled(keyIndex);
 
     let usageCount = 0;
     let remainingTtlSeconds = 0;
@@ -523,32 +525,35 @@ export async function getKeyState(keyIndex: number): Promise<KeyStateInfo> {
 }
 
 /**
- * Mark a key in temporary cooldown (e.g. after receiving a 429 rate limit).
+ * Mark a key in temporary cooldown (e.g. after receiving a 429 rate limit),
+ * scoped per `(scopeModelId, keyIndex)`.
  */
 export async function markKeyCooldown(
     keyIndex: number,
     ttlSeconds = DEFAULT_KEY_COOLDOWN_SECONDS,
-    reason = "Rate limited"
+    reason = "Rate limited",
+    modelId?: string
 ): Promise<void> {
     try {
-        const cooldownKey = `${KEY_COOLDOWN_PREFIX}${keyIndex}`;
+        const scopeModelId = normalizeCooldownModelId(modelId);
+        const cooldownKey = REDIS_KEYS.aiKeyCooldown(scopeModelId, keyIndex);
         await redis.set(cooldownKey, reason);
         await redis.expire(cooldownKey, ttlSeconds);
-        console.log(`[Key Rotation] Key #${keyIndex + 1} placed in COOLDOWN for ${ttlSeconds}s (Reason: ${reason})`);
+        console.log(`[Key Rotation] Key #${keyIndex + 1} placed in COOLDOWN (${scopeModelId}) for ${ttlSeconds}s (Reason: ${reason})`);
     } catch (err) {
         console.warn(`[Key Rotation] Failed to set cooldown for key #${keyIndex + 1}:`, err);
     }
 }
 
 /**
- * Mark a key as disabled (e.g. after receiving a 401 unauthorized / invalid key).
+ * Mark a key as disabled globally (e.g. after receiving a 401 unauthorized / invalid key).
  */
 export async function markKeyDisabled(
     keyIndex: number,
     reason = "Invalid API Key (401)"
 ): Promise<void> {
     try {
-        const disabledKey = `${KEY_DISABLED_PREFIX}${keyIndex}`;
+        const disabledKey = REDIS_KEYS.aiKeyDisabled(keyIndex);
         await redis.set(disabledKey, reason);
         await redis.expire(disabledKey, TWENTY_FOUR_HOURS_IN_SECONDS);
         console.warn(`[Key Rotation] Key #${keyIndex + 1} DISABLED in Redis (Reason: ${reason})`);
@@ -561,15 +566,16 @@ export async function markKeyDisabled(
  * Select a healthy API key for request execution with Fast-Path and Batch inspection.
  * Usage is atomically incremented only on confirmed success via confirmApiKeyUsage().
  */
-export async function getApiKeyForRequest(_modelName?: string): Promise<KeyInfo> {
+export async function getApiKeyForRequest(modelName?: string): Promise<KeyInfo> {
     const keys = getApiKeys();
     if (keys.length === 0) {
         throw new Error("No Gemini API keys configured");
     }
 
     let currentIndex = 0;
+    const currentKeyIndexKey = REDIS_KEYS.aiCurrentKeyIndex();
     try {
-        const storedIndex = await redis.get<number>(REDIS_KEYS.CURRENT_KEY_INDEX);
+        const storedIndex = await redis.get<number>(currentKeyIndexKey);
         if (typeof storedIndex === "number" && !isNaN(storedIndex)) {
             currentIndex = storedIndex;
         }
@@ -581,14 +587,14 @@ export async function getApiKeyForRequest(_modelName?: string): Promise<KeyInfo>
     if (currentIndex >= keys.length || currentIndex < 0) {
         currentIndex = 0;
         try {
-            await redis.set(REDIS_KEYS.CURRENT_KEY_INDEX, 0);
+            await redis.set(currentKeyIndexKey, 0);
         } catch {
             // Ignore write error
         }
     }
 
     // 1. Fast-Path: Check the active current index first
-    const currentState = await getKeyState(currentIndex);
+    const currentState = await getKeyState(currentIndex, modelName);
     if (currentState.status === "healthy") {
         return {
             key: keys[currentIndex],
@@ -598,7 +604,7 @@ export async function getApiKeyForRequest(_modelName?: string): Promise<KeyInfo>
     }
 
     // 2. Batch Inspection: Concurrently inspect all keys in a single parallel batch
-    const allStates = await Promise.all(keys.map((_, i) => getKeyState(i)));
+    const allStates = await Promise.all(keys.map((_, i) => getKeyState(i, modelName)));
 
     let minRemainingTtl = TWENTY_FOUR_HOURS_IN_SECONDS;
     for (let offset = 0; offset < keys.length; offset++) {
@@ -608,7 +614,7 @@ export async function getApiKeyForRequest(_modelName?: string): Promise<KeyInfo>
         if (state.status === "healthy") {
             if (checkIndex !== currentIndex) {
                 try {
-                    await redis.set(REDIS_KEYS.CURRENT_KEY_INDEX, checkIndex);
+                    await redis.set(currentKeyIndexKey, checkIndex);
                 } catch {
                     // Ignore write error
                 }
@@ -638,7 +644,7 @@ export async function confirmApiKeyUsage(keyIndex: number): Promise<void> {
     if (keyIndex < 0 || keyIndex >= keys.length) return;
 
     const requestsPerKey = getRequestsPerKey();
-    const usageKey = `${REDIS_KEYS.USAGE_COUNT_PREFIX}${keyIndex}`;
+    const usageKey = REDIS_KEYS.aiKeyUsageCount(keyIndex);
 
     try {
         const newCount = await redis.incr(usageKey);
@@ -666,17 +672,22 @@ export async function confirmApiKeyUsage(keyIndex: number): Promise<void> {
 
 /**
  * Force immediate rotation to the next healthy key in the pool and update Redis.
- * Handles state transitions based on the triggering error (e.g. 401 disables, 429 sets cooldown).
+ * Handles state transitions based on the triggering error (e.g. 401 disables globally, 429 sets model-scoped cooldown).
  */
-export async function forceKeyRotationAndGetKey(lastError?: unknown): Promise<KeyInfo> {
+export async function forceKeyRotationAndGetKey(
+    lastError?: unknown,
+    modelId?: string,
+    failedKeyIndex?: number
+): Promise<KeyInfo> {
     const keys = getApiKeys();
     if (keys.length === 0) {
         throw new Error("No Gemini API keys configured");
     }
 
     let currentIndex = 0;
+    const currentKeyIndexKey = REDIS_KEYS.aiCurrentKeyIndex();
     try {
-        const storedIndex = await redis.get<number>(REDIS_KEYS.CURRENT_KEY_INDEX);
+        const storedIndex = await redis.get<number>(currentKeyIndexKey);
         if (typeof storedIndex === "number" && !isNaN(storedIndex)) {
             currentIndex = storedIndex;
         }
@@ -684,31 +695,36 @@ export async function forceKeyRotationAndGetKey(lastError?: unknown): Promise<Ke
         throw new RedisUnavailableError("reading current key index during forced rotation", redisErr);
     }
 
-    // Apply error-specific state transition to current key
+    const targetKeyIndex =
+        typeof failedKeyIndex === "number" && failedKeyIndex >= 0 && failedKeyIndex < keys.length
+            ? failedKeyIndex
+            : currentIndex;
+
+    // Apply error-specific state transition to the failed key
     if (lastError) {
         const classification = classifyGeminiError(lastError);
         if (classification.category === "authentication") {
-            await markKeyDisabled(currentIndex, classification.reason);
+            await markKeyDisabled(targetKeyIndex, classification.reason);
         } else if (classification.category === "quota") {
-            await markKeyCooldown(currentIndex, DEFAULT_KEY_COOLDOWN_SECONDS, classification.reason);
+            await markKeyCooldown(targetKeyIndex, DEFAULT_KEY_COOLDOWN_SECONDS, classification.reason, modelId);
         }
     }
 
     // Batch inspect all states concurrently
-    const allStates = await Promise.all(keys.map((_, i) => getKeyState(i)));
+    const allStates = await Promise.all(keys.map((_, i) => getKeyState(i, modelId)));
 
     let minRemainingTtl = TWENTY_FOUR_HOURS_IN_SECONDS;
     for (let offset = 1; offset <= keys.length; offset++) {
-        const nextIndex = (currentIndex + offset) % keys.length;
+        const nextIndex = (targetKeyIndex + offset) % keys.length;
         const state = allStates[nextIndex];
 
         if (state.status === "healthy") {
             try {
-                await redis.set(REDIS_KEYS.CURRENT_KEY_INDEX, nextIndex);
+                await redis.set(currentKeyIndexKey, nextIndex);
             } catch (redisErr) {
                 console.warn("[Key Rotation] Redis write error during forced rotation:", redisErr);
             }
-            console.log(`[Key Rotation] FORCED rotation from key #${currentIndex + 1} to healthy key #${nextIndex + 1}`);
+            console.log(`[Key Rotation] FORCED rotation from key #${targetKeyIndex + 1} to healthy key #${nextIndex + 1}`);
             return {
                 key: keys[nextIndex],
                 index: nextIndex,
@@ -738,14 +754,14 @@ export async function forceKeyRotationAndGetKey(lastError?: unknown): Promise<Ke
 export async function getModelCircuitState(modelName: string): Promise<CircuitState> {
     if (!modelName) return "closed";
     try {
-        const stateKey = `${CIRCUIT_BREAKER_PREFIX}${modelName}`;
+        const stateKey = REDIS_KEYS.aiCircuitBreaker(modelName);
         const stateVal = await redis.get<string>(stateKey);
 
         if (stateVal === "open") {
             return "open";
         }
 
-        const failuresKey = `${MODEL_FAILURES_PREFIX}${modelName}`;
+        const failuresKey = REDIS_KEYS.aiModelFailures(modelName);
         const failureCount = await redis.get<number>(failuresKey);
 
         if (typeof failureCount === "number" && failureCount >= 2) {
@@ -774,7 +790,7 @@ export async function isModelCircuitOpen(modelName: string): Promise<boolean> {
 export async function tryAcquireHalfOpenProbe(modelName: string): Promise<boolean> {
     if (!modelName) return false;
     try {
-        const probeKey = `${CIRCUIT_PROBE_PREFIX}${modelName}`;
+        const probeKey = REDIS_KEYS.aiCircuitProbe(modelName);
         // Atomic single-command acquisition (SET key value NX EX seconds)
         const acquired = await redis.set(probeKey, "probing", {
             nx: true,
@@ -793,7 +809,7 @@ export async function tryAcquireHalfOpenProbe(modelName: string): Promise<boolea
 export async function releaseProbeLock(modelName: string): Promise<void> {
     if (!modelName) return;
     try {
-        const probeKey = `${CIRCUIT_PROBE_PREFIX}${modelName}`;
+        const probeKey = REDIS_KEYS.aiCircuitProbe(modelName);
         await redis.del(probeKey);
     } catch {
         // Ignore deletion error
@@ -807,9 +823,9 @@ export async function releaseProbeLock(modelName: string): Promise<void> {
 export async function recordModelSuccess(modelName: string): Promise<void> {
     if (!modelName) return;
     try {
-        const stateKey = `${CIRCUIT_BREAKER_PREFIX}${modelName}`;
-        const failuresKey = `${MODEL_FAILURES_PREFIX}${modelName}`;
-        const probeKey = `${CIRCUIT_PROBE_PREFIX}${modelName}`;
+        const stateKey = REDIS_KEYS.aiCircuitBreaker(modelName);
+        const failuresKey = REDIS_KEYS.aiModelFailures(modelName);
+        const probeKey = REDIS_KEYS.aiCircuitProbe(modelName);
 
         await Promise.all([
             redis.del(stateKey),
@@ -831,9 +847,9 @@ export async function tripModelCircuit(
 ): Promise<void> {
     if (!modelName) return;
     try {
-        const stateKey = `${CIRCUIT_BREAKER_PREFIX}${modelName}`;
-        const failuresKey = `${MODEL_FAILURES_PREFIX}${modelName}`;
-        const probeKey = `${CIRCUIT_PROBE_PREFIX}${modelName}`;
+        const stateKey = REDIS_KEYS.aiCircuitBreaker(modelName);
+        const failuresKey = REDIS_KEYS.aiModelFailures(modelName);
+        const probeKey = REDIS_KEYS.aiCircuitProbe(modelName);
 
         await redis.set(stateKey, "open");
         await redis.expire(stateKey, ttlSeconds);
@@ -854,7 +870,7 @@ export async function tripModelCircuit(
 export async function recordModelFailure(modelName: string): Promise<void> {
     if (!modelName) return;
     try {
-        const failuresKey = `${MODEL_FAILURES_PREFIX}${modelName}`;
+        const failuresKey = REDIS_KEYS.aiModelFailures(modelName);
         const count = await redis.incr(failuresKey);
         await redis.expire(failuresKey, 300); // 5-minute sliding window
 
@@ -897,8 +913,8 @@ export async function getRotationStatus(): Promise<{
     let usageCount = 0;
 
     try {
-        currentIndex = (await redis.get<number>(REDIS_KEYS.CURRENT_KEY_INDEX)) ?? 0;
-        const usageKey = `${REDIS_KEYS.USAGE_COUNT_PREFIX}${currentIndex}`;
+        currentIndex = (await redis.get<number>(REDIS_KEYS.aiCurrentKeyIndex())) ?? 0;
+        const usageKey = REDIS_KEYS.aiKeyUsageCount(currentIndex);
         usageCount = (await redis.get<number>(usageKey)) ?? 0;
     } catch {
         // Fallback to local default
@@ -910,14 +926,4 @@ export async function getRotationStatus(): Promise<{
         usageCount,
         requestsPerKey,
     };
-}
-
-// Backward compatibility helpers
-export async function getRotatedApiKey(): Promise<string> {
-    const { key } = await getApiKeyForRequest();
-    return key;
-}
-
-export async function forceKeyRotation(): Promise<void> {
-    await forceKeyRotationAndGetKey();
 }

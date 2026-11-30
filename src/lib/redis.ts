@@ -65,9 +65,3 @@ export const redis = new Proxy({} as Redis, {
         return typeof value === "function" ? value.bind(client) : value;
     },
 });
-
-// Key constants for Redis operations
-export const REDIS_KEYS = {
-    CURRENT_KEY_INDEX: "gemini:current_key_index",
-    USAGE_COUNT_PREFIX: "gemini:usage_count:",
-} as const;

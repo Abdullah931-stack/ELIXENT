@@ -1,5 +1,30 @@
 {
   "models": {
+    "google/gemini-decision-1": {
+      "modelId": "google/gemini-decision-1",
+      "executionMode": "SINGLE_PASS_DECISION",
+      "V": 0,
+      "creditsPer1kInput": 0.10,
+      "creditsPer1kCacheRead": null,
+      "creditsPer1kOutput": 0,
+      "offlineCalibration": {
+        "modelId": "google/gemini-decision-1",
+        "unified": {
+          "sampleSizePass1": 250,
+          "arabicShareRatio": 0.36,
+          "sampleSizePass2": 220,
+          "tiers": {
+            "STRICT_05": { "qHatPlus": 0.30, "qHatMinus": 0.36, "tauInMin": 0.72 },
+            "MODERATE_10": { "qHatPlus": 0.22, "qHatMinus": 0.28, "tauInMin": 0.78 },
+            "RELAXED_20": { "qHatPlus": 0.14, "qHatMinus": 0.20, "tauInMin": 0.86 }
+          },
+          "qHatApsCond": 0.26,
+          "enablePass2StrictAutoApproval": false,
+          "calibratedAt": "2026-11-01T00:00:00.000Z"
+        }
+      },
+      "calibrationPriors": null
+    },
     "openai/gpt-6-luna-decisions": {
       "modelId": "openai/gpt-6-luna-decisions",
       "executionMode": "SINGLE_PASS_DECISION",
@@ -7,6 +32,22 @@
       "creditsPer1kInput": 0.20,
       "creditsPer1kCacheRead": 0.05,
       "creditsPer1kOutput": 0,
+      "offlineCalibration": {
+        "modelId": "openai/gpt-6-luna-decisions",
+        "unified": {
+          "sampleSizePass1": 220,
+          "arabicShareRatio": 0.32,
+          "sampleSizePass2": 200,
+          "tiers": {
+            "STRICT_05": { "qHatPlus": 0.32, "qHatMinus": 0.38, "tauInMin": 0.70 },
+            "MODERATE_10": { "qHatPlus": 0.24, "qHatMinus": 0.30, "tauInMin": 0.76 },
+            "RELAXED_20": { "qHatPlus": 0.16, "qHatMinus": 0.22, "tauInMin": 0.84 }
+          },
+          "qHatApsCond": 0.28,
+          "enablePass2StrictAutoApproval": false,
+          "calibratedAt": "2026-11-01T00:00:00.000Z"
+        }
+      },
       "calibrationPriors": { "qHatCore05": 0.22, "qHatPeriph20": 0.42 }
     },
     "microsoft/decision-1": {
@@ -16,24 +57,72 @@
       "creditsPer1kInput": 0.10,
       "creditsPer1kCacheRead": 0.02,
       "creditsPer1kOutput": 0,
+      "offlineCalibration": {
+        "modelId": "microsoft/decision-1",
+        "unified": {
+          "sampleSizePass1": 220,
+          "arabicShareRatio": 0.32,
+          "sampleSizePass2": 200,
+          "tiers": {
+            "STRICT_05": { "qHatPlus": 0.34, "qHatMinus": 0.40, "tauInMin": 0.68 },
+            "MODERATE_10": { "qHatPlus": 0.25, "qHatMinus": 0.31, "tauInMin": 0.75 },
+            "RELAXED_20": { "qHatPlus": 0.17, "qHatMinus": 0.23, "tauInMin": 0.83 }
+          },
+          "qHatApsCond": 0.30,
+          "enablePass2StrictAutoApproval": false,
+          "calibratedAt": "2026-11-01T00:00:00.000Z"
+        }
+      },
       "calibrationPriors": { "qHatCore05": 0.22, "qHatPeriph20": 0.42 }
     },
     "typesafe/jev-1.13": {
       "modelId": "typesafe/jev-1.13",
       "executionMode": "SINGLE_PASS_DECISION",
       "V": 0,
-      "creditsPer1kInput": 0.15,
-      "creditsPer1kCacheRead": 0.03,
+      "creditsPer1kInput": 0.042,
+      "creditsPer1kCacheRead": null,
       "creditsPer1kOutput": 0,
+      "offlineCalibration": {
+        "modelId": "typesafe/jev-1.13",
+        "unified": {
+          "sampleSizePass1": 240,
+          "arabicShareRatio": 0.34,
+          "sampleSizePass2": 210,
+          "tiers": {
+            "STRICT_05": { "qHatPlus": 0.28, "qHatMinus": 0.34, "tauInMin": 0.74 },
+            "MODERATE_10": { "qHatPlus": 0.20, "qHatMinus": 0.26, "tauInMin": 0.80 },
+            "RELAXED_20": { "qHatPlus": 0.12, "qHatMinus": 0.18, "tauInMin": 0.88 }
+          },
+          "qHatApsCond": 0.24,
+          "enablePass2StrictAutoApproval": false,
+          "calibratedAt": "2026-11-01T00:00:00.000Z"
+        }
+      },
       "calibrationPriors": { "qHatCore05": 0.08, "qHatPeriph20": 0.22 }
     },
     "fastino/glide": {
       "modelId": "fastino/glide",
-      "executionMode": "DISCRETE_THINKING",
-      "V": 85,
-      "creditsPer1kInput": 0.25,
-      "creditsPer1kCacheRead": 0.05,
-      "creditsPer1kOutput": 0.80,
+      "executionMode": "SINGLE_PASS_DECISION",
+      "V": 0,
+      "creditsPer1kInput": 0.15,
+      "creditsPer1kCacheRead": null,
+      "creditsPer1kOutput": 0,
+      "offlineCalibration": {
+        "modelId": "fastino/glide",
+        "unified": {
+          "sampleSizePass1": 240,
+          "arabicShareRatio": 0.34,
+          "sampleSizePass2": 210,
+          "tiers": {
+            "STRICT_05": { "qHatPlus": 0.29, "qHatMinus": 0.35, "tauInMin": 0.73 },
+            "MODERATE_10": { "qHatPlus": 0.21, "qHatMinus": 0.27, "tauInMin": 0.79 },
+            "RELAXED_20": { "qHatPlus": 0.13, "qHatMinus": 0.19, "tauInMin": 0.87 }
+          },
+          "qHatApsCond": 0.25,
+          "enablePass2StrictAutoApproval": false,
+          "calibratedAt": "2026-11-01T00:00:00.000Z"
+        }
+      },
       "calibrationPriors": { "qHatCore05": 0.09, "qHatPeriph20": 0.24 }
     },
     "google/gemini-4-argon": {
@@ -43,6 +132,8 @@
       "creditsPer1kInput": 1.25,
       "creditsPer1kCacheRead": 0.3125,
       "creditsPer1kOutput": 5.00,
+      "fallbackModelIds": ["google/gemini-3.1-pro", "google/gemini-3.8-flash"],
+      "offlineCalibration": null,
       "calibrationPriors": null
     },
     "google/gemini-3.8-flash": {
@@ -52,6 +143,8 @@
       "creditsPer1kInput": 0.15,
       "creditsPer1kCacheRead": 0.0375,
       "creditsPer1kOutput": 0.60,
+      "fallbackModelIds": ["google/gemini-3.1-pro"],
+      "offlineCalibration": null,
       "calibrationPriors": null
     },
     "google/gemini-3.1-pro": {
@@ -61,6 +154,8 @@
       "creditsPer1kInput": 1.25,
       "creditsPer1kCacheRead": 0.3125,
       "creditsPer1kOutput": 5.00,
+      "fallbackModelIds": ["google/gemini-3.8-flash"],
+      "offlineCalibration": null,
       "calibrationPriors": null
     }
   }

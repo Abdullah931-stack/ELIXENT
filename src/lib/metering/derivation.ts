@@ -16,14 +16,51 @@ export interface CalibrationPriors {
   qHatPeriph20: number;
 }
 
+export interface OfflineTierQuantileEntry {
+  readonly qHatPlus: number;
+  readonly qHatMinus: number;
+  readonly tauInMin: number;
+}
+
+export interface LocaleCalibrationPartition {
+  readonly sampleSizePass1: number;
+  readonly arabicShareRatio: number;
+  readonly sampleSizePass2: number;
+  readonly tiers: Readonly<
+    Record<"STRICT_05" | "MODERATE_10" | "RELAXED_20", OfflineTierQuantileEntry>
+  >;
+  readonly qHatApsCond: number;
+  readonly enablePass2StrictAutoApproval: boolean;
+  readonly calibratedAt: string;
+}
+
+export interface ModelOfflineCalibrationTable {
+  readonly modelId: string;
+  readonly unified: LocaleCalibrationPartition;
+  readonly localePartitions?: {
+    readonly en: LocaleCalibrationPartition;
+    readonly ar: LocaleCalibrationPartition;
+  };
+  readonly crossPrimitiveJaggednessDowngraded?: boolean;
+}
+
 export interface ModelRegistryEntry {
-  modelId: string;
-  executionMode: ModelExecutionMode;
-  V: number;
-  creditsPer1kInput: number;
-  creditsPer1kCacheRead: number;
-  creditsPer1kOutput: number;
-  calibrationPriors: CalibrationPriors | null;
+  readonly modelId: string;
+  readonly executionMode: ModelExecutionMode;
+  readonly V: number;
+  readonly creditsPer1kInput: number;
+  /**
+   * Explicit `null` indicates the provider/model does not support Context Caching
+   * (e.g. `google/gemini-decision-1`). Never fabricate `0` for non-caching models.
+   */
+  readonly creditsPer1kCacheRead: number | null;
+  readonly creditsPer1kOutput: number;
+  /** Ordered fallback candidates for 503 / CircuitBreakerOpenError failover (REQ-MODEL-05). */
+  readonly fallbackModelIds?: readonly string[];
+  /** Authoritative offline paired calibration table (SRS-06 §4.1; null for System 2). */
+  readonly offlineCalibration?: ModelOfflineCalibrationTable | null;
+  /** @deprecated Retained nullable during migration; superseded by `offlineCalibration`. */
+  readonly calibrationPriors: CalibrationPriors | null;
 }
 
 export interface DerivedReservationParams {

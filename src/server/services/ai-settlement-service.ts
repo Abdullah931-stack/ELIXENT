@@ -239,6 +239,46 @@ async function redisSRem(
 }
 
 /**
+ * Parses a raw Redis pending-settlement hash value into a plain record.
+ */
+function parseSettlementRecord(rawVal: unknown): Record<string, unknown> {
+  if (typeof rawVal === "string") {
+    try {
+      const parsed = JSON.parse(rawVal);
+      if (parsed && typeof parsed === "object") {
+        return parsed as Record<string, unknown>;
+      }
+    } catch {
+      return {};
+    }
+  }
+  if (typeof rawVal === "object" && rawVal !== null) {
+    return rawVal as Record<string, unknown>;
+  }
+  return {};
+}
+
+/**
+ * Extracts signed `deltaMicro` from a pending settlement payload,
+ * normalizing legacy unsigned `actualTotalCostMicro` / `actualCostMicro` entries.
+ */
+function extractSettlementDeltaMicro(data: Record<string, unknown>): bigint {
+  if (data.deltaMicro !== undefined && data.deltaMicro !== null) {
+    return BigInt(data.deltaMicro as bigint | number | string);
+  }
+  if (
+    data.actualTotalCostMicro !== undefined &&
+    data.actualTotalCostMicro !== null
+  ) {
+    return -BigInt(data.actualTotalCostMicro as bigint | number | string);
+  }
+  if (data.actualCostMicro !== undefined && data.actualCostMicro !== null) {
+    return -BigInt(data.actualCostMicro as bigint | number | string);
+  }
+  return BigInt(0);
+}
+
+/**
  * Reads user's current creditBalanceMicro directly from the database users table.
  * Defaults to 0n if user not found or field is null/undefined.
  */
@@ -253,6 +293,47 @@ export async function getUserCreditBalance(userId: string): Promise<bigint> {
     return BigInt(0);
   }
   return BigInt(user.creditBalanceMicro);
+}
+
+/**
+ * Computes effective spendable user credit balance by combining PostgreSQL
+ * `users.creditBalanceMicro` with unflushed Redis pending settlements, clamped >= 0n.
+ * Degrades safely to `pgBalance` when Redis is unconfigured (e.g. in unit tests).
+ */
+export async function getEffectiveUserCreditBalance(
+  userId: string
+): Promise<bigint> {
+  const pgBalance = await getUserCreditBalance(userId);
+  if (!isRedisConfigured()) {
+    return pgBalance > BigInt(0) ? pgBalance : BigInt(0);
+  }
+
+  try {
+    const pendingKey = REDIS_KEYS.pendingSettlements(userId);
+    const rawEntries = await redisHGetAll(
+      redis as unknown as SettlementRedisClient,
+      pendingKey
+    );
+    if (!rawEntries) {
+      return pgBalance > BigInt(0) ? pgBalance : BigInt(0);
+    }
+
+    const entriesMap: Record<string, unknown> =
+      rawEntries instanceof Map
+        ? Object.fromEntries(rawEntries.entries())
+        : (rawEntries as Record<string, unknown>);
+
+    let pendingDeltaMicro = BigInt(0);
+    for (const rawVal of Object.values(entriesMap)) {
+      const data = parseSettlementRecord(rawVal);
+      pendingDeltaMicro += extractSettlementDeltaMicro(data);
+    }
+
+    const effective = pgBalance + pendingDeltaMicro;
+    return effective > BigInt(0) ? effective : BigInt(0);
+  } catch {
+    return pgBalance > BigInt(0) ? pgBalance : BigInt(0);
+  }
 }
 
 /**
@@ -288,20 +369,7 @@ export async function flushPendingSettlementsToPostgres(
     const eligibleEntries: Array<{ opId: string; data: Record<string, unknown> }> = [];
 
     for (const [opId, rawVal] of Object.entries(entriesMap)) {
-      let data: Record<string, unknown> =
-        typeof rawVal === "object" && rawVal !== null
-          ? (rawVal as Record<string, unknown>)
-          : {};
-      if (typeof rawVal === "string") {
-        try {
-          const parsed = JSON.parse(rawVal);
-          if (parsed && typeof parsed === "object") {
-            data = parsed as Record<string, unknown>;
-          }
-        } catch {
-          // Keep fallback
-        }
-      }
+      const data = parseSettlementRecord(rawVal);
 
       const createdAtMs = Number(
         data.created_at_ms ?? data.createdAtMs ?? data.createdAt ?? now
@@ -328,20 +396,7 @@ export async function flushPendingSettlementsToPostgres(
     const executeFlush = async (tx: typeof db) => {
       const rowsToInsert: Array<typeof schema.creditLedgerTransactions.$inferInsert> =
         eligibleEntries.map(({ opId, data }) => {
-          let deltaMicro = BigInt(0);
-          if (data.deltaMicro !== undefined && data.deltaMicro !== null) {
-            deltaMicro = BigInt(data.deltaMicro as bigint | number | string);
-          } else if (
-            data.actualTotalCostMicro !== undefined &&
-            data.actualTotalCostMicro !== null
-          ) {
-            deltaMicro = -BigInt(data.actualTotalCostMicro as bigint | number | string);
-          } else if (
-            data.actualCostMicro !== undefined &&
-            data.actualCostMicro !== null
-          ) {
-            deltaMicro = -BigInt(data.actualCostMicro as bigint | number | string);
-          }
+          const deltaMicro = extractSettlementDeltaMicro(data);
 
           return {
             operationId: opId,

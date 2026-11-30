@@ -40,7 +40,7 @@ import {
   getUserProfile,
   updateUserProfile,
 } from "@/server/actions/auth-actions";
-import { getUserCreditBalance } from "@/server/services/ai-settlement-service";
+import { getEffectiveUserCreditBalance } from "@/server/services/ai-settlement-service";
 import { getUser } from "@/lib/supabase/server";
 import { getAppBaseUrl } from "@/lib/config/app-url";
 import { clearPendingAuthCookieMutations } from "@/server/middleware/session-middleware";
@@ -692,7 +692,7 @@ export const rpcRoutes = new Hono()
     if (!user) {
       return c.json({ success: false as const, error: "Unauthorized" }, 401);
     }
-    const balance = await getUserCreditBalance(user.id);
+    const balance = await getEffectiveUserCreditBalance(user.id);
     return c.json({ success: true as const, balanceMicro: balance.toString() }, 200);
   })
 

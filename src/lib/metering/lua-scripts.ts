@@ -71,13 +71,36 @@ if desOutput > 0 then
   if bal >= (reqInput + desOutput) then
     resOutput = desOutput
   elseif zeroDust == 1 then
-    resOutput = math.max(0, bal - reqInput)
+    local affordableOutput = math.max(0, bal - reqInput)
+    if affordableOutput <= 0 then
+      return cjson.encode({
+        status = 'INSUFFICIENT_CREDITS',
+        available = bal,
+        required = (reqInput + math.max(1, minOutput))
+      })
+    end
+    resOutput = affordableOutput
   else
-    resOutput = desOutput
+    local affordableOutput = math.max(0, bal - reqInput)
+    if affordableOutput < minOutput then
+      return cjson.encode({
+        status = 'INSUFFICIENT_CREDITS',
+        available = bal,
+        required = (reqInput + minOutput)
+      })
+    end
+    resOutput = affordableOutput
   end
 end
 
 local totalRes = reqInput + resOutput
+if totalRes > bal then
+  return cjson.encode({
+    status = 'INSUFFICIENT_CREDITS',
+    available = bal,
+    required = totalRes
+  })
+end
 redis.call('DECRBY', KEYS[1], totalRes)
 redis.call('EXPIRE', KEYS[1], 86400)
 
@@ -110,30 +133,47 @@ return cjson.encode({
  * ARGV[2] = actualTotalCostMicro
  * ARGV[3] = settlementPayloadJson
  * ARGV[4] = userId
+ * ARGV[5] = writeStepDone ("1" | "0", defaults to "1")
  */
 export const SETTLE_OPERATION_LUA = `
 local totalReserved = tonumber(redis.call('HGET', KEYS[2], 'totalReservedMicro') or '0')
 local actualCost = tonumber(ARGV[2])
+local writeStepDone = tonumber(ARGV[5] or '1')
 local refund = math.max(0, totalReserved - actualCost)
+local overrunNeeded = math.max(0, actualCost - totalReserved)
+local overrunDebited = 0
 
-if refund > 0 then
-  redis.call('INCRBY', KEYS[1], refund)
+local walletExists = redis.call('EXISTS', KEYS[1])
+local newBal = cjson.null
+if walletExists == 1 then
+  if refund > 0 then
+    redis.call('INCRBY', KEYS[1], refund)
+  elseif overrunNeeded > 0 then
+    local currentBal = tonumber(redis.call('GET', KEYS[1]) or '0')
+    overrunDebited = math.min(math.max(0, currentBal), overrunNeeded)
+    if overrunDebited > 0 then
+      redis.call('DECRBY', KEYS[1], overrunDebited)
+    end
+  end
+  redis.call('EXPIRE', KEYS[1], 86400)
+  newBal = tonumber(redis.call('GET', KEYS[1]) or '0')
 end
-redis.call('EXPIRE', KEYS[1], 86400)
 
 redis.call('DEL', KEYS[2])
 redis.call('HSET', KEYS[3], ARGV[1], ARGV[3])
 redis.call('SADD', KEYS[4], ARGV[4])
-redis.call('SET', KEYS[5], ARGV[3], 'EX', 3600)
-
-local newBal = tonumber(redis.call('GET', KEYS[1]) or '0')
+if writeStepDone == 1 then
+  redis.call('SET', KEYS[5], ARGV[3], 'EX', 3600)
+end
 
 return cjson.encode({
   status = 'SETTLED',
   refundMicro = refund,
+  overrunDebitedMicro = overrunDebited,
   totalReservedMicro = totalReserved,
   actualCostMicro = actualCost,
-  newBalanceMicro = newBal
+  newBalanceMicro = newBal,
+  walletWarm = (walletExists == 1)
 })
 `;
 
@@ -191,14 +231,18 @@ export interface SettleOperationParams {
   stepKey: string;
   actualTotalCostMicro: bigint | number;
   settlementPayload: Record<string, unknown> | string;
+  /** Set `false` on `ABORTED` rollbacks to avoid poisoning `credit:step_done`. Defaults to `true`. */
+  writeStepDone?: boolean;
 }
 
 export interface SettleOperationResult {
   status: "SETTLED";
   refundMicro: number;
+  overrunDebitedMicro: number;
   totalReservedMicro: number;
   actualCostMicro: number;
-  newBalanceMicro: number;
+  newBalanceMicro: number | null;
+  walletWarm: boolean;
 }
 
 export interface StripeDualWriteParams {
@@ -298,6 +342,7 @@ export async function executeSettleOperation(
       String(params.actualTotalCostMicro),
       payloadJson,
       params.userId,
+      params.writeStepDone === false ? "0" : "1",
     ];
 
     const raw = await client.eval<string | SettleOperationResult>(
