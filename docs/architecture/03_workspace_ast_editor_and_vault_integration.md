@@ -457,41 +457,58 @@ Because the `files.content` column in PostgreSQL stores `AES-256-GCM` ciphertext
 5. **Leak Assertions & Scope Introspection:**
    - Exposes `getActiveEphemeralVaultPlaintexts(): string[]` and `hasActiveVaultPlaintextInMemory(): boolean` to allow downstream serializers to inspect and guarantee zero-knowledge boundaries.
 
-### 5.3. Authenticated Checkpoint Encryption & Zero-Knowledge Leak Assertion (`checkpoint-serializer.ts`)
+### 5.3. Authenticated Checkpoint Encryption, `v: 2` Gzip Compression & Zero-Knowledge Leak Assertion (`checkpoint-serializer.ts`)
 
-To prevent state persistence from storing unencrypted scratchpad data or leaked plaintexts in PostgreSQL, `src/core/agent/checkpoint-serializer.ts` implements pure native checkpoint encryption (`encryptAgentGraphState` and `decryptAgentGraphState`) with zero `@langchain/*` dependencies for the single-table `agent_checkpoints` store (`src/server/db/schema/agent-checkpoints.ts`):
+To prevent state persistence from storing unencrypted scratchpad data or leaked plaintexts in PostgreSQL while bounding multi-step checkpoint write volume (`ADR-009`, `SRS-01 §2.2`), `src/core/agent/checkpoint-serializer.ts` implements pure native checkpoint serialization (`encryptAgentGraphState` and `decryptAgentGraphState`) with zero `@langchain/*` dependencies for the single-table `agent_checkpoints` store (`src/server/db/schema/agent-checkpoints.ts`):
 
 ```mermaid
 flowchart LR
-    State["AgentGraphState Snapshot"] --> JSONSer["UTF-8 JSON Serialization"]
+    State["AgentGraphState Snapshot (29 Channels)"] --> JSONSer["UTF-8 JSON Serialization"]
     JSONSer --> LeakAssert{"assertNoVaultPlaintextLeak()<br/>Inspect for active plaintexts >= 4 chars"}
     LeakAssert -->|Leak Detected| LeakErr["throw CheckpointVaultLeakError<br/>(VAULT_PLAINTEXT_LEAK_DETECTED)"]
-    LeakAssert -->|Clean (pointers only)| HKDF["HKDF-SHA-256 Key Derivation<br/>256-bit Key from secretKey + salt + info"]
-    HKDF --> AES["AES-256-GCM Cipher<br/>12-byte IV · 16-byte Tag · AAD: innerType"]
-    AES --> Envelope["EncryptedCheckpointEnvelope<br/>Emits UTF-8 JSON Buffer"]
+    LeakAssert -->|Clean (pointers only)| Gzip["zlib.gzipSync()<br/>Pre-Encryption Compression"]
+    Gzip --> HKDF["HKDF-SHA-256 Key Derivation<br/>256-bit Key from secretKey + salt + info"]
+    HKDF --> AES["AES-256-GCM Cipher<br/>12-byte IV · 16-byte Tag · AAD: agent_graph_state"]
+    AES --> Envelope["EncryptedCheckpointEnvelopeV2<br/>(v: 2, encoding: gzip) UTF-8 JSON Buffer"]
     Envelope --> Postgres["agent_checkpoints.encrypted_state_blob (BYTEA)"]
 ```
 
-1. **Authenticated AES-256-GCM Encryption with HKDF Key Derivation (`encryptAgentGraphState` / `decryptAgentGraphState`):**
-   - Derives a 32-byte (256-bit) encryption key using `crypto.hkdfSync("sha256", keyMaterial, salt, info, 32)` from `CHECKPOINT_ENCRYPTION_KEY`, `AUTH_SECRET`, or the legacy fallback alias `NEXTAUTH_SECRET`.
-   - Encrypts serialized `AgentGraphState` payloads with `AES-256-GCM` using a 12-byte CSPRNG IV and a 16-byte authentication tag.
-   - Binds Additional Authenticated Data (AAD) to the inner serialization type: `elixent:v1:checkpoint:${innerType}` (default `innerType = "json"`).
-2. **`agent_checkpoints` BYTEA Column Compatibility (`EncryptedCheckpointEnvelope`):**
-   - Serialized envelopes conform to the typed contract:
+1. **Authenticated AES-256-GCM Encryption with Pre-Encryption `gzip` & HKDF Key Derivation (`encryptAgentGraphState` / `decryptAgentGraphState`):**
+   - Derives a 32-byte (256-bit) encryption key using `crypto.hkdfSync("sha256", keyMaterial, salt, info, 32)` (default `info = "elixent:v1:checkpoint-encryption"`, 32-byte zero salt) from `CHECKPOINT_ENCRYPTION_KEY`, `AUTH_SECRET`, or the legacy fallback alias `NEXTAUTH_SECRET` (throwing in `NODE_ENV === "production"` if absent).
+   - Compresses the serialized UTF-8 JSON payload via `zlib.gzipSync` strictly prior to `AES-256-GCM` encryption using a 12-byte CSPRNG IV and a 16-byte authentication tag.
+   - Binds Additional Authenticated Data (AAD) to the inner serialization type: `elixent:v1:checkpoint:${innerType}` (`DEFAULT_INNER_TYPE = "agent_graph_state"`).
+2. **`agent_checkpoints` BYTEA Column Compatibility (`EncryptedCheckpointEnvelopeV1 | EncryptedCheckpointEnvelopeV2`):**
+   - Serialized envelopes conform to the discriminated union contract (`v: 2` written by `encryptAgentGraphState`; both `v: 1` and `v: 2` validated by `isEncryptedCheckpointEnvelope` and decoded by `decryptAgentGraphState`):
      ```typescript
-     export interface EncryptedCheckpointEnvelope {
+     export interface EncryptedCheckpointEnvelopeV1 {
        __elixentEncrypted: true;
        v: 1;
        alg: "AES-256-GCM";
        innerType: string;
        iv: string;  // Base64 12-byte IV
        tag: string; // Base64 16-byte Tag
-       ct: string;  // Base64 Ciphertext
+       ct: string;  // Base64 ciphertext of uncompressed UTF-8 JSON
      }
+
+     export interface EncryptedCheckpointEnvelopeV2 {
+       __elixentEncrypted: true;
+       v: 2;
+       alg: "AES-256-GCM";
+       encoding: "gzip";
+       innerType: string;
+       iv: string;  // Base64 12-byte IV
+       tag: string; // Base64 16-byte Tag
+       ct: string;  // Base64 ciphertext of gzip-compressed UTF-8 JSON
+     }
+
+     export type EncryptedCheckpointEnvelope =
+       | EncryptedCheckpointEnvelopeV1
+       | EncryptedCheckpointEnvelopeV2;
      ```
-   - `encryptAgentGraphState` returns `Buffer.from(JSON.stringify(envelope), "utf8")` stored directly in `agent_checkpoints.encrypted_state_blob`.
-3. **Idempotent Pass-Through Protection (`isEncryptedCheckpointEnvelope`):**
-   - Inspects candidate payloads using `isEncryptedCheckpointEnvelope` and passes already-encrypted envelopes through directly without double-encryption.
+   - `encryptAgentGraphState` returns `Buffer.from(JSON.stringify(envelope), "utf-8")` stored directly in `agent_checkpoints.encrypted_state_blob`.
+3. **Backward-Compatible Dual-Version Decoding (`isEncryptedCheckpointEnvelope` & `decryptAgentGraphState`):**
+   - `isEncryptedCheckpointEnvelope` enforces `encoding === undefined` for `v: 1` and `encoding === "gzip"` for `v: 2`.
+   - `decryptAgentGraphState` verifies the GCM tag and AAD, runs `zlib.gunzipSync` for `v: 2` (throwing a descriptive corrupt-stream error on invalid gzip bytes) or decodes UTF-8 JSON directly for legacy `v: 1` rows.
 4. **Active Plaintext Leak Assertion (`assertNoVaultPlaintextLeak`):**
-   - Prior to encryption, `encryptAgentGraphState` queries `getActiveEphemeralVaultPlaintexts()`.
-   - If any active vault plaintext ($\ge 4$ characters, non-pointer) is detected anywhere within the serialized state string (either verbatim or JSON-escaped), the serializer halts execution and throws `CheckpointVaultLeakError` with code `VAULT_PLAINTEXT_LEAK_DETECTED`.
+   - Prior to `gzip` compression and encryption, `encryptAgentGraphState` queries `getActiveEphemeralVaultPlaintexts()`.
+   - If any active vault plaintext ($\ge 4$ characters, non-pointer) is detected anywhere within the serialized state string (raw, trimmed, or JSON-escaped), the serializer halts execution and throws `CheckpointVaultLeakError` with code `VAULT_PLAINTEXT_LEAK_DETECTED`.

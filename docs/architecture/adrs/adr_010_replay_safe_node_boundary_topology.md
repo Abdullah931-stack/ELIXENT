@@ -4,7 +4,7 @@
 | :--- | :--- |
 | **ADR Identifier** | `ADR-010` (`ELIXENT-ADR-010`) |
 | **Classification** | `STANDALONE ARCHITECTURAL DECISION RECORD (ADR)` |
-| **Status** | `Accepted (9-Node Baseline Implemented; Post-Settlement Gate & Semantic Cutoff Planned)` |
+| **Status** | `Accepted (9-Node Baseline Implemented; Phase 3 maxSuperSteps = 35, MAX_REVALIDATION_WAVES = 4 & Cycle State Channels Implemented in v0.32.0; Post-Settlement Gate & Semantic Cutoff Node Wiring Planned in Phase 5)` |
 | **Supersedes / Amends** | Supersedes the 14-node stage topology and `workspace_tool_node` / `confidence_classifier_node` separation in [`02_agent_orchestration_and_decision_engine.md`](../02_agent_orchestration_and_decision_engine.md) (§1 & §3); amends `v1.1` of `ADR-010` and `../../src/core/agent/graph.ts` |
 | **Governing Execution Plan** | [`ELIXENT-EXECUTION-PLAN`](../../records/plans/elixent-architectural-evolution-execution-plan.md) |
 | **Companion SRS** | [`SRS-01: Agent Orchestration Engine, Canonical Decision Graph & Weight Gate`](../../specs/srs_01_agent_orchestration_decision_graph_and_weight_engine.md) |

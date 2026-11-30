@@ -4,7 +4,7 @@
 | :--- | :--- |
 | **ADR Identifier** | `ADR-009` (`ELIXENT-ADR-009`) |
 | **Classification** | `STANDALONE ARCHITECTURAL DECISION RECORD (ADR)` |
-| **Status** | `Accepted (Core Implemented; Envelope Compression, Vault Redaction & Step-Ceiling Expansion Planned / New)` |
+| **Status** | `Accepted — Core Implemented + Phase 3 v: 2 Gzip Checkpoints, Reducers, 29-Channel State, NodeTokenUsage & maxSuperSteps = 35 Implemented (v0.32.0); Node-Level Redaction Wiring Planned (Phase 5)` |
 | **Supersedes / Amends** | Supersedes the `@langchain/langgraph` runtime and `PostgresSaver` 3-table checkpointer mandate in [`ADR-001`](../01_architecture_vision_and_adrs.md) (§3.1) and [`ADR-005`](../01_architecture_vision_and_adrs.md) (§3.5); amends [`02_agent_orchestration_and_decision_engine.md`](../02_agent_orchestration_and_decision_engine.md) (§2 & §3.1); coordinates with [`ADR-010`](./adr_010_replay_safe_node_boundary_topology.md), [`ADR-016`](./adr_016_zk_encryption_granularity_and_ephemeral_ai_bridge.md), and [`ADR-018`](./adr_018_scoped_semantic_nogood_registry_and_hard_veto.md) |
 | **Governing Execution Plan** | [`ELIXENT-EXECUTION-PLAN`](../../records/plans/elixent-architectural-evolution-execution-plan.md) |
 | **Companion SRS** | [`SRS-01: Agent Orchestration Engine, Canonical Decision Graph & Weight Gate`](../../specs/srs_01_agent_orchestration_decision_graph_and_weight_engine.md) |

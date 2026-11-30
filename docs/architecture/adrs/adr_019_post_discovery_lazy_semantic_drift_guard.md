@@ -4,7 +4,7 @@
 | :--- | :--- |
 | **ADR Identifier** | `ADR-019` (`ELIXENT-ADR-019`) |
 | **Classification** | `STANDALONE ARCHITECTURAL DECISION RECORD (ADR)` |
-| **Status** | `Accepted — AST ownBodyHash, SectionReadResult & getSectionGoverningDecisions Implemented in Phase 2 (v0.31.0); Node 2 Lazy Drift Loop & Node 7 Resolution Planned (Phases 3–5)` |
+| **Status** | `Accepted — AST ownBodyHash, SectionReadResult & getSectionGoverningDecisions Implemented in Phase 2 (v0.31.0); reduceSearchReport Precedence & pendingHashRefreshes Channel/Reducer Implemented in Phase 3 (v0.32.0); Node 2 Lazy Drift Loop & Node 7 Resolution Planned (Phase 5)` |
 | **Supersedes / Amends** | Amends [`ADR-010`](./adr_010_replay_safe_node_boundary_topology.md) (`Node 2` exit boundary), [`ADR-012`](./adr_012_json_decision_ledger_and_graph_traversal.md) (`AnchoredSectionTarget` and `decisions.ledger.json` `v2.1.0`), and [`ADR-014`](./adr_014_deterministic_change_weight_and_anti_domino_gate.md) (`W_grounding*` and `W_empirical*` drift attenuation) |
 | **Governing Execution Plan** | `ELIXENT-EXECUTION-PLAN` |
 | **Companion SRS** | [`SRS-01: Agent Orchestration Engine, Canonical Decision Graph & Weight Gate`](../../specs/srs_01_agent_orchestration_decision_graph_and_weight_engine.md) |
