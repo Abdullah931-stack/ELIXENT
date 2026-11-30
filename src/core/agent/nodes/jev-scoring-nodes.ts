@@ -20,7 +20,11 @@ import type {
 } from "@/core/agent/engine/runner";
 import type { AnalyzedAssumptionItem } from "@/core/agent/nodes/assumption-and-linker-nodes";
 import type { NeutralDecisionOptionInput } from "@/core/agent/schemas/decision-schemas";
-import type { AgentGraphState, UnresolvedDecision } from "@/core/agent/state";
+import type {
+  AgentGraphState,
+  ScoredDecisionCandidate,
+  UnresolvedDecision,
+} from "@/core/agent/state";
 import { resolveProjectConceptTags } from "@/core/agent/taxonomy/predefined-tags";
 import {
   evaluateDecisionBatch,
@@ -167,7 +171,7 @@ export async function rawJevConformalScorerNode(
     itemLookup.set(item.decisionId, item);
   }
 
-  const scoredDecisions: Array<Record<string, unknown>> = [];
+  const scoredDecisions: ScoredDecisionCandidate[] = [];
   const unresolvedItems: UnresolvedDecision[] = [];
 
   for (const rawResult of rawResults) {

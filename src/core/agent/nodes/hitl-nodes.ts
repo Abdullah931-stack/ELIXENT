@@ -24,6 +24,7 @@ import type {
   AssumptionItem,
   ClarifyingQuestionBatch,
   PendingFileLifecycleAction,
+  ScoredDecisionCandidate,
 } from "@/core/agent/state";
 import type { ATMSDecisionNode } from "@/core/agent/atms/dag";
 import {
@@ -80,31 +81,25 @@ function buildDefaultOptions(): QuestionItem["options"] {
 }
 
 function extractOptionsForCandidate(
-  candidate: Record<string, unknown> | undefined,
+  candidate: ScoredDecisionCandidate | undefined,
 ): QuestionItem["options"] {
   if (
     Array.isArray(candidate?.evaluatedAlternatives) &&
     candidate.evaluatedAlternatives.length >= 2
   ) {
-    return candidate.evaluatedAlternatives.map((alt) => {
-      const record = alt as Record<string, unknown>;
-      return {
-        optionKey: String(record.optionKey),
-        neutralSummary: String(record.neutralSummary),
-        rationaleAndPremises: String(record.rationaleAndPremises ?? ""),
-      };
-    });
+    return candidate.evaluatedAlternatives.map((alt) => ({
+      optionKey: String(alt.optionKey),
+      neutralSummary: String(alt.neutralSummary),
+      rationaleAndPremises: String(alt.rationaleAndPremises ?? ""),
+    }));
   }
 
   if (Array.isArray(candidate?.options) && candidate.options.length >= 2) {
-    return candidate.options.map((opt) => {
-      const record = opt as Record<string, unknown>;
-      return {
-        optionKey: String(record.optionKey),
-        neutralSummary: String(record.neutralSummary),
-        rationaleAndPremises: String(record.rationaleAndPremises ?? ""),
-      };
-    });
+    return candidate.options.map((opt) => ({
+      optionKey: String(opt.optionKey),
+      neutralSummary: String(opt.neutralSummary),
+      rationaleAndPremises: String(opt.rationaleAndPremises ?? ""),
+    }));
   }
 
   return buildDefaultOptions();
@@ -118,7 +113,7 @@ function buildQuestionQueue(
     return state.question_queue;
   }
 
-  const candidateMap = new Map<string, Record<string, unknown>>();
+  const candidateMap = new Map<string, ScoredDecisionCandidate>();
   for (const cand of state.scored_decisions ?? []) {
     if (typeof cand?.decisionId === "string") {
       candidateMap.set(cand.decisionId, cand);
@@ -259,7 +254,7 @@ export const hitlClarificationNode: AgentGraphNodeFn = async (
     parsedAnswers.map((ans) => [ans.questionId, ans]),
   );
 
-  const updatedScoredDecisions: Array<Record<string, unknown>> = [];
+  const updatedScoredDecisions: ScoredDecisionCandidate[] = [];
   for (const decision of state.scored_decisions ?? []) {
     const decisionId =
       typeof decision.decisionId === "string" ? decision.decisionId : "";
@@ -271,9 +266,7 @@ export const hitlClarificationNode: AgentGraphNodeFn = async (
     }
 
     // Record empirical nonconformity score s(x, a_user) = 1 - p_tilde(a_user)
-    const probabilities = decision.probabilities as
-      | Record<string, unknown>
-      | undefined;
+    const probabilities = decision.probabilities;
     let rawProb: unknown =
       probabilities && typeof probabilities === "object"
         ? probabilities[answer.selectedOptionKey]
@@ -283,9 +276,9 @@ export const hitlClarificationNode: AgentGraphNodeFn = async (
       typeof rawProb !== "number" &&
       Array.isArray(decision.evaluatedAlternatives)
     ) {
-      const matchedAlt = (
-        decision.evaluatedAlternatives as Array<Record<string, unknown>>
-      ).find((alt) => alt?.optionKey === answer.selectedOptionKey);
+      const matchedAlt = decision.evaluatedAlternatives.find(
+        (alt) => alt?.optionKey === answer.selectedOptionKey,
+      );
       rawProb = matchedAlt?.normalizedProbability;
     }
 
@@ -293,9 +286,14 @@ export const hitlClarificationNode: AgentGraphNodeFn = async (
       const clampedProb = Math.max(0, Math.min(1, rawProb));
       const nonconformityScore = 1 - clampedProb;
       const modelId =
-        typeof decision.modelId === "string" && decision.modelId.trim().length > 0
-          ? decision.modelId.trim()
-          : TIER1_DEFAULT_MODEL;
+        typeof decision.evaluatedByModelId === "string" &&
+        decision.evaluatedByModelId.trim().length > 0
+          ? decision.evaluatedByModelId.trim()
+          : "modelId" in decision &&
+              typeof decision.modelId === "string" &&
+              decision.modelId.trim().length > 0
+            ? decision.modelId.trim()
+            : TIER1_DEFAULT_MODEL;
       await calibrationStore.recordFeedbackScore(modelId, nonconformityScore);
     }
 

@@ -17,7 +17,11 @@ import type {
   AgentRuntimeContext,
   NodeExecutionResult,
 } from "@/core/agent/engine/runner";
-import type { AgentGraphState } from "@/core/agent/state";
+import type {
+  AgentGraphState,
+  ScoredDecisionCandidate,
+  ScoredDecisionCandidateV2Extensions,
+} from "@/core/agent/state";
 import {
   assertAcyclicDecisionGraph,
   normalizeLedgerGraphIntegrity,
@@ -35,42 +39,7 @@ import type { EvaluatedAlternativeRecord } from "@/lib/jev/conformal-classifier"
 import type { SectionTarget } from "@/core/agent/schemas/decision-schemas";
 import type { DecisionLedgerDocument as ProviderDecisionLedgerDocument } from "@/core/workspace/provider";
 
-/**
- * Normalized intermediate representation of a scored decision item.
- */
-export interface ScoredDecisionCandidate {
-  readonly decisionId: string;
-  readonly topicSlug?: string;
-  readonly questionPrompt?: string;
-  readonly conceptTags?: readonly string[];
-  readonly status?: "APPROVED_DIRECT" | "APPROVED_CONSERVATIVE" | "UNRESOLVED";
-  readonly provenance?: DecisionProvenance | string;
-  readonly impactTier?: "CORE_ARCHITECTURAL" | "PERIPHERAL";
-  readonly isLoadBearing?: boolean;
-  readonly selectedOptionKey?: string | null;
-  readonly selectionRationale?: string;
-  readonly runnerUpOptionKey?: string | null;
-  readonly evaluatedAlternatives?: readonly EvaluatedAlternativeRecord[];
-  readonly predictionSetCore?: readonly string[];
-  readonly predictionSetPeriph?: readonly string[];
-  readonly dominanceMargin?: number;
-  readonly evidenceGrounding?: number;
-  readonly probabilities?: Record<string, number>;
-  readonly options?: ReadonlyArray<{
-    readonly optionKey: string;
-    readonly neutralSummary: string;
-    readonly rationaleAndPremises: string;
-  }>;
-  readonly couplingLevel?: number;
-  readonly rollbackCost?: number;
-  readonly dependsOnDecisionIds?: readonly string[];
-  readonly affectedSections?: ReadonlyArray<{
-    readonly fileId: string;
-    readonly headingSlug: string;
-  }>;
-  readonly reopenedFromDecisionId?: string;
-  readonly reason?: string;
-}
+export type { ScoredDecisionCandidate, ScoredDecisionCandidateV2Extensions };
 
 function resolveDecisionProvenance(
   rawProvenance: unknown,
@@ -119,11 +88,13 @@ function extractAffectedSections(
 }
 
 function extractDependsOn(
-  item: Record<string, unknown>,
+  item: ScoredDecisionCandidate,
   fallbackDependsOn: readonly string[],
 ): string[] {
   const rawDependsOn =
-    (Array.isArray(item.dependsOn) ? item.dependsOn : null) ??
+    ("dependsOn" in item && Array.isArray(item.dependsOn)
+      ? item.dependsOn
+      : null) ??
     (Array.isArray(item.dependsOnDecisionIds)
       ? item.dependsOnDecisionIds
       : null) ??

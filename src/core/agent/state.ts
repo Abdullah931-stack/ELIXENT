@@ -1,7 +1,7 @@
 /**
- * Native 18-Channel AgentGraphState & State Transition Helpers
+ * Native 29-Channel AgentGraphState & State Transition Helpers
  *
- * Defines the canonical 18-channel state contract for the Elixent Native
+ * Defines the canonical 29-channel state contract for the Elixent Native
  * Graph Engine (`ADR-009` & `SRS-01` §2.3), replacing LangGraph's
  * `Annotation.Root` with pure TypeScript interfaces and deterministic reducers.
  *
@@ -12,10 +12,13 @@
 import type {
   ATMSDecisionNode,
   DirectedDecisionEdge,
+  ScopedSemanticNogood,
 } from "@/core/agent/atms/dag";
 import type { ProjectTaxonomyState } from "@/core/agent/taxonomy/predefined-tags";
-import type { SectionTarget } from "@/core/agent/schemas/decision-schemas";
+import type { NeutralDecisionOptionInput } from "@/core/agent/schemas/decision-schemas";
 import {
+  MAX_REVALIDATION_WAVES,
+  MAX_SEARCH_LOOPS,
   reduceMessages,
   reduceSearchReport,
   reduceLocalInspectionState,
@@ -25,20 +28,42 @@ import {
   reduceInvalidationMap,
   reduceBudgetTracking,
   reduceSearchLoopCount,
+  reduceScoredDecisions,
+  reducePendingNogoodMutations,
+  reducePendingHashRefreshes,
+  reduceNogoods,
+  reduceDeferredStaleDecisionIds,
+  reduceCutoffSurvivingIds,
+  reduceProseRefSyncTargets,
+  reduceStaleRegenerationQueue,
+  reduceRegeneratedDecisionIds,
+  reduceRevalidationWaveDepth,
+  reduceSearchLoopOrigin,
+  reduceBypassRelationalLinkingForStaleChild,
   type AgentConversationMessage,
   type SearchReport,
+  type SearchLoopOrigin,
+  type SectionInvalidationTarget,
+  type PendingHashRefresh,
+  type ScoredDecisionCandidate,
   type UserRequest,
   type BudgetTrackingState,
   type UnresolvedDecision,
   type ClarifyingQuestionBatch,
 } from "./reducers";
 
-// Re-export reducer types for consumers that import state.ts as the main entry point.
+// Re-export reducer types & constants for consumers that import state.ts as the main entry point.
+export { MAX_REVALIDATION_WAVES };
 export type {
   AgentPermissionMode,
   AgentConversationMessage,
   SearchReport,
   SearchReportEvidence,
+  SearchLoopOrigin,
+  SectionInvalidationTarget,
+  PendingHashRefresh,
+  ScoredDecisionCandidate,
+  ScoredDecisionCandidateV2Extensions,
   UserRequest,
   BudgetTrackingState,
   UnresolvedDecision,
@@ -89,14 +114,19 @@ export interface AssumptionItem {
     readonly headingSlug: string;
   }>;
   readonly dependsOn: readonly string[];
+  readonly candidateDecisionIds?: readonly string[];
+  readonly neutralOptions?: readonly NeutralDecisionOptionInput[];
+  readonly constrainedByPrior?: boolean;
+  readonly revalidationOrigin?: "ATMS_STALE_RESCORE" | "NEW_ASSUMPTION";
+  readonly reopenedFromDecisionId?: string;
 }
 
 // ---------------------------------------------------------------------------
-// Canonical 18-Channel AgentGraphState
+// Canonical 29-Channel AgentGraphState
 // ---------------------------------------------------------------------------
 
 /**
- * Canonical 18-channel state interface for the Elixent Native Graph Engine.
+ * Canonical 29-channel state interface for the Elixent Native Graph Engine.
  *
  * @see SRS-01 §2.3 for channel semantics and reducer contracts.
  */
@@ -123,7 +153,7 @@ export interface AgentGraphState {
   readonly governing_constraints: ATMSDecisionNode[];
 
   /** Conformal-scored decision outputs from Stage 3 JEV evaluation. */
-  readonly scored_decisions: Array<Record<string, unknown>>;
+  readonly scored_decisions: ScoredDecisionCandidate[];
 
   /** Justification-Driven ATMS DAG nodes, excluding system-reserved IDs. */
   readonly master_ledger: Record<string, ATMSDecisionNode>;
@@ -138,7 +168,7 @@ export interface AgentGraphState {
   readonly unresolved_ledger: UnresolvedDecision[];
 
   /** Section targets affected by ATMS DAG invalidation or override cascades. */
-  readonly invalidation_map: Record<string, SectionTarget[]>;
+  readonly invalidation_map: Record<string, SectionInvalidationTarget[]>;
 
   /** Queued file creation or soft-deletion actions. */
   readonly pending_file_actions: PendingFileLifecycleAction[];
@@ -154,6 +184,39 @@ export interface AgentGraphState {
 
   /** Monotonic search loop counter, bounded by `MAX_SEARCH_LOOPS` (3). */
   readonly search_loop_count: number;
+
+  /** Surviving ATMS decision IDs after revalidation cutoff. */
+  readonly cutoff_surviving_ids: string[];
+
+  /** Queue of stale decision IDs awaiting regeneration. */
+  readonly stale_regeneration_queue: string[];
+
+  /** Decision IDs regenerated during the current revalidation cycle. */
+  readonly regenerated_decision_ids: string[];
+
+  /** Stale decision IDs deferred beyond `MAX_REVALIDATION_WAVES`. */
+  readonly deferredStaleDecisionIds: string[];
+
+  /** Current ATMS revalidation wave depth, clamped to `[0, MAX_REVALIDATION_WAVES]`. */
+  readonly revalidation_wave_depth: number;
+
+  /** Origin of the active supplementary search loop (`G04_EVIDENCE_GAP` | `G05_VACUUM` | null). */
+  readonly searchLoopOrigin: SearchLoopOrigin;
+
+  /** Bypass flag for relational linking when regenerating a stale child decision. */
+  readonly bypassRelationalLinkingForStaleChild: boolean;
+
+  /** Section targets requiring prose-reference synchronization without full re-synthesis. */
+  readonly prose_ref_sync_targets: SectionInvalidationTarget[];
+
+  /** Active scoped semantic nogoods governing the current cycle. */
+  readonly nogoods: ScopedSemanticNogood[];
+
+  /** Pending nogood mutations queued for persistence. */
+  readonly pending_nogood_mutations: ScopedSemanticNogood[];
+
+  /** Pending `ownBodyHash` refreshes queued after section re-anchoring. */
+  readonly pendingHashRefreshes: PendingHashRefresh[];
 }
 
 /**
@@ -162,6 +225,7 @@ export interface AgentGraphState {
 export type AgentGraphStateDelta = Partial<AgentGraphState> & {
   readonly clearInvalidationMap?: boolean;
   readonly replaceMasterLedger?: boolean;
+  readonly resetSearchLoopCount?: boolean;
 };
 
 // ---------------------------------------------------------------------------
@@ -178,7 +242,7 @@ const DEFAULT_USER_REQUEST: UserRequest = {
 };
 
 /**
- * Constructs a complete, JSON-serializable 18-channel `AgentGraphState`
+ * Constructs a complete, JSON-serializable 29-channel `AgentGraphState`
  * with deterministic defaults and optional overrides.
  */
 export function createInitialAgentGraphState(
@@ -222,6 +286,32 @@ export function createInitialAgentGraphState(
       spentMicro: "0",
     },
     search_loop_count: overrides?.search_loop_count ?? 0,
+    cutoff_surviving_ids: overrides?.cutoff_surviving_ids
+      ? [...overrides.cutoff_surviving_ids]
+      : [],
+    stale_regeneration_queue: overrides?.stale_regeneration_queue
+      ? [...overrides.stale_regeneration_queue]
+      : [],
+    regenerated_decision_ids: overrides?.regenerated_decision_ids
+      ? [...overrides.regenerated_decision_ids]
+      : [],
+    deferredStaleDecisionIds: overrides?.deferredStaleDecisionIds
+      ? [...overrides.deferredStaleDecisionIds]
+      : [],
+    revalidation_wave_depth: overrides?.revalidation_wave_depth ?? 0,
+    searchLoopOrigin: overrides?.searchLoopOrigin ?? null,
+    bypassRelationalLinkingForStaleChild:
+      overrides?.bypassRelationalLinkingForStaleChild ?? false,
+    prose_ref_sync_targets: overrides?.prose_ref_sync_targets
+      ? [...overrides.prose_ref_sync_targets]
+      : [],
+    nogoods: overrides?.nogoods ? [...overrides.nogoods] : [],
+    pending_nogood_mutations: overrides?.pending_nogood_mutations
+      ? [...overrides.pending_nogood_mutations]
+      : [],
+    pendingHashRefreshes: overrides?.pendingHashRefreshes
+      ? [...overrides.pendingHashRefreshes]
+      : [],
   };
 }
 
@@ -274,7 +364,7 @@ export function applyStateDelta(
         : current.governing_constraints,
     scored_decisions:
       delta.scored_decisions !== undefined
-        ? delta.scored_decisions
+        ? reduceScoredDecisions(current.scored_decisions, delta.scored_decisions)
         : current.scored_decisions,
     master_ledger:
       delta.replaceMasterLedger === true
@@ -310,8 +400,81 @@ export function applyStateDelta(
         ? reduceBudgetTracking(current.budget_tracking, delta.budget_tracking)
         : current.budget_tracking,
     search_loop_count:
-      delta.search_loop_count !== undefined
-        ? reduceSearchLoopCount(current.search_loop_count, delta.search_loop_count)
-        : current.search_loop_count,
+      delta.resetSearchLoopCount === true
+        ? Math.max(0, Math.min(MAX_SEARCH_LOOPS, delta.search_loop_count ?? 0))
+        : delta.search_loop_count !== undefined
+          ? reduceSearchLoopCount(current.search_loop_count, delta.search_loop_count)
+          : current.search_loop_count,
+    cutoff_surviving_ids:
+      delta.cutoff_surviving_ids !== undefined
+        ? reduceCutoffSurvivingIds(
+            current.cutoff_surviving_ids,
+            delta.cutoff_surviving_ids,
+          )
+        : current.cutoff_surviving_ids,
+    stale_regeneration_queue:
+      delta.stale_regeneration_queue !== undefined
+        ? reduceStaleRegenerationQueue(
+            current.stale_regeneration_queue,
+            delta.stale_regeneration_queue,
+          )
+        : current.stale_regeneration_queue,
+    regenerated_decision_ids:
+      delta.regenerated_decision_ids !== undefined
+        ? reduceRegeneratedDecisionIds(
+            current.regenerated_decision_ids,
+            delta.regenerated_decision_ids,
+          )
+        : current.regenerated_decision_ids,
+    deferredStaleDecisionIds:
+      delta.deferredStaleDecisionIds !== undefined
+        ? reduceDeferredStaleDecisionIds(
+            current.deferredStaleDecisionIds,
+            delta.deferredStaleDecisionIds,
+          )
+        : current.deferredStaleDecisionIds,
+    revalidation_wave_depth:
+      delta.revalidation_wave_depth !== undefined
+        ? reduceRevalidationWaveDepth(
+            current.revalidation_wave_depth,
+            delta.revalidation_wave_depth,
+          )
+        : current.revalidation_wave_depth,
+    searchLoopOrigin:
+      delta.searchLoopOrigin !== undefined
+        ? reduceSearchLoopOrigin(current.searchLoopOrigin, delta.searchLoopOrigin)
+        : current.searchLoopOrigin,
+    bypassRelationalLinkingForStaleChild:
+      delta.bypassRelationalLinkingForStaleChild !== undefined
+        ? reduceBypassRelationalLinkingForStaleChild(
+            current.bypassRelationalLinkingForStaleChild,
+            delta.bypassRelationalLinkingForStaleChild,
+          )
+        : current.bypassRelationalLinkingForStaleChild,
+    prose_ref_sync_targets:
+      delta.prose_ref_sync_targets !== undefined
+        ? reduceProseRefSyncTargets(
+            current.prose_ref_sync_targets,
+            delta.prose_ref_sync_targets,
+          )
+        : current.prose_ref_sync_targets,
+    nogoods:
+      delta.nogoods !== undefined
+        ? reduceNogoods(current.nogoods, delta.nogoods)
+        : current.nogoods,
+    pending_nogood_mutations:
+      delta.pending_nogood_mutations !== undefined
+        ? reducePendingNogoodMutations(
+            current.pending_nogood_mutations,
+            delta.pending_nogood_mutations,
+          )
+        : current.pending_nogood_mutations,
+    pendingHashRefreshes:
+      delta.pendingHashRefreshes !== undefined
+        ? reducePendingHashRefreshes(
+            current.pendingHashRefreshes,
+            delta.pendingHashRefreshes,
+          )
+        : current.pendingHashRefreshes,
   };
 }

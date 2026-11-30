@@ -4,7 +4,7 @@
  * Deterministic, zero-LangGraph state-machine execution engine with:
  * - Pure `(state, ctx) => Promise<NodeExecutionResult>` node contracts
  * - Conditional routing gates (`G-01..G-06`) returning `nextNodeId | null` (`null` = END)
- * - Bounded super-step execution (`maxSuperSteps = 25`) & AbortSignal cancellation
+ * - Bounded super-step execution (`maxSuperSteps = 35`) & AbortSignal cancellation
  * - AES-256-GCM encrypted checkpoint persistence per node into `agent_checkpoints`
  * - Dual SSE event emission (`ctx.emitSseEvent`) and `AsyncIterable` streaming
  */
@@ -22,6 +22,13 @@ import {
   type AgentPermissionMode,
 } from "@/core/agent/state";
 import type { IWorkspaceProvider } from "@/core/workspace/provider";
+
+export { MAX_REVALIDATION_WAVES } from "@/core/agent/reducers";
+
+/**
+ * Default upper bound on graph super-steps per turn (`SRS-01 §2.3 REQ-ORCH-03`).
+ */
+export const DEFAULT_MAX_SUPER_STEPS = 35;
 
 /**
  * Interrupt reasons supported by the Elixent Native Graph Engine and `agent_checkpoints`.
@@ -65,6 +72,8 @@ export type AgentStreamEvent =
       readonly fileId: string;
       readonly relativePath: string;
       readonly mergedContent: string;
+      readonly expectedVersion?: number;
+      readonly expectedEtag?: string;
     }
   | {
       readonly type: "interrupt";
@@ -106,18 +115,34 @@ export interface AgentRuntimeContext {
 }
 
 /**
+ * Per-step LLM token usage reported by a graph node for metering and settlement.
+ */
+export interface NodeTokenUsage {
+  readonly inputTokens: number;
+  readonly outputTokens: number;
+  readonly cachedInputTokens?: number;
+  readonly reasoningTokens?: number;
+  /** Actual model ID executed when a 503 fallback model served the step. */
+  readonly executedModelId?: string;
+}
+
+/**
  * Execution outcome returned by every native graph node.
  */
 export type NodeExecutionResult =
   | {
       readonly status: "COMPLETED";
       readonly stateDelta: AgentGraphStateDelta;
+      readonly usage?: NodeTokenUsage;
+      readonly actualTotalCostMicro?: bigint | number;
     }
   | {
       readonly status: "INTERRUPTED";
       readonly interruptReason: AgentInterruptReason;
       readonly stateDelta: AgentGraphStateDelta;
       readonly interruptPayload: Record<string, unknown>;
+      readonly usage?: NodeTokenUsage;
+      readonly actualTotalCostMicro?: bigint | number;
     };
 
 /**
@@ -221,7 +246,7 @@ export class ElixentNativeGraphRunner {
     this.entryNodeId = definition.entryNodeId;
     this.nodes = definition.nodes;
     this.edges = definition.edges;
-    this.maxSuperSteps = definition.maxSuperSteps ?? 25;
+    this.maxSuperSteps = definition.maxSuperSteps ?? DEFAULT_MAX_SUPER_STEPS;
   }
 
   /**

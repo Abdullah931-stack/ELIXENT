@@ -8,10 +8,11 @@
  * - Entry: `intent_and_scope_router_node` (Node 1)
  * - Gates: `G-01..G-06` + `gateAfterHitlClarification`
  * - Terminal (`null` / END): `workspace_mutator_node` (Node 8) & `direct_response_node` (Node 9)
- * - Max super-steps: 25
+ * - Max super-steps: 35
  */
 
 import {
+  DEFAULT_MAX_SUPER_STEPS,
   ElixentNativeGraphRunner,
   type AgentGraphGateFn,
   type AgentGraphNodeFn,
@@ -258,7 +259,7 @@ export function createElixentAgentGraph(
     entryNodeId: INTENT_AND_SCOPE_ROUTER_NODE,
     nodes,
     edges,
-    maxSuperSteps: options?.maxSuperSteps ?? 25,
+    maxSuperSteps: options?.maxSuperSteps ?? DEFAULT_MAX_SUPER_STEPS,
   });
 }
 
