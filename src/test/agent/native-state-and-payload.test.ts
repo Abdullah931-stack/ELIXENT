@@ -1,8 +1,10 @@
 /**
- * Test Suite: Native 18-Channel AgentGraphState, Stream Payload Contract & AES-256-GCM Checkpoint Serializer (Wave 3.1)
+ * Test Suite: Native 29-Channel AgentGraphState, Stream Payload Contract & AES-256-GCM Checkpoint Serializer (Phase 3)
  *
  * Verifies:
- * 1. `createInitialAgentGraphState`, `applyStateDelta` (including `clearInvalidationMap` & `reduceMessages`)
+ * 1. `createInitialAgentGraphState` (all 29 canonical channels & defensive copy isolation),
+ *    `applyStateDelta` (`resetSearchLoopCount`, `reduceScoredDecisions`, `clearInvalidationMap`,
+ *    `replaceMasterLedger`, `reduceMessages`, and all 11 Wave 3.1/3.2 channels), and `state.ts` re-exports
  * 2. `AgentStreamRequestPayloadSchema` & `parseAgentStreamPayload` (`workspaceId`/`projectId` normalization,
  *    defaults, strict mode rejection, and bounded record key guards)
  * 3. `encryptAgentGraphState` / `decryptAgentGraphState` / `assertNoVaultPlaintextLeak` /
@@ -13,8 +15,17 @@ import { describe, it, expect, beforeEach, afterEach } from "vitest";
 import {
   createInitialAgentGraphState,
   applyStateDelta,
+  MAX_REVALIDATION_WAVES,
   type AgentGraphState,
+  type AssumptionItem,
+  type ClarifyingQuestionBatch,
+  type PendingHashRefresh,
+  type ScoredDecisionCandidate,
+  type ScoredDecisionCandidateV2Extensions,
+  type SearchLoopOrigin,
+  type SectionInvalidationTarget,
 } from "@/core/agent/state";
+import type { ScopedSemanticNogood } from "@/core/agent/atms/dag";
 import {
   reduceMessages,
   type AgentConversationMessage,
@@ -37,8 +48,8 @@ import {
   zeroOutEphemeralVaultMemory,
 } from "@/lib/vault/ephemeral-memory-map";
 
-describe("1. Native 18-Channel AgentGraphState & applyStateDelta (state.ts / reducers.ts)", () => {
-  it("constructs all 18 canonical channels with isolated, JSON-serializable defaults", () => {
+describe("1. Native 29-Channel AgentGraphState & applyStateDelta (state.ts / reducers.ts)", () => {
+  it("constructs all 29 canonical channels with isolated, JSON-serializable defaults and defensive override copies", () => {
     const stateA = createInitialAgentGraphState();
     const stateB = createInitialAgentGraphState();
 
@@ -61,6 +72,17 @@ describe("1. Native 18-Channel AgentGraphState & applyStateDelta (state.ts / red
       "clarification_answers",
       "budget_tracking",
       "search_loop_count",
+      "cutoff_surviving_ids",
+      "stale_regeneration_queue",
+      "regenerated_decision_ids",
+      "deferredStaleDecisionIds",
+      "revalidation_wave_depth",
+      "searchLoopOrigin",
+      "bypassRelationalLinkingForStaleChild",
+      "prose_ref_sync_targets",
+      "nogoods",
+      "pending_nogood_mutations",
+      "pendingHashRefreshes",
     ].sort();
 
     expect(Object.keys(stateA).sort()).toEqual(expectedChannels);
@@ -68,6 +90,17 @@ describe("1. Native 18-Channel AgentGraphState & applyStateDelta (state.ts / red
     expect(stateA.user_request.selectedSystem2ModelId).toBe(
       "google/gemini-3.8-flash",
     );
+    expect(stateA.cutoff_surviving_ids).toEqual([]);
+    expect(stateA.stale_regeneration_queue).toEqual([]);
+    expect(stateA.regenerated_decision_ids).toEqual([]);
+    expect(stateA.deferredStaleDecisionIds).toEqual([]);
+    expect(stateA.revalidation_wave_depth).toBe(0);
+    expect(stateA.searchLoopOrigin).toBeNull();
+    expect(stateA.bypassRelationalLinkingForStaleChild).toBe(false);
+    expect(stateA.prose_ref_sync_targets).toEqual([]);
+    expect(stateA.nogoods).toEqual([]);
+    expect(stateA.pending_nogood_mutations).toEqual([]);
+    expect(stateA.pendingHashRefreshes).toEqual([]);
 
     // Mutating instance A must not bleed into instance B
     stateA.messages.push({
@@ -76,8 +109,22 @@ describe("1. Native 18-Channel AgentGraphState & applyStateDelta (state.ts / red
       content: "hello",
       createdAt: "2026-11-20T00:00:00.000Z",
     });
+    stateA.cutoff_surviving_ids.push("dec_surv");
     expect(stateB.messages).toEqual([]);
+    expect(stateB.cutoff_surviving_ids).toEqual([]);
     expect(JSON.parse(JSON.stringify(stateA))).toEqual(stateA);
+
+    // Defensive shallow copies isolate caller-provided override arrays
+    const inputSurviving = ["dec_1"];
+    const inputQueue = ["dec_stale_1"];
+    const overridden = createInitialAgentGraphState({
+      cutoff_surviving_ids: inputSurviving,
+      stale_regeneration_queue: inputQueue,
+    });
+    inputSurviving.push("mutated_external");
+    inputQueue.push("mutated_external");
+    expect(overridden.cutoff_surviving_ids).toEqual(["dec_1"]);
+    expect(overridden.stale_regeneration_queue).toEqual(["dec_stale_1"]);
   });
 
   it("merges messages by id in insertion order and replaces existing ids in place without mutating inputs", () => {
@@ -255,6 +302,197 @@ describe("1. Native 18-Channel AgentGraphState & applyStateDelta (state.ts / red
     // With replaceMasterLedger: true and omitted master_ledger, resets to empty {}
     const emptied = applyStateDelta(replaced, { replaceMasterLedger: true });
     expect(emptied.master_ledger).toEqual({});
+  });
+
+  it("resets search_loop_count when resetSearchLoopCount is true (clamped [0, 3]) instead of accumulating", () => {
+    const seeded = createInitialAgentGraphState({ search_loop_count: 3 });
+
+    // Omitting resetSearchLoopCount stays additive (and clamped at MAX_SEARCH_LOOPS)
+    expect(applyStateDelta(seeded, { search_loop_count: 1 }).search_loop_count).toBe(3);
+
+    // resetSearchLoopCount: true with omitted search_loop_count resets to 0
+    expect(
+      applyStateDelta(seeded, { resetSearchLoopCount: true }).search_loop_count,
+    ).toBe(0);
+
+    // resetSearchLoopCount: true with explicit value sets & clamps within [0, 3]
+    expect(
+      applyStateDelta(seeded, {
+        resetSearchLoopCount: true,
+        search_loop_count: 2,
+      }).search_loop_count,
+    ).toBe(2);
+    expect(
+      applyStateDelta(seeded, {
+        resetSearchLoopCount: true,
+        search_loop_count: -4,
+      }).search_loop_count,
+    ).toBe(0);
+    expect(
+      applyStateDelta(seeded, {
+        resetSearchLoopCount: true,
+        search_loop_count: 9,
+      }).search_loop_count,
+    ).toBe(3);
+  });
+
+  it("upserts scored_decisions via reduceScoredDecisions and reduces all 11 Wave 3.2 channels with explicit-clear boundaries", () => {
+    const nogoodA: ScopedSemanticNogood = {
+      nogoodId: "ng-a",
+      conflictingAssignments: [
+        { decisionId: "dec-1", optionKey: "opt-a" },
+        { decisionId: "dec-2", optionKey: "opt-b" },
+      ],
+      conflictPrinciple: "Mutually exclusive storage policies",
+      conceptTags: ["data_modeling_storage_and_persistence"],
+      status: "ACTIVE",
+      source: "VERIFIED_RELATIONAL_CONFLICT",
+      confidence: 0.94,
+      rationale: "Conflict verified",
+      createdAt: "2026-11-30T12:00:00.000Z",
+    };
+
+    const hashRefresh: PendingHashRefresh = {
+      decisionId: "dec-1",
+      fileId: "arch.md",
+      headingSlug: "storage",
+      previousOwnBodyHash: "11111111111111111111111111111111",
+      updatedOwnBodyHash: "22222222222222222222222222222222",
+    };
+
+    const proseTarget: SectionInvalidationTarget = {
+      fileId: "arch.md",
+      headingSlug: "summary",
+      proseRefSyncOnly: true,
+    };
+
+    const v2Extension: ScoredDecisionCandidateV2Extensions = {
+      reopenedFromDecisionId: "dec-legacy",
+      predictionSetOut: ["opt-a", "opt-b"],
+      predictionSetIn: ["opt-a"],
+      evaluatedByModelId: "google/gemini-3.8-flash",
+      conformalRiskTier: "STRICT_05",
+    };
+
+    const candidate1: ScoredDecisionCandidate = {
+      decisionId: "dec-1",
+      status: "UNRESOLVED",
+      selectedOptionKey: null,
+      ...v2Extension,
+    };
+
+    const assumptionV2: AssumptionItem = {
+      assumptionId: "asm-v2",
+      statement: "Revalidate stale child under updated parent",
+      conceptTags: ["system_architecture_and_design"],
+      affectedSections: [{ fileId: "arch.md", headingSlug: "storage" }],
+      dependsOn: ["dec-parent"],
+      candidateDecisionIds: ["dec-1"],
+      neutralOptions: [
+        { optionKey: "opt-a", neutralSummary: "Option A", technicalConstraints: ["ACID"] },
+        { optionKey: "opt-b", neutralSummary: "Option B", technicalConstraints: ["Eventual"] },
+      ],
+      constrainedByPrior: false,
+      revalidationOrigin: "ATMS_STALE_RESCORE",
+      reopenedFromDecisionId: "dec-legacy",
+    };
+
+    const loopOrigin: SearchLoopOrigin = "G05_VACUUM";
+    const questionBatch: ClarifyingQuestionBatch = {
+      questions: [
+        {
+          questionId: "q-1",
+          topicSlug: "storage",
+          questionPrompt: "Confirm storage option?",
+          options: [
+            { optionKey: "opt-a", neutralSummary: "A", rationaleAndPremises: "RA" },
+            { optionKey: "opt-b", neutralSummary: "B", rationaleAndPremises: "RB" },
+          ],
+          primaryOptionKeys: ["opt-a", "opt-b"],
+          isOverridePrompt: true,
+        },
+      ],
+    };
+
+    expect(MAX_REVALIDATION_WAVES).toBe(4);
+
+    // Step 1: Populate all 11 new channels + scored_decisions + V2 AssumptionItem + proseRefSyncOnly invalidation_map
+    const step1 = applyStateDelta(createInitialAgentGraphState(), {
+      assumptions: [assumptionV2],
+      scored_decisions: [candidate1, { decisionId: "dec-2", status: "APPROVED_DIRECT" }],
+      invalidation_map: { "dec-1": [proseTarget] },
+      question_queue: questionBatch,
+      cutoff_surviving_ids: ["dec-surv-1"],
+      stale_regeneration_queue: ["dec-stale-1"],
+      regenerated_decision_ids: ["dec-regen-1"],
+      deferredStaleDecisionIds: ["dec-def-1"],
+      revalidation_wave_depth: 7, // clamped to MAX_REVALIDATION_WAVES (4)
+      searchLoopOrigin: loopOrigin,
+      bypassRelationalLinkingForStaleChild: true,
+      prose_ref_sync_targets: [proseTarget],
+      nogoods: [nogoodA],
+      pending_nogood_mutations: [nogoodA],
+      pendingHashRefreshes: [hashRefresh],
+    });
+
+    expect(step1.revalidation_wave_depth).toBe(4);
+    expect(step1.searchLoopOrigin).toBe("G05_VACUUM");
+    expect(step1.bypassRelationalLinkingForStaleChild).toBe(true);
+    expect(step1.assumptions[0].revalidationOrigin).toBe("ATMS_STALE_RESCORE");
+    expect(step1.invalidation_map["dec-1"][0].proseRefSyncOnly).toBe(true);
+    expect(step1.question_queue).toEqual(questionBatch);
+
+    // Step 2: Upsert dec-1 in place without wiping dec-2, and merge new set IDs
+    const step2 = applyStateDelta(step1, {
+      scored_decisions: [
+        {
+          decisionId: "dec-1",
+          status: "APPROVED_DIRECT",
+          selectedOptionKey: "opt-a",
+          evaluatedByModelId: "google/gemini-4-argon",
+        },
+        { decisionId: "dec-3", status: "APPROVED_CONSERVATIVE" },
+      ],
+      cutoff_surviving_ids: ["dec-surv-1", "dec-surv-2"],
+      revalidation_wave_depth: -2, // clamped to 0
+    });
+
+    expect(step2.scored_decisions.map((c) => c.decisionId)).toEqual([
+      "dec-1",
+      "dec-2",
+      "dec-3",
+    ]);
+    expect(step2.scored_decisions[0].status).toBe("APPROVED_DIRECT");
+    expect(step2.cutoff_surviving_ids).toEqual(["dec-surv-1", "dec-surv-2"]);
+    expect(step2.revalidation_wave_depth).toBe(0);
+    // Omitted channels retain prior state intact
+    expect(step2.pendingHashRefreshes).toEqual([hashRefresh]);
+    expect(step2.nogoods).toEqual([nogoodA]);
+
+    // Step 3: Explicit-clear [] resets cycle-boundary queues & sets
+    const step3 = applyStateDelta(step2, {
+      cutoff_surviving_ids: [],
+      stale_regeneration_queue: [],
+      regenerated_decision_ids: [],
+      deferredStaleDecisionIds: [],
+      prose_ref_sync_targets: [],
+      nogoods: [],
+      pending_nogood_mutations: [],
+      pendingHashRefreshes: [],
+      searchLoopOrigin: null,
+      bypassRelationalLinkingForStaleChild: false,
+    });
+
+    expect(step3.cutoff_surviving_ids).toEqual([]);
+    expect(step3.stale_regeneration_queue).toEqual([]);
+    expect(step3.regenerated_decision_ids).toEqual([]);
+    expect(step3.deferredStaleDecisionIds).toEqual([]);
+    expect(step3.prose_ref_sync_targets).toEqual([]);
+    expect(step3.nogoods).toEqual([]);
+    expect(step3.pending_nogood_mutations).toEqual([]);
+    expect(step3.pendingHashRefreshes).toEqual([]);
+    expect(step3.searchLoopOrigin).toBeNull();
+    expect(step3.bypassRelationalLinkingForStaleChild).toBe(false);
   });
 });
 

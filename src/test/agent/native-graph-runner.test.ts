@@ -14,6 +14,8 @@
 
 import { describe, it, expect, expectTypeOf, vi, beforeEach } from "vitest";
 import {
+  DEFAULT_MAX_SUPER_STEPS,
+  MAX_REVALIDATION_WAVES,
   ElixentNativeGraphRunner,
   MaxSuperStepsExceededError,
   GraphExecutionAbortedError,
@@ -21,6 +23,8 @@ import {
   type AgentStreamEvent,
   type AgentGraphNodeFn,
   type GraphStreamYield,
+  type NodeExecutionResult,
+  type NodeTokenUsage,
 } from "@/core/agent/engine/runner";
 import {
   createInitialAgentGraphState,
@@ -270,7 +274,9 @@ describe("ElixentNativeGraphRunner (ADR-009 & SRS-01 §2.3)", () => {
         },
       });
 
-      expect(runner.maxSuperSteps).toBe(25);
+      expect(DEFAULT_MAX_SUPER_STEPS).toBe(35);
+      expect(MAX_REVALIDATION_WAVES).toBe(4);
+      expect(runner.maxSuperSteps).toBe(35);
 
       const initialState = createInitialAgentGraphState({
         user_request: {
@@ -367,6 +373,11 @@ describe("ElixentNativeGraphRunner (ADR-009 & SRS-01 §2.3)", () => {
           };
         }
 
+        const selectedOptionKey =
+          typeof state.clarification_answers.selectedOptionKey === "string"
+            ? state.clarification_answers.selectedOptionKey
+            : null;
+
         return {
           status: "COMPLETED",
           stateDelta: {
@@ -374,7 +385,8 @@ describe("ElixentNativeGraphRunner (ADR-009 & SRS-01 §2.3)", () => {
             scored_decisions: [
               {
                 decisionId: "dec-db",
-                selectedOptionKey: state.clarification_answers.selectedOptionKey,
+                status: "APPROVED_DIRECT",
+                selectedOptionKey,
               },
             ],
           },
@@ -436,7 +448,7 @@ describe("ElixentNativeGraphRunner (ADR-009 & SRS-01 §2.3)", () => {
 
       expect(resumedState.question_queue).toBeNull();
       expect(resumedState.scored_decisions).toEqual([
-        { decisionId: "dec-db", selectedOptionKey: "postgres" },
+        { decisionId: "dec-db", status: "APPROVED_DIRECT", selectedOptionKey: "postgres" },
       ]);
       expect(resumedState.invalidation_map).toEqual({});
       expect(run2.events.map((e) => e.type)).toEqual([
@@ -536,6 +548,102 @@ describe("ElixentNativeGraphRunner (ADR-009 & SRS-01 §2.3)", () => {
         code: "MAX_SUPER_STEPS_EXCEEDED",
       });
       expect(checkpointStore.listAll()).toHaveLength(3);
+    });
+
+    it("enforces DEFAULT_MAX_SUPER_STEPS (35) when maxSuperSteps is omitted", async () => {
+      const runner = new ElixentNativeGraphRunner({
+        entryNodeId: "cycle_a",
+        nodes: {
+          cycle_a: async () => ({ status: "COMPLETED", stateDelta: {} }),
+          cycle_b: async () => ({ status: "COMPLETED", stateDelta: {} }),
+        },
+        edges: { cycle_a: "cycle_b", cycle_b: "cycle_a" },
+      });
+
+      const { ctx, events } = createTestRuntimeContext({
+        threadId: "thread-default-35-steps",
+      });
+
+      await expect(
+        runner.invoke(createInitialAgentGraphState(), ctx),
+      ).rejects.toThrow(/exceeded maximum super-steps \(35\)/);
+
+      expect(events.at(-1)).toMatchObject({
+        type: "error",
+        code: "MAX_SUPER_STEPS_EXCEEDED",
+      });
+      expect(checkpointStore.listAll()).toHaveLength(35);
+    });
+
+    it("injects monotonic currentStepIndex into nodeCtx across fresh and resumed runs and accepts NodeTokenUsage/actualTotalCostMicro on COMPLETED and INTERRUPTED outcomes", async () => {
+      const observedSteps: Array<{ nodeId: string; stepIndex: number | undefined }> = [];
+
+      const completedUsage: NodeTokenUsage = {
+        inputTokens: 1200,
+        outputTokens: 340,
+        cachedInputTokens: 400,
+        reasoningTokens: 80,
+        executedModelId: "google/gemini-3.8-flash",
+      };
+      const interruptedUsage: NodeTokenUsage = {
+        inputTokens: 500,
+        outputTokens: 0,
+      };
+
+      const step1Node: AgentGraphNodeFn = async (_state, ctx): Promise<NodeExecutionResult> => {
+        observedSteps.push({ nodeId: "step_1", stepIndex: ctx.currentStepIndex });
+        return {
+          status: "COMPLETED",
+          stateDelta: { local_inspection_state: [`step-${ctx.currentStepIndex}`] },
+          usage: completedUsage,
+          actualTotalCostMicro: BigInt(250),
+        };
+      };
+
+      const pauseNode: AgentGraphNodeFn = async (state, ctx): Promise<NodeExecutionResult> => {
+        observedSteps.push({ nodeId: "pause_node", stepIndex: ctx.currentStepIndex });
+        if (!state.clarification_answers) {
+          return {
+            status: "INTERRUPTED",
+            interruptReason: "HITL_CLARIFICATION_REQUIRED",
+            stateDelta: {},
+            interruptPayload: { step: ctx.currentStepIndex },
+            usage: interruptedUsage,
+            actualTotalCostMicro: 75,
+          };
+        }
+        return {
+          status: "COMPLETED",
+          stateDelta: { local_inspection_state: [`resumed-${ctx.currentStepIndex}`] },
+          usage: { inputTokens: 0, outputTokens: 0 },
+          actualTotalCostMicro: 0,
+        };
+      };
+
+      const runner = new ElixentNativeGraphRunner({
+        entryNodeId: "step_1",
+        nodes: { step_1: step1Node, pause_node: pauseNode },
+        edges: { step_1: "pause_node", pause_node: null },
+      });
+
+      const run1 = createTestRuntimeContext({ threadId: "thread-step-index" });
+      await runner.invoke(createInitialAgentGraphState(), run1.ctx);
+
+      const run2 = createTestRuntimeContext({ threadId: "thread-step-index" });
+      const finalState = await runner.invoke(
+        {
+          resumeFromCheckpoint: true,
+          stateOverrides: { clarification_answers: { confirmed: true } },
+        },
+        run2.ctx,
+      );
+
+      expect(observedSteps).toEqual([
+        { nodeId: "step_1", stepIndex: 0 },
+        { nodeId: "pause_node", stepIndex: 1 },
+        { nodeId: "pause_node", stepIndex: 2 },
+      ]);
+      expect(finalState.local_inspection_state).toEqual(["step-0", "resumed-2"]);
     });
 
     it("throws GraphExecutionAbortedError when AbortSignal fires before or during execution", async () => {
@@ -709,6 +817,8 @@ describe("ElixentNativeGraphRunner (ADR-009 & SRS-01 §2.3)", () => {
           fileId: "file-enc",
           relativePath: "vault/plan.md",
           mergedContent: "# Merged ZK Content",
+          expectedVersion: 7,
+          expectedEtag: '"etag-v7-occ"',
         });
         return {
           status: "COMPLETED",
@@ -733,6 +843,14 @@ describe("ElixentNativeGraphRunner (ADR-009 & SRS-01 §2.3)", () => {
         "update",
         "done",
       ]);
+      expect(events[3]).toEqual({
+        type: "vault_file_commit_required",
+        fileId: "file-enc",
+        relativePath: "vault/plan.md",
+        mergedContent: "# Merged ZK Content",
+        expectedVersion: 7,
+        expectedEtag: '"etag-v7-occ"',
+      });
     });
   });
 });

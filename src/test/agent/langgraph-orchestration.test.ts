@@ -436,7 +436,7 @@ describe("Elixent Native Graph Engine Assembly & Orchestration (src/core/agent/g
   // Suite 1: Canonical 9-Node Registry & Runner Factory
   // =========================================================================
   describe("1. Canonical 9-Node Assembly & maxSuperSteps Contract", () => {
-    it("exports all 9 canonical node identifiers, default maxSuperSteps: 25, and custom maxSuperSteps override", () => {
+    it("exports all 9 canonical node identifiers, default maxSuperSteps: 35, and custom maxSuperSteps override", () => {
       const canonicalIds = [
         INTENT_AND_SCOPE_ROUTER_NODE,
         SEARCH_DISCOVERY_NODE,
@@ -451,7 +451,8 @@ describe("Elixent Native Graph Engine Assembly & Orchestration (src/core/agent/g
 
       expect(new Set(canonicalIds).size).toBe(9);
       expect(elixentAgentGraph).toBeInstanceOf(ElixentNativeGraphRunner);
-      expect(elixentAgentGraph.maxSuperSteps).toBe(25);
+      expect(elixentAgentGraph.maxSuperSteps).toBe(35);
+      expect(createElixentAgentGraph().maxSuperSteps).toBe(35);
 
       const customRunner = createElixentAgentGraph({ maxSuperSteps: 12 });
       expect(customRunner).toBeInstanceOf(ElixentNativeGraphRunner);
@@ -722,7 +723,11 @@ describe("Elixent Native Graph Engine Assembly & Orchestration (src/core/agent/g
       expect(gateG05(state)).toBe(expected);
     });
 
-    it.each([
+    it.each<{
+      label: string;
+      overrides: Partial<AgentGraphState>;
+      expected: string;
+    }>([
       {
         label: "unconstrained assumptions with empty scored_decisions (Anti-Domino bypass) -> jev_conformal_scorer_node",
         overrides: {
@@ -766,7 +771,7 @@ describe("Elixent Native Graph Engine Assembly & Orchestration (src/core/agent/g
               affectedSections: [],
               dependsOn: [],
               constrainedByPrior: true,
-            } as AgentGraphState["assumptions"][number],
+            },
           ],
           scored_decisions: [],
         },
