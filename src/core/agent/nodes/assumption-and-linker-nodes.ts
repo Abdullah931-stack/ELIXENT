@@ -373,7 +373,10 @@ export async function conflictAndWeightGateNode(
       }
 
       const verdict = evaluateAntiDominoGate(
-        { intentType },
+        {
+          intentType,
+          isExplicitUserOverrideRequest: rel.isExplicitUserOverrideRequest,
+        },
         priorNode,
         masterLedger,
       );

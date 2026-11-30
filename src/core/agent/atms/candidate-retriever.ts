@@ -32,18 +32,20 @@ import {
   isSystemReservedDecisionId,
   normalizeConceptTag,
 } from "../taxonomy/predefined-tags";
-import type { ATMSDecisionNode } from "./dag";
+import { isDecisionNodeActive, type ATMSDecisionNode } from "./dag";
 
 // ============================================================================
 // 1. Exported Constants & Contracts
 // ============================================================================
 
-export const DEFAULT_MAX_CANDIDATE_DECISIONS = 8;
+export const DEFAULT_MAX_CANDIDATE_DECISIONS = 6;
 
 export const CANDIDATE_RETRIEVAL_WEIGHTS = {
   astSectionProximity: 3.0,
   conceptTagOverlap: 2.0,
   lexicalBm25: 1.5,
+  graphNeighborhood: 1.25,
+  weightPriorBoost: 0.35,
 } as const;
 
 export interface CandidateRetrievalInput {
@@ -53,6 +55,13 @@ export interface CandidateRetrievalInput {
   conceptTags: readonly string[];
   affectedSections?: ReadonlyArray<{ fileId: string; headingSlug: string }>;
   dependsOn?: readonly string[];
+  readonly candidateDecisionIds?: readonly string[];
+}
+
+export interface CandidateRetrievalBatchOptions {
+  readonly maxCandidates?: number;
+  readonly includeInactive?: boolean;
+  readonly breadcrumbLookup?: ReadonlyMap<string, readonly string[]>;
 }
 
 export interface ScoredCandidateDecision {
@@ -61,6 +70,8 @@ export interface ScoredCandidateDecision {
   astProximityScore: number;
   conceptTagScore: number;
   lexicalBm25Score: number;
+  graphNeighborhoodScore: number;
+  weightPriorBoost: number;
 }
 
 // ============================================================================
@@ -68,8 +79,10 @@ export interface ScoredCandidateDecision {
 // ============================================================================
 
 const EXACT_HEADING_PROXIMITY_SCORE = 1.0;
-const HIERARCHICAL_HEADING_PROXIMITY_SCORE = 0.5;
 const NO_PROXIMITY_SCORE = 0.0;
+const DIRECT_SEED_GRAPH_SCORE = 1.0;
+const ONE_HOP_NEIGHBOR_GRAPH_SCORE = 0.5;
+const WEIGHT_PRIOR_NORMALIZATION_CAP = 100;
 const SCORE_TIE_EPSILON = 1e-12;
 const DEFAULT_CHUNK_LINE_RANGE: [number, number] = [1, 1];
 
@@ -81,11 +94,16 @@ interface NormalizedSectionTarget {
 interface EligibleLedgerCandidate {
   readonly chunkId: string;
   readonly node: ATMSDecisionNode;
+  readonly sections: readonly NormalizedSectionTarget[];
+  readonly tags: ReadonlySet<string>;
+  readonly neighborIds: ReadonlySet<string>;
 }
 
 interface PreparedAssumptionSignals {
   readonly sections: readonly NormalizedSectionTarget[];
   readonly tags: ReadonlySet<string>;
+  readonly seedIds: ReadonlySet<string>;
+  readonly oneHopFromSeeds: ReadonlySet<string>;
   readonly bm25Scores: ReadonlyMap<string, number>;
 }
 
@@ -118,11 +136,13 @@ function normalizeMaxCandidates(maxCandidates: number): number {
 
 /**
  * Excludes system-reserved infrastructure sentinels (e.g., `__PROJECT_TAXONOMY__`)
- * and pre-sorts ledger entries by `decisionId` so corpus statistics remain
- * bit-identical regardless of JavaScript object key insertion order.
+ * and inactive (`STALE` / `OUT` / `SUPERSEDED`) nodes by default, and pre-sorts
+ * ledger entries by `decisionId` so corpus statistics remain bit-identical
+ * regardless of JavaScript object key insertion order.
  */
 function collectEligibleLedgerNodes(
-  masterLedger: Record<string, ATMSDecisionNode>
+  masterLedger: Readonly<Record<string, ATMSDecisionNode>>,
+  includeInactive = false
 ): EligibleLedgerCandidate[] {
   const entries = Object.entries(masterLedger)
     .filter(([ledgerKey, node]) => {
@@ -133,24 +153,47 @@ function collectEligibleLedgerNodes(
       ) {
         return false;
       }
-      return (
-        !isSystemReservedDecisionId(ledgerKey) &&
-        !isSystemReservedDecisionId(node.decisionId)
-      );
+      if (
+        isSystemReservedDecisionId(ledgerKey) ||
+        isSystemReservedDecisionId(node.decisionId)
+      ) {
+        return false;
+      }
+      if (!includeInactive && !isDecisionNodeActive(node)) {
+        return false;
+      }
+      return true;
     })
     .sort(([keyA, nodeA], [keyB, nodeB]) => {
       const idOrder = nodeA.decisionId.localeCompare(nodeB.decisionId);
       return idOrder !== 0 ? idOrder : keyA.localeCompare(keyB);
     });
 
-  return entries.map(([, node], index) => ({
-    chunkId: `${index}:${node.decisionId}`,
-    node,
-  }));
+  return entries.map(([, node], index) => {
+    const neighborIds = new Set<string>();
+    for (const depId of node.dependsOn ?? []) {
+      if (typeof depId === "string" && depId.trim().length > 0) {
+        neighborIds.add(depId.trim());
+      }
+    }
+    for (const childId of node.dependedBy ?? []) {
+      if (typeof childId === "string" && childId.trim().length > 0) {
+        neighborIds.add(childId.trim());
+      }
+    }
+
+    return {
+      chunkId: `${index}:${node.decisionId}`,
+      node,
+      sections: normalizeSectionTargets(node.affectedSections),
+      tags: normalizeTagSet(node.conceptTags ?? []),
+      neighborIds,
+    };
+  });
 }
 
 // ============================================================================
-// 4. Signal 1 — AST Section Proximity
+// 4. Signal 1 — AST Section Proximity (HeadingNode.breadcrumb LCA Depth)
 // ============================================================================
 
 function normalizeSectionTargets(
@@ -178,35 +221,41 @@ function normalizeSectionTargets(
   return normalized;
 }
 
-function hasDelimitedPrefixRelation(
-  slugA: string,
-  slugB: string,
-  delimiter: "-" | "/"
-): boolean {
-  const edgePattern = delimiter === "-" ? /^-+|-+$/g : /^\/+|\/+$/g;
-  const cleanA = slugA.replace(edgePattern, "");
-  const cleanB = slugB.replace(edgePattern, "");
-
-  if (cleanA.length === 0 || cleanB.length === 0 || cleanA === cleanB) {
-    return false;
+function computeBreadcrumbLcaProximity(
+  breadcrumbA: readonly string[] | undefined,
+  breadcrumbB: readonly string[] | undefined
+): number {
+  if (
+    !breadcrumbA ||
+    !breadcrumbB ||
+    breadcrumbA.length === 0 ||
+    breadcrumbB.length === 0
+  ) {
+    return NO_PROXIMITY_SCORE;
   }
 
-  return (
-    cleanA.startsWith(`${cleanB}${delimiter}`) ||
-    cleanB.startsWith(`${cleanA}${delimiter}`)
-  );
-}
+  const minLen = Math.min(breadcrumbA.length, breadcrumbB.length);
+  let lcaDepth = 0;
+  for (let i = 0; i < minLen; i++) {
+    const segA = typeof breadcrumbA[i] === "string" ? breadcrumbA[i].trim() : "";
+    const segB = typeof breadcrumbB[i] === "string" ? breadcrumbB[i].trim() : "";
+    if (segA.length === 0 || segA !== segB) {
+      break;
+    }
+    lcaDepth += 1;
+  }
 
-function isHierarchicalSlugPair(slugA: string, slugB: string): boolean {
-  return (
-    hasDelimitedPrefixRelation(slugA, slugB, "-") ||
-    hasDelimitedPrefixRelation(slugA, slugB, "/")
-  );
+  if (lcaDepth === 0) {
+    return NO_PROXIMITY_SCORE;
+  }
+
+  return lcaDepth / Math.max(breadcrumbA.length, breadcrumbB.length);
 }
 
 function computeAstSectionProximityScore(
   assumptionSections: readonly NormalizedSectionTarget[],
-  decisionSections: readonly NormalizedSectionTarget[]
+  decisionSections: readonly NormalizedSectionTarget[],
+  breadcrumbLookup?: ReadonlyMap<string, readonly string[]>
 ): number {
   if (assumptionSections.length === 0 || decisionSections.length === 0) {
     return NO_PROXIMITY_SCORE;
@@ -215,6 +264,10 @@ function computeAstSectionProximityScore(
   let bestScore = NO_PROXIMITY_SCORE;
 
   for (const targetA of assumptionSections) {
+    const breadcrumbA = breadcrumbLookup?.get(
+      `${targetA.fileId}#${targetA.headingSlug}`
+    );
+
     for (const targetB of decisionSections) {
       if (targetA.fileId !== targetB.fileId) {
         continue;
@@ -222,8 +275,14 @@ function computeAstSectionProximityScore(
       if (targetA.headingSlug === targetB.headingSlug) {
         return EXACT_HEADING_PROXIMITY_SCORE;
       }
-      if (isHierarchicalSlugPair(targetA.headingSlug, targetB.headingSlug)) {
-        bestScore = HIERARCHICAL_HEADING_PROXIMITY_SCORE;
+      if (breadcrumbA && breadcrumbLookup) {
+        const breadcrumbB = breadcrumbLookup.get(
+          `${targetB.fileId}#${targetB.headingSlug}`
+        );
+        const lcaScore = computeBreadcrumbLcaProximity(breadcrumbA, breadcrumbB);
+        if (lcaScore > bestScore) {
+          bestScore = lcaScore;
+        }
       }
     }
   }
@@ -232,7 +291,7 @@ function computeAstSectionProximityScore(
 }
 
 // ============================================================================
-// 5. Signal 2 — Concept Tags Intersection
+// 5. Signal 2 — IDF-Weighted Concept Tags Jaccard Similarity
 // ============================================================================
 
 function normalizeTagSet(tags: readonly string[]): ReadonlySet<string> {
@@ -249,42 +308,72 @@ function normalizeTagSet(tags: readonly string[]): ReadonlySet<string> {
   return normalizedTags;
 }
 
+function buildTagIdfLookup(
+  candidates: readonly EligibleLedgerCandidate[]
+): ReadonlyMap<string, number> {
+  const docFreq = new Map<string, number>();
+  for (const candidate of candidates) {
+    for (const tag of candidate.tags) {
+      docFreq.set(tag, (docFreq.get(tag) ?? 0) + 1);
+    }
+  }
+
+  const totalDocs = candidates.length;
+  const idfMap = new Map<string, number>();
+  for (const [tag, df] of docFreq.entries()) {
+    idfMap.set(tag, Math.log((totalDocs + 1) / (df + 1)) + 1);
+  }
+  return idfMap;
+}
+
+function getTagIdf(
+  tag: string,
+  tagIdfLookup: ReadonlyMap<string, number>,
+  totalDocs: number
+): number {
+  return tagIdfLookup.get(tag) ?? Math.log(totalDocs + 1) + 1;
+}
+
 /**
- * Computes Jaccard similarity (`|T_A ∩ T_D| / |T_A ∪ T_D|`) in `[0, 1]` so tag
- * relevance increases monotonically with shared tag count while penalizing
- * unmatched or overly broad generalist tag sets (`0` when either set is empty).
+ * Computes IDF-weighted Jaccard similarity over normalized `conceptTags` in `[0, 1]`,
+ * weighting rare domain-specific tags higher than ubiquitous tags.
  */
-function computeConceptTagOverlapScore(
+function computeIdfWeightedConceptTagScore(
   assumptionTags: ReadonlySet<string>,
-  decisionTags: ReadonlySet<string>
+  decisionTags: ReadonlySet<string>,
+  tagIdfLookup: ReadonlyMap<string, number>,
+  totalDocs: number
 ): number {
   if (assumptionTags.size === 0 || decisionTags.size === 0) {
     return 0;
   }
 
-  const [smallerSet, largerSet] =
-    assumptionTags.size <= decisionTags.size
-      ? [assumptionTags, decisionTags]
-      : [decisionTags, assumptionTags];
+  let intersectionWeight = 0;
+  let unionWeight = 0;
 
-  let intersectionCount = 0;
-  for (const tag of smallerSet) {
-    if (largerSet.has(tag)) {
-      intersectionCount += 1;
+  for (const tag of assumptionTags) {
+    const idf = getTagIdf(tag, tagIdfLookup, totalDocs);
+    unionWeight += idf;
+    if (decisionTags.has(tag)) {
+      intersectionWeight += idf;
     }
   }
 
-  if (intersectionCount === 0) {
+  if (intersectionWeight === 0) {
     return 0;
   }
 
-  const unionCount =
-    assumptionTags.size + decisionTags.size - intersectionCount;
-  return intersectionCount / unionCount;
+  for (const tag of decisionTags) {
+    if (!assumptionTags.has(tag)) {
+      unionWeight += getTagIdf(tag, tagIdfLookup, totalDocs);
+    }
+  }
+
+  return unionWeight > 0 ? intersectionWeight / unionWeight : 0;
 }
 
 // ============================================================================
-// 6. Signal 3 — BM25 Lexical Match Over Prompts, Rationales & Alternatives
+// 6. Signal 3 — Single-Pass O(N) BM25 Lexical Match
 // ============================================================================
 
 function extractAssumptionQueryText(assumption: CandidateRetrievalInput): string {
@@ -310,7 +399,8 @@ function buildDecisionDocumentChunk(
     textSegments.push(
       alternative.optionKey,
       alternative.neutralSummary,
-      alternative.rationaleAndPremises
+      alternative.rationaleAndPremises,
+      ...(alternative.technicalConstraints ?? [])
     );
   }
 
@@ -330,25 +420,33 @@ function buildDecisionDocumentChunk(
   };
 }
 
-function computeLexicalBm25Scores(
-  queryText: string,
+function buildBatchLexicalEngine(
   candidates: readonly EligibleLedgerCandidate[]
-): ReadonlyMap<string, number> {
-  const scoresByChunkId = new Map<string, number>();
-  if (candidates.length === 0 || tokenizeLexicalText(queryText).length === 0) {
-    return scoresByChunkId;
+): LexicalBM25SearchEngine | null {
+  if (candidates.length === 0) {
+    return null;
   }
-
   const chunks = candidates.map((candidate) =>
     buildDecisionDocumentChunk(candidate.node, candidate.chunkId)
   );
   // Request full candidate count so items outside BM25 top-10 still retain
-  // their lexical score when combined with AST proximity and tag signals.
-  const engine = new LexicalBM25SearchEngine(chunks, {
+  // their lexical score when combined with AST proximity, tag, and graph signals.
+  return new LexicalBM25SearchEngine(chunks, {
     maxResults: chunks.length,
   });
-  const matches = engine.search(queryText, { maxResults: chunks.length });
+}
 
+function queryBatchLexicalEngine(
+  engine: LexicalBM25SearchEngine | null,
+  queryText: string,
+  candidateCount: number
+): ReadonlyMap<string, number> {
+  const scoresByChunkId = new Map<string, number>();
+  if (!engine || candidateCount === 0 || tokenizeLexicalText(queryText).length === 0) {
+    return scoresByChunkId;
+  }
+
+  const matches = engine.search(queryText, { maxResults: candidateCount });
   for (const match of matches) {
     if (match.bm25Score > 0 && Number.isFinite(match.bm25Score)) {
       scoresByChunkId.set(
@@ -362,7 +460,74 @@ function computeLexicalBm25Scores(
 }
 
 // ============================================================================
-// 7. Composite Candidate Scoring & Deterministic Tie-Breaking
+// 7. Signal 4 & 5 — 1-Hop Graph Neighborhood & Change-Weight Prior Boost
+// ============================================================================
+
+function collectSeedIds(assumption: CandidateRetrievalInput): Set<string> {
+  const seedIds = new Set<string>();
+  for (const rawId of assumption.candidateDecisionIds ?? []) {
+    if (typeof rawId === "string" && rawId.trim().length > 0) {
+      seedIds.add(rawId.trim());
+    }
+  }
+  return seedIds;
+}
+
+function collectOneHopNeighborsFromSeeds(
+  seedIds: ReadonlySet<string>,
+  masterLedger: Readonly<Record<string, ATMSDecisionNode>>
+): Set<string> {
+  const neighbors = new Set<string>();
+  for (const seedId of seedIds) {
+    const seedNode = masterLedger[seedId];
+    if (!seedNode) continue;
+    for (const depId of seedNode.dependsOn ?? []) {
+      if (typeof depId === "string" && depId.trim().length > 0) {
+        neighbors.add(depId.trim());
+      }
+    }
+    for (const childId of seedNode.dependedBy ?? []) {
+      if (typeof childId === "string" && childId.trim().length > 0) {
+        neighbors.add(childId.trim());
+      }
+    }
+  }
+  return neighbors;
+}
+
+function computeGraphNeighborhoodScore(
+  candidate: EligibleLedgerCandidate,
+  seedIds: ReadonlySet<string>,
+  oneHopFromSeeds: ReadonlySet<string>
+): number {
+  if (seedIds.size === 0) {
+    return 0;
+  }
+  if (seedIds.has(candidate.node.decisionId)) {
+    return DIRECT_SEED_GRAPH_SCORE;
+  }
+  if (oneHopFromSeeds.has(candidate.node.decisionId)) {
+    return ONE_HOP_NEIGHBOR_GRAPH_SCORE;
+  }
+  for (const neighborId of candidate.neighborIds) {
+    if (seedIds.has(neighborId)) {
+      return ONE_HOP_NEIGHBOR_GRAPH_SCORE;
+    }
+  }
+  return 0;
+}
+
+function computeWeightPriorBoost(node: ATMSDecisionNode): number {
+  const rawWeight =
+    node.changeWeight?.effectiveTotal ?? node.changeWeight?.total ?? 0;
+  if (typeof rawWeight !== "number" || !Number.isFinite(rawWeight) || rawWeight <= 0) {
+    return 0;
+  }
+  return Math.min(1, rawWeight / WEIGHT_PRIOR_NORMALIZATION_CAP);
+}
+
+// ============================================================================
+// 8. Composite Candidate Scoring & Deterministic Tie-Breaking
 // ============================================================================
 
 function parseDecisionTimestampMs(updatedAt: Date | string | undefined): number {
@@ -406,27 +571,44 @@ function compareScoredCandidates(
 
 function scoreSingleCandidate(
   candidate: EligibleLedgerCandidate,
-  signals: PreparedAssumptionSignals
+  signals: PreparedAssumptionSignals,
+  tagIdfLookup: ReadonlyMap<string, number>,
+  totalDocs: number,
+  breadcrumbLookup?: ReadonlyMap<string, readonly string[]>
 ): ScoredCandidateDecision {
-  const decisionSections = normalizeSectionTargets(
-    candidate.node.affectedSections
-  );
-  const decisionTags = normalizeTagSet(candidate.node.conceptTags ?? []);
-
   const astProximityScore = computeAstSectionProximityScore(
     signals.sections,
-    decisionSections
+    candidate.sections,
+    breadcrumbLookup
   );
-  const conceptTagScore = computeConceptTagOverlapScore(
+  const conceptTagScore = computeIdfWeightedConceptTagScore(
     signals.tags,
-    decisionTags
+    candidate.tags,
+    tagIdfLookup,
+    totalDocs
   );
   const lexicalBm25Score = signals.bm25Scores.get(candidate.chunkId) ?? 0;
+  const graphNeighborhoodScore = computeGraphNeighborhoodScore(
+    candidate,
+    signals.seedIds,
+    signals.oneHopFromSeeds
+  );
+
+  const hasRelevanceSignal =
+    astProximityScore > 0 ||
+    conceptTagScore > 0 ||
+    lexicalBm25Score > 0 ||
+    graphNeighborhoodScore > 0;
+  const weightPriorBoost = hasRelevanceSignal
+    ? computeWeightPriorBoost(candidate.node)
+    : 0;
 
   const totalScore =
     CANDIDATE_RETRIEVAL_WEIGHTS.astSectionProximity * astProximityScore +
     CANDIDATE_RETRIEVAL_WEIGHTS.conceptTagOverlap * conceptTagScore +
-    CANDIDATE_RETRIEVAL_WEIGHTS.lexicalBm25 * lexicalBm25Score;
+    CANDIDATE_RETRIEVAL_WEIGHTS.lexicalBm25 * lexicalBm25Score +
+    CANDIDATE_RETRIEVAL_WEIGHTS.graphNeighborhood * graphNeighborhoodScore +
+    CANDIDATE_RETRIEVAL_WEIGHTS.weightPriorBoost * weightPriorBoost;
 
   return {
     node: candidate.node,
@@ -434,7 +616,116 @@ function scoreSingleCandidate(
     astProximityScore,
     conceptTagScore,
     lexicalBm25Score,
+    graphNeighborhoodScore,
+    weightPriorBoost,
   };
+}
+
+function scoreBatchInternal(
+  assumptions: readonly CandidateRetrievalInput[],
+  masterLedger: Readonly<Record<string, ATMSDecisionNode>>,
+  options?: CandidateRetrievalBatchOptions
+): ReadonlyMap<string, ScoredCandidateDecision[]> {
+  const results = new Map<string, ScoredCandidateDecision[]>();
+  if (!assumptions || !Array.isArray(assumptions) || assumptions.length === 0) {
+    return results;
+  }
+
+  for (const assumption of assumptions) {
+    if (assumption && typeof assumption.assumptionId === "string") {
+      results.set(assumption.assumptionId, []);
+    }
+  }
+
+  if (!masterLedger || typeof masterLedger !== "object") {
+    return results;
+  }
+
+  const normalizedLimit = normalizeMaxCandidates(
+    options?.maxCandidates ?? DEFAULT_MAX_CANDIDATE_DECISIONS
+  );
+  if (normalizedLimit <= 0) {
+    return results;
+  }
+
+  const eligibleCandidates = collectEligibleLedgerNodes(
+    masterLedger,
+    options?.includeInactive ?? false
+  );
+  if (eligibleCandidates.length === 0) {
+    return results;
+  }
+
+  const tagIdfLookup = buildTagIdfLookup(eligibleCandidates);
+  const lexicalEngine = buildBatchLexicalEngine(eligibleCandidates);
+  const totalDocs = eligibleCandidates.length;
+
+  for (const assumption of assumptions) {
+    if (!assumption || typeof assumption.assumptionId !== "string") {
+      continue;
+    }
+
+    const seedIds = collectSeedIds(assumption);
+    const signals: PreparedAssumptionSignals = {
+      sections: normalizeSectionTargets(assumption.affectedSections),
+      tags: normalizeTagSet(assumption.conceptTags ?? []),
+      seedIds,
+      oneHopFromSeeds: collectOneHopNeighborsFromSeeds(seedIds, masterLedger),
+      bm25Scores: queryBatchLexicalEngine(
+        lexicalEngine,
+        extractAssumptionQueryText(assumption),
+        totalDocs
+      ),
+    };
+
+    const scoredCandidates = eligibleCandidates
+      .map((candidate) =>
+        scoreSingleCandidate(
+          candidate,
+          signals,
+          tagIdfLookup,
+          totalDocs,
+          options?.breadcrumbLookup
+        )
+      )
+      .filter((scored) => scored.totalScore > 0);
+
+    scoredCandidates.sort(compareScoredCandidates);
+    const effectiveLimit = Math.min(normalizedLimit, scoredCandidates.length);
+    results.set(assumption.assumptionId, scoredCandidates.slice(0, effectiveLimit));
+  }
+
+  return results;
+}
+
+/**
+ * Single-pass O(N) hybrid batch candidate retrieval over `masterLedger`:
+ * constructs the `LexicalBM25SearchEngine` and tag IDF table once per batch,
+ * filtering to active (`IN`) decisions by default (`SRS-01` §5.4, `SRS-05` §2.2).
+ */
+export function retrieveCandidatePriorDecisionsBatch(
+  assumptions: readonly CandidateRetrievalInput[],
+  masterLedger: Readonly<Record<string, ATMSDecisionNode>>,
+  options?: CandidateRetrievalBatchOptions
+): ReadonlyMap<string, ATMSDecisionNode[]> {
+  const scoredByAssumption = scoreBatchInternal(assumptions, masterLedger, options);
+  const nodesByAssumption = new Map<string, ATMSDecisionNode[]>();
+  for (const [assumptionId, scoredList] of scoredByAssumption.entries()) {
+    nodesByAssumption.set(
+      assumptionId,
+      scoredList.map((scored) => scored.node)
+    );
+  }
+  return nodesByAssumption;
+}
+
+function resolveSingleOptions(
+  maxCandidatesOrOptions?: number | CandidateRetrievalBatchOptions
+): CandidateRetrievalBatchOptions {
+  if (typeof maxCandidatesOrOptions === "number") {
+    return { maxCandidates: maxCandidatesOrOptions };
+  }
+  return maxCandidatesOrOptions ?? {};
 }
 
 /**
@@ -448,44 +739,24 @@ function scoreSingleCandidate(
  */
 export function scoreCandidatePriorDecisions(
   assumption: CandidateRetrievalInput,
-  masterLedger: Record<string, ATMSDecisionNode>,
-  maxCandidates: number = DEFAULT_MAX_CANDIDATE_DECISIONS
+  masterLedger: Readonly<Record<string, ATMSDecisionNode>>,
+  maxCandidatesOrOptions:
+    | number
+    | CandidateRetrievalBatchOptions = DEFAULT_MAX_CANDIDATE_DECISIONS
 ): ScoredCandidateDecision[] {
-  if (!assumption || !masterLedger || typeof masterLedger !== "object") {
+  if (!assumption || typeof assumption.assumptionId !== "string") {
     return [];
   }
-
-  const normalizedLimit = normalizeMaxCandidates(maxCandidates);
-  if (normalizedLimit <= 0) {
-    return [];
-  }
-
-  const eligibleCandidates = collectEligibleLedgerNodes(masterLedger);
-  if (eligibleCandidates.length === 0) {
-    return [];
-  }
-
-  const signals: PreparedAssumptionSignals = {
-    sections: normalizeSectionTargets(assumption.affectedSections),
-    tags: normalizeTagSet(assumption.conceptTags ?? []),
-    bm25Scores: computeLexicalBm25Scores(
-      extractAssumptionQueryText(assumption),
-      eligibleCandidates
-    ),
-  };
-
-  const scoredCandidates = eligibleCandidates
-    .map((candidate) => scoreSingleCandidate(candidate, signals))
-    .filter((scored) => scored.totalScore > 0);
-
-  scoredCandidates.sort(compareScoredCandidates);
-
-  const effectiveLimit = Math.min(normalizedLimit, scoredCandidates.length);
-  return scoredCandidates.slice(0, effectiveLimit);
+  const batchResult = scoreBatchInternal(
+    [assumption],
+    masterLedger,
+    resolveSingleOptions(maxCandidatesOrOptions)
+  );
+  return batchResult.get(assumption.assumptionId) ?? [];
 }
 
 /**
- * Retrieves the top-K (`maxCandidates <= 8` by default) most relevant prior `ATMSDecisionNode`
+ * Retrieves the top-K (`maxCandidates <= 6` by default) most relevant prior `ATMSDecisionNode`
  * candidates from `masterLedger` for relational classification (`INDEPENDENT`, `DEPENDS_ON`,
  * `REOPENS_OR_OVERRIDES`, `REFINES`) in `atms_relational_linker_node`.
  *
@@ -496,12 +767,18 @@ export function scoreCandidatePriorDecisions(
  */
 export function retrieveCandidatePriorDecisions(
   assumption: CandidateRetrievalInput,
-  masterLedger: Record<string, ATMSDecisionNode>,
-  maxCandidates: number = DEFAULT_MAX_CANDIDATE_DECISIONS
+  masterLedger: Readonly<Record<string, ATMSDecisionNode>>,
+  maxCandidatesOrOptions:
+    | number
+    | CandidateRetrievalBatchOptions = DEFAULT_MAX_CANDIDATE_DECISIONS
 ): ATMSDecisionNode[] {
-  return scoreCandidatePriorDecisions(
-    assumption,
+  if (!assumption || typeof assumption.assumptionId !== "string") {
+    return [];
+  }
+  const batchResult = retrieveCandidatePriorDecisionsBatch(
+    [assumption],
     masterLedger,
-    maxCandidates
-  ).map((scored) => scored.node);
+    resolveSingleOptions(maxCandidatesOrOptions)
+  );
+  return batchResult.get(assumption.assumptionId) ?? [];
 }

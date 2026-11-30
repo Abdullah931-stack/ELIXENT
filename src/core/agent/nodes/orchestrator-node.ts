@@ -227,7 +227,7 @@ export const intentAndScopeRouterNode: AgentGraphNodeFn = async (
   let loadedTaxonomy: ProjectTaxonomyState | null = null;
 
   try {
-    const rawLedger = await ctx.workspaceProvider.readDecisionLedger();
+    const { document: rawLedger } = await ctx.workspaceProvider.readDecisionLedger();
     const normalized = normalizeProviderLedgerToV2(rawLedger, ctx.workspaceId);
     normalizedNodes = normalized.nodes;
     normalizedEdges = normalized.edges;

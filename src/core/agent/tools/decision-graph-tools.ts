@@ -28,6 +28,7 @@ export function createDecisionGraphTools(getLedgerDoc: LedgerDocumentProvider) {
         query: z.string().optional().describe("Optional text query matched against decisionId, topicSlug, prompt, option, rationale, or tags."),
         conceptTags: z.array(z.string()).optional().describe("Optional list of concept tags to filter by (matches any shared tag)."),
         fileId: z.string().optional().describe("Optional workspace fileId to filter decisions affecting that file."),
+        includeInactive: z.boolean().optional().default(false).describe("Include STALE, OUT, and SUPERSEDED decisions (defaults to false, returning active IN decisions only)."),
       }),
       execute: async (params) => {
         const doc = await getLedgerDoc();
@@ -40,6 +41,7 @@ export function createDecisionGraphTools(getLedgerDoc: LedgerDocumentProvider) {
         "Fetch full details of a specific DecisionGraphNode and all its incident directed edges.",
       inputSchema: z.object({
         decisionId: z.string().min(1).describe("The unique decisionId to inspect."),
+        includeInactive: z.boolean().optional().default(false).describe("Include STALE, OUT, and SUPERSEDED decisions (defaults to false, returning active IN decisions only)."),
       }),
       execute: async (params) => {
         const doc = await getLedgerDoc();
@@ -54,6 +56,7 @@ export function createDecisionGraphTools(getLedgerDoc: LedgerDocumentProvider) {
         decisionId: z.string().min(1).describe("Root decisionId for graph traversal."),
         direction: z.enum(["upstream", "downstream", "both"]).describe("Traversal direction."),
         maxDepth: z.union([z.literal(1), z.literal(2), z.literal("all")]).describe("Maximum BFS depth (1, 2, or 'all')."),
+        includeInactive: z.boolean().optional().default(false).describe("Include STALE, OUT, and SUPERSEDED decisions (defaults to false, returning active IN decisions only)."),
       }),
       execute: async (params) => {
         const doc = await getLedgerDoc();
@@ -67,6 +70,7 @@ export function createDecisionGraphTools(getLedgerDoc: LedgerDocumentProvider) {
       inputSchema: z.object({
         fileId: z.string().min(1).describe("Target fileId to inspect."),
         headingSlug: z.string().optional().describe("Optional headingSlug within the file."),
+        includeInactive: z.boolean().optional().default(false).describe("Include STALE, OUT, and SUPERSEDED decisions (defaults to false, returning active IN decisions only)."),
       }),
       execute: async (params) => {
         const doc = await getLedgerDoc();

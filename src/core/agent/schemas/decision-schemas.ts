@@ -73,12 +73,21 @@ export const EvaluatedAlternativeSchema = z.object({
 });
 export type EvaluatedAlternative = z.infer<typeof EvaluatedAlternativeSchema>;
 
+export const SearchEvidenceKindEnum = z.enum([
+  "section_body",
+  "lexical_match",
+  "heading_stub",
+]);
+export type SearchEvidenceKind = z.infer<typeof SearchEvidenceKindEnum>;
+
 export const SearchEvidenceItemSchema = z.object({
   fileId: z.string().min(1),
   headingSlug: z.string().min(1),
   breadcrumb: z.array(z.string()),
   textExcerpt: z.string(),
   vaultRef: z.string().optional(),
+  ownBodyHash: z.string().optional(),
+  evidenceKind: SearchEvidenceKindEnum.optional(),
 });
 export type SearchEvidenceItem = z.infer<typeof SearchEvidenceItemSchema>;
 
@@ -103,6 +112,9 @@ export const RelationalLinkPairInputSchema = z.object({
   assumptionStatement: z.string(),
   candidatePrompt: z.string(),
   candidateSelectedOption: z.string(),
+  candidateSelectionRationale: z.string().max(300).optional(),
+  candidateEvaluatedAlternatives: z.array(EvaluatedAlternativeSchema).optional(),
+  candidateAffectedSections: z.array(SectionTargetSchema).optional(),
   sharedConceptTags: z.array(z.string()).default([]),
 });
 export type RelationalLinkPairInput = z.infer<typeof RelationalLinkPairInputSchema>;
@@ -113,6 +125,8 @@ export const RelationalAdjudicationItemSchema = z.object({
   relationType: RelationalLinkTypeEnum,
   confidence: z.number().min(0).max(1),
   justification: z.string().max(300),
+  edgeStrength: z.enum(["HARD_PREREQUISITE", "SOFT_ALIGNMENT"]).optional(),
+  is_explicit_user_override_request: z.boolean().optional(),
 });
 export type RelationalAdjudicationItem = z.infer<typeof RelationalAdjudicationItemSchema>;
 
@@ -121,17 +135,28 @@ export const RelationalAdjudicationBatchSchema = z.object({
 });
 export type RelationalAdjudicationBatch = z.infer<typeof RelationalAdjudicationBatchSchema>;
 
+export const OverrideReasonEnum = z.enum([
+  "MODEL_ASSESSMENT_ERROR",
+  "REQUIREMENT_PIVOT",
+]);
+export type OverrideReason = z.infer<typeof OverrideReasonEnum>;
+
 export const ClarificationQuestionItemSchema = z.object({
   questionId: z.string(),
   topicSlug: z.string(),
   questionPrompt: z.string(),
   options: z.array(CanonicalOptionSchema).min(2).max(4),
   contextExplanation: z.string().max(400).optional(),
+  primaryOptionKeys: z.array(z.string()).min(2).max(4).optional(),
+  collapsedOptionKeys: z.array(z.string()).max(2).optional(),
+  candidateBadgeOptionKeys: z.array(z.string()).max(1).optional(),
+  conflictingAssumptionIds: z.array(z.string()).optional(),
+  isOverridePrompt: z.boolean().optional(),
 });
 export type ClarificationQuestionItem = z.infer<typeof ClarificationQuestionItemSchema>;
 
 export const QuestionQueueSchema = z.object({
-  questions: z.array(ClarificationQuestionItemSchema).min(1).max(5),
+  questions: z.array(ClarificationQuestionItemSchema).min(1).max(12),
 });
 export type QuestionQueue = z.infer<typeof QuestionQueueSchema>;
 
@@ -141,10 +166,73 @@ export const ClarificationResponseSchema = z.object({
       questionId: z.string(),
       selectedOptionKey: z.string(),
       customNotes: z.string().max(500).optional(),
+      overrideReason: OverrideReasonEnum.optional().default("REQUIREMENT_PIVOT"),
     })
   ),
 });
 export type ClarificationResponse = z.infer<typeof ClarificationResponseSchema>;
+
+export const NogoodParticipantSchema = z.object({
+  decisionId: z.string().min(1),
+  optionKey: z.string().min(1),
+});
+export type NogoodParticipantInput = z.infer<typeof NogoodParticipantSchema>;
+
+export const ScopedSemanticNogoodStatusEnum = z.enum([
+  "ACTIVE",
+  "RESOLVED_BY_BRIDGE",
+  "OVERRIDDEN_BY_HITL",
+]);
+export type ScopedSemanticNogoodStatus = z.infer<typeof ScopedSemanticNogoodStatusEnum>;
+
+export const ScopedSemanticNogoodSourceEnum = z.enum([
+  "USER_EXPLICIT_HITL",
+  "VERIFIED_RELATIONAL_CONFLICT",
+]);
+export type ScopedSemanticNogoodSource = z.infer<typeof ScopedSemanticNogoodSourceEnum>;
+
+export const ScopedSemanticNogoodSchema = z
+  .object({
+    nogoodId: z.string().min(1),
+    conflictingAssignments: z
+      .array(NogoodParticipantSchema)
+      .min(2)
+      .max(3)
+      .refine(
+        (arr) => new Set(arr.map((p) => p.decisionId)).size === arr.length,
+        "conflictingAssignments must have distinct decisionIds"
+      ),
+    conflictPrinciple: z.string().min(1),
+    conceptTags: z.array(z.string()).default([]),
+    status: ScopedSemanticNogoodStatusEnum,
+    resolvedByDecisionId: z.string().min(1).optional(),
+    source: ScopedSemanticNogoodSourceEnum,
+    confidence: z.number().min(0).max(1),
+    rationale: z.string().min(1),
+    createdAt: z.string().min(1),
+    updatedAt: z.string().optional(),
+  })
+  .superRefine((val, ctx) => {
+    if (val.source === "VERIFIED_RELATIONAL_CONFLICT" && val.confidence < 0.9) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["confidence"],
+        message: "VERIFIED_RELATIONAL_CONFLICT nogoods require confidence >= 0.90",
+      });
+    }
+    if (
+      val.status === "RESOLVED_BY_BRIDGE" &&
+      (!val.resolvedByDecisionId || val.resolvedByDecisionId.trim().length === 0)
+    ) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["resolvedByDecisionId"],
+        message: "resolvedByDecisionId must be non-empty when status is RESOLVED_BY_BRIDGE",
+      });
+    }
+  });
+export type ScopedSemanticNogood = z.infer<typeof ScopedSemanticNogoodSchema>;
+export type ScopedSemanticNogoodInput = z.input<typeof ScopedSemanticNogoodSchema>;
 
 // ---------------------------------------------------------------------------
 // 3. Dynamic Schema Factories

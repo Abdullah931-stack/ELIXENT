@@ -33,22 +33,80 @@ export type ATMSDecisionStatus = "APPROVED_DIRECT" | "APPROVED_CONSERVATIVE";
 
 export type ATMSImpactTier = "CORE_ARCHITECTURAL" | "PERIPHERAL";
 
-export type ATMSSectionTarget = {
+export type DecisionLifecycleStatus = "IN" | "STALE" | "OUT" | "SUPERSEDED";
+
+export type DecisionEdgeStrength = "HARD_PREREQUISITE" | "SOFT_ALIGNMENT";
+
+export type DecisionEdgeSource =
+  | "USER_EXPLICIT_HITL"
+  | "SYSTEM1_RELATIONAL_LINKER"
+  | "CYCLE_GUARD_DOWNGRADE";
+
+export interface AnchoredSectionTarget {
   fileId: string;
   headingSlug: string;
-};
+  relativePath?: string;
+  ownBodyHash?: string;
+}
+
+export type ATMSSectionTarget = AnchoredSectionTarget;
 
 export type DecisionProvenance =
   | "USER_EXPLICIT_HITL"
+  | "SYSTEM1_PRIMARY_DIRECT"
+  | "SYSTEM1_ESCALATED_DIRECT"
+  | "SYSTEM1_CONSERVATIVE"
   | "SYSTEM1_DIRECT_APS"
   | "SYSTEM2_ESCALATED_APS";
 
+/**
+ * Positive-only Horn justification (inList only; strictly no outList).
+ */
+export interface PositiveJustification {
+  readonly justificationId: string;
+  readonly inList: readonly string[];
+  readonly evidenceRefs: readonly string[];
+  readonly createdAt: string;
+}
+
+export interface NogoodParticipant {
+  readonly decisionId: string;
+  readonly optionKey: string;
+}
+
+export type ScopedSemanticNogoodStatus =
+  | "ACTIVE"
+  | "RESOLVED_BY_BRIDGE"
+  | "OVERRIDDEN_BY_HITL";
+
+export type ScopedSemanticNogoodSource =
+  | "USER_EXPLICIT_HITL"
+  | "VERIFIED_RELATIONAL_CONFLICT";
+
+export interface ScopedSemanticNogood {
+  readonly nogoodId: string;
+  readonly conflictingAssignments: readonly NogoodParticipant[];
+  readonly conflictPrinciple: string;
+  readonly conceptTags: readonly string[];
+  readonly status: ScopedSemanticNogoodStatus;
+  readonly resolvedByDecisionId?: string;
+  readonly source: ScopedSemanticNogoodSource;
+  readonly confidence: number;
+  readonly rationale: string;
+  readonly createdAt: string;
+  readonly updatedAt?: string;
+}
+
 export interface ChangeWeightBreakdown {
   total: number;
+  baseTotal?: number;
+  effectiveTotal?: number;
   structural: number;
   provenance: number;
   topology: number;
   surface: number;
+  grounding?: number;
+  empirical?: number;
 }
 
 export type DecisionEdgeRelation = "DEPENDS_ON" | "REFINES" | "OVERRIDES";
@@ -58,8 +116,11 @@ export interface DirectedDecisionEdge {
   sourceDecisionId: string;
   targetDecisionId: string;
   relation: DecisionEdgeRelation;
+  edgeStrength?: DecisionEdgeStrength;
   confidence?: number;
   justification?: string;
+  source?: DecisionEdgeSource;
+  cycleGuardDowngraded?: boolean;
   createdAt?: string;
 }
 
@@ -73,49 +134,72 @@ export interface DecisionGraphNode {
   runnerUpOptionKey: string | null;
   evaluatedAlternatives: EvaluatedAlternativeRecord[];
   status: "APPROVED_DIRECT" | "APPROVED_CONSERVATIVE";
+  lifecycleStatus: DecisionLifecycleStatus;
   impactTier: "CORE_ARCHITECTURAL" | "PERIPHERAL";
   isLoadBearing: boolean;
   dependsOn: string[];
   dependedBy: string[];
-  affectedSections: Array<{ fileId: string; headingSlug: string }>;
+  affectedSections: AnchoredSectionTarget[];
+  justification?: PositiveJustification;
+  alternativeJustifications?: PositiveJustification[];
+  supersededByDecisionId?: string | null;
   updatedAt?: Date | string;
   provenance?: DecisionProvenance;
+  evaluatedByModelId?: string;
   couplingLevel?: number;
   rollbackCost?: number;
   dominanceMargin?: number;
   evidenceGrounding?: number;
   changeWeight?: ChangeWeightBreakdown;
+  confirmationCount?: number;
+  semanticDrift?: boolean;
+  driftResolvedAt?: string;
   evidenceRefs?: Array<{ fileId: string; headingSlug: string; excerpt?: string }>;
   createdAt?: string;
-  supersededByDecisionId?: string | null;
 }
 
 export type ATMSDecisionNode = DecisionGraphNode;
 
 export interface DecisionLedgerDocument {
-  schemaVersion: "2.0.0";
+  schemaVersion: "2.1.0" | "2.0.0";
   workspaceId: string;
   updatedAt: string;
   taxonomy: ProjectTaxonomyState | null;
   nodes: Record<string, DecisionGraphNode>;
   edges: DirectedDecisionEdge[];
+  nogoods?: ScopedSemanticNogood[];
   decisions?: Record<string, DecisionGraphNode>;
 }
 
-export interface LoadedProjectLedgerState {
-  masterLedger: Record<string, ATMSDecisionNode>;
-  projectTaxonomy: ProjectTaxonomyState | null;
+export const LEDGER_MAX_PRE_BASE64_BYTES = 3.75 * 1024 * 1024;
+export const LEDGER_SHARD_TRIGGER_MIN_NODES = 1200;
+export const LEDGER_SHARD_TRIGGER_MAX_NODES = 1500;
+
+const VALID_LIFECYCLE_STATUSES = new Set<DecisionLifecycleStatus>([
+  "IN",
+  "STALE",
+  "OUT",
+  "SUPERSEDED",
+]);
+
+export function isDecisionNodeActive(
+  node: Pick<DecisionGraphNode, "lifecycleStatus"> | null | undefined,
+): boolean {
+  if (!node) return false;
+  return (node.lifecycleStatus ?? "IN") === "IN";
 }
 
-export interface SyncMasterLedgerOptions {
-  pruneEvicted?: boolean;
-}
-
-function assertNonEmptyIdentifier(rawIdentifier: string, fieldName: string): string {
-  if (typeof rawIdentifier !== "string" || rawIdentifier.trim().length === 0) {
-    throw new Error(`ATMS Decision Ledger: ${fieldName} must be a non-empty string.`);
+export function isActiveStructuralEdge(
+  edge: DirectedDecisionEdge | null | undefined,
+): boolean {
+  if (!edge) return false;
+  if (edge.relation !== "DEPENDS_ON" && edge.relation !== "REFINES") {
+    return false;
   }
-  return rawIdentifier.trim();
+  if (edge.cycleGuardDowngraded === true || edge.source === "CYCLE_GUARD_DOWNGRADE") {
+    return false;
+  }
+  return true;
 }
 
 function normalizeUniqueStrings(entries: readonly string[]): string[] {
@@ -147,15 +231,15 @@ function normalizeDecisionReferences(decisionIds: readonly string[]): string[] {
 }
 
 function normalizeSectionTargets(
-  sections: ReadonlyArray<{ fileId: string; headingSlug: string }>,
-): ATMSSectionTarget[] {
+  sections: ReadonlyArray<AnchoredSectionTarget>,
+): AnchoredSectionTarget[] {
   // Cases: empty array / blank fileId or headingSlug / duplicate (fileId, headingSlug) pairs
   if (!Array.isArray(sections) || sections.length === 0) {
     return [];
   }
 
-  const seenPairs = new Set<string>();
-  const normalized: ATMSSectionTarget[] = [];
+  const seenPairs = new Map<string, number>();
+  const normalized: AnchoredSectionTarget[] = [];
 
   for (const section of sections) {
     if (!section || typeof section !== "object") continue;
@@ -164,11 +248,34 @@ function normalizeSectionTargets(
       typeof section.headingSlug === "string" ? section.headingSlug.trim() : "";
     if (fileId.length === 0 || headingSlug.length === 0) continue;
 
+    const relativePath =
+      typeof section.relativePath === "string" && section.relativePath.trim().length > 0
+        ? section.relativePath.trim()
+        : undefined;
+    const ownBodyHash =
+      typeof section.ownBodyHash === "string" && section.ownBodyHash.trim().length > 0
+        ? section.ownBodyHash.trim()
+        : undefined;
+
     // NUL delimiter prevents ambiguity when fileId or headingSlug contains '#' or ':'.
     const compositeKey = `${fileId}\u0000${headingSlug}`;
-    if (!seenPairs.has(compositeKey)) {
-      seenPairs.add(compositeKey);
-      normalized.push({ fileId, headingSlug });
+    const existingIndex = seenPairs.get(compositeKey);
+    if (existingIndex === undefined) {
+      seenPairs.set(compositeKey, normalized.length);
+      normalized.push({
+        fileId,
+        headingSlug,
+        ...(relativePath !== undefined ? { relativePath } : {}),
+        ...(ownBodyHash !== undefined ? { ownBodyHash } : {}),
+      });
+    } else {
+      const existing = normalized[existingIndex]!;
+      if (existing.relativePath === undefined && relativePath !== undefined) {
+        existing.relativePath = relativePath;
+      }
+      if (existing.ownBodyHash === undefined && ownBodyHash !== undefined) {
+        existing.ownBodyHash = ownBodyHash;
+      }
     }
   }
 
@@ -215,16 +322,58 @@ function normalizeRunnerUpKey(runnerUpOptionKey: string | null | undefined): str
   return trimmed.length > 0 ? trimmed : null;
 }
 
+function normalizeLifecycleStatus(
+  status: DecisionLifecycleStatus | undefined,
+): DecisionLifecycleStatus {
+  return status && VALID_LIFECYCLE_STATUSES.has(status) ? status : "IN";
+}
+
+function normalizeDecisionProvenance(
+  provenance: DecisionProvenance | undefined,
+): DecisionProvenance | undefined {
+  if (provenance === "SYSTEM1_DIRECT_APS") {
+    return "SYSTEM1_PRIMARY_DIRECT";
+  }
+  if (provenance === "SYSTEM2_ESCALATED_APS") {
+    return "SYSTEM1_ESCALATED_DIRECT";
+  }
+  return provenance;
+}
+
+function clonePositiveJustification(
+  justification: PositiveJustification | undefined,
+): PositiveJustification | undefined {
+  if (!justification || typeof justification !== "object") return undefined;
+  const justificationId =
+    typeof justification.justificationId === "string"
+      ? justification.justificationId.trim()
+      : "";
+  const createdAt =
+    typeof justification.createdAt === "string" ? justification.createdAt : "";
+  return {
+    justificationId,
+    inList: normalizeDecisionReferences(justification.inList ?? []),
+    evidenceRefs: normalizeUniqueStrings(justification.evidenceRefs ?? []),
+    createdAt,
+  };
+}
+
 function cloneChangeWeight(
   weight: ChangeWeightBreakdown | undefined,
 ): ChangeWeightBreakdown | undefined {
   if (!weight || typeof weight !== "object") return undefined;
   return {
     total: weight.total,
+    ...(typeof weight.baseTotal === "number" ? { baseTotal: weight.baseTotal } : {}),
+    ...(typeof weight.effectiveTotal === "number"
+      ? { effectiveTotal: weight.effectiveTotal }
+      : {}),
     structural: weight.structural,
     provenance: weight.provenance,
     topology: weight.topology,
     surface: weight.surface,
+    ...(typeof weight.grounding === "number" ? { grounding: weight.grounding } : {}),
+    ...(typeof weight.empirical === "number" ? { empirical: weight.empirical } : {}),
   };
 }
 
@@ -250,6 +399,12 @@ export function cloneATMSDecisionNode(node: ATMSDecisionNode): ATMSDecisionNode 
   const clonedTimestamp = cloneOptionalTimestamp(node.updatedAt);
   const clonedWeight = cloneChangeWeight(node.changeWeight);
   const clonedEvidenceRefs = cloneEvidenceRefs(node.evidenceRefs);
+  const clonedJustification = clonePositiveJustification(node.justification);
+  const clonedAlternativeJustifications = Array.isArray(node.alternativeJustifications)
+    ? node.alternativeJustifications
+        .map(clonePositiveJustification)
+        .filter((j): j is PositiveJustification => j !== undefined)
+    : [];
 
   return {
     decisionId: node.decisionId.trim(),
@@ -261,13 +416,25 @@ export function cloneATMSDecisionNode(node: ATMSDecisionNode): ATMSDecisionNode 
     runnerUpOptionKey: normalizeRunnerUpKey(node.runnerUpOptionKey),
     evaluatedAlternatives: cloneEvaluatedAlternatives(node.evaluatedAlternatives),
     status: node.status,
+    lifecycleStatus: normalizeLifecycleStatus(node.lifecycleStatus),
     impactTier: node.impactTier,
     isLoadBearing: Boolean(node.isLoadBearing),
     dependsOn: normalizeDecisionReferences(node.dependsOn),
     dependedBy: normalizeDecisionReferences(node.dependedBy),
     affectedSections: normalizeSectionTargets(node.affectedSections),
+    ...(clonedJustification !== undefined ? { justification: clonedJustification } : {}),
+    ...(clonedAlternativeJustifications.length > 0
+      ? { alternativeJustifications: clonedAlternativeJustifications }
+      : {}),
+    ...(node.supersededByDecisionId !== undefined
+      ? { supersededByDecisionId: node.supersededByDecisionId }
+      : {}),
     ...(clonedTimestamp !== undefined ? { updatedAt: clonedTimestamp } : {}),
     ...(node.provenance !== undefined ? { provenance: node.provenance } : {}),
+    ...(typeof node.evaluatedByModelId === "string" &&
+    node.evaluatedByModelId.trim().length > 0
+      ? { evaluatedByModelId: node.evaluatedByModelId.trim() }
+      : {}),
     ...(typeof node.couplingLevel === "number" ? { couplingLevel: node.couplingLevel } : {}),
     ...(typeof node.rollbackCost === "number" ? { rollbackCost: node.rollbackCost } : {}),
     ...(typeof node.dominanceMargin === "number" ? { dominanceMargin: node.dominanceMargin } : {}),
@@ -275,11 +442,17 @@ export function cloneATMSDecisionNode(node: ATMSDecisionNode): ATMSDecisionNode 
       ? { evidenceGrounding: node.evidenceGrounding }
       : {}),
     ...(clonedWeight !== undefined ? { changeWeight: clonedWeight } : {}),
+    ...(typeof node.confirmationCount === "number"
+      ? { confirmationCount: node.confirmationCount }
+      : {}),
+    ...(typeof node.semanticDrift === "boolean"
+      ? { semanticDrift: node.semanticDrift }
+      : {}),
+    ...(typeof node.driftResolvedAt === "string"
+      ? { driftResolvedAt: node.driftResolvedAt }
+      : {}),
     ...(clonedEvidenceRefs !== undefined ? { evidenceRefs: clonedEvidenceRefs } : {}),
     ...(typeof node.createdAt === "string" ? { createdAt: node.createdAt } : {}),
-    ...(node.supersededByDecisionId !== undefined
-      ? { supersededByDecisionId: node.supersededByDecisionId }
-      : {}),
   };
 }
 
@@ -322,53 +495,8 @@ export function cloneMasterLedger(
   return clonedLedger;
 }
 
-/**
- * Pure in-memory adapter stub for loading the project decision ledger.
- * Validates `(projectId, userId)` identifiers and returns an empty ledger state.
- */
-export async function loadProjectDecisionLedger(
-  projectId: string,
-  userId: string,
-): Promise<LoadedProjectLedgerState> {
-  assertNonEmptyIdentifier(projectId, "projectId");
-  assertNonEmptyIdentifier(userId, "userId");
-
-  return {
-    masterLedger: {},
-    projectTaxonomy: null,
-  };
-}
-
-/**
- * Pure in-memory adapter stub for synchronizing `masterLedger` and optional
- * `projectTaxonomy` state. Validates `(projectId, userId)` and `masterLedger`,
- * and normalizes nodes via `cloneMasterLedger`.
- *
- * Parameter-count exception (`clean-code-guard` Rule 3): Retains the 5-parameter
- * signature mandated by the Phase 8 / Phase 9 `ELIXENT-ARCH-02` public contract
- * (`ledgerCommitNode`). Revisit if internal callers migrate to a unified options DTO.
- */
-export async function syncMasterLedgerToProjectStore(
-  projectId: string,
-  userId: string,
-  masterLedger: Record<string, ATMSDecisionNode>,
-  projectTaxonomy?: ProjectTaxonomyState | null,
-  options?: SyncMasterLedgerOptions,
-): Promise<void> {
-  assertNonEmptyIdentifier(projectId, "projectId");
-  assertNonEmptyIdentifier(userId, "userId");
-  if (!masterLedger || typeof masterLedger !== "object" || Array.isArray(masterLedger)) {
-    throw new Error("ATMS Decision Ledger: masterLedger must be a valid record object.");
-  }
-
-  void projectTaxonomy;
-  void options;
-  cloneMasterLedger(masterLedger);
-}
-
-
 // ============================================================================
-// DecisionLedgerDocument v2.0 Integrity, Provider Bridge & Graph Queries
+// DecisionLedgerDocument v2.1 Integrity, Provider Bridge & Graph Queries
 // ============================================================================
 
 function cloneDirectedEdge(edge: DirectedDecisionEdge): DirectedDecisionEdge {
@@ -377,10 +505,85 @@ function cloneDirectedEdge(edge: DirectedDecisionEdge): DirectedDecisionEdge {
     sourceDecisionId: edge.sourceDecisionId.trim(),
     targetDecisionId: edge.targetDecisionId.trim(),
     relation: edge.relation,
+    ...(edge.edgeStrength !== undefined ? { edgeStrength: edge.edgeStrength } : {}),
     ...(typeof edge.confidence === "number" ? { confidence: edge.confidence } : {}),
     ...(typeof edge.justification === "string" ? { justification: edge.justification } : {}),
+    ...(edge.source !== undefined ? { source: edge.source } : {}),
+    ...(typeof edge.cycleGuardDowngraded === "boolean"
+      ? { cycleGuardDowngraded: edge.cycleGuardDowngraded }
+      : {}),
     ...(typeof edge.createdAt === "string" ? { createdAt: edge.createdAt } : {}),
   };
+}
+
+function normalizeNogoods(
+  nogoods: readonly ScopedSemanticNogood[] | undefined,
+): ScopedSemanticNogood[] {
+  if (!Array.isArray(nogoods) || nogoods.length === 0) {
+    return [];
+  }
+
+  const normalized: ScopedSemanticNogood[] = [];
+  const seenIds = new Set<string>();
+
+  for (const nogood of nogoods) {
+    if (!nogood || typeof nogood !== "object") continue;
+    const nogoodId = typeof nogood.nogoodId === "string" ? nogood.nogoodId.trim() : "";
+    if (!nogoodId || seenIds.has(nogoodId)) continue;
+
+    const participantsRaw = Array.isArray(nogood.conflictingAssignments)
+      ? nogood.conflictingAssignments
+      : [];
+    const participants: NogoodParticipant[] = [];
+    const distinctDecisionIds = new Set<string>();
+    for (const participant of participantsRaw) {
+      if (!participant || typeof participant !== "object") continue;
+      const decisionId =
+        typeof participant.decisionId === "string" ? participant.decisionId.trim() : "";
+      const optionKey =
+        typeof participant.optionKey === "string" ? participant.optionKey.trim() : "";
+      if (!decisionId || !optionKey || isSystemReservedDecisionId(decisionId)) continue;
+      if (distinctDecisionIds.has(decisionId)) continue;
+      distinctDecisionIds.add(decisionId);
+      participants.push({ decisionId, optionKey });
+    }
+
+    if (participants.length < 2 || participants.length > 3) continue;
+    if (
+      nogood.source === "VERIFIED_RELATIONAL_CONFLICT" &&
+      (typeof nogood.confidence !== "number" || nogood.confidence < 0.9)
+    ) {
+      continue;
+    }
+    if (
+      nogood.status === "RESOLVED_BY_BRIDGE" &&
+      (typeof nogood.resolvedByDecisionId !== "string" ||
+        nogood.resolvedByDecisionId.trim().length === 0)
+    ) {
+      continue;
+    }
+
+    seenIds.add(nogoodId);
+    normalized.push({
+      nogoodId,
+      conflictingAssignments: participants,
+      conflictPrinciple:
+        typeof nogood.conflictPrinciple === "string" ? nogood.conflictPrinciple : "",
+      conceptTags: normalizeUniqueStrings(nogood.conceptTags ?? []),
+      status: nogood.status,
+      ...(typeof nogood.resolvedByDecisionId === "string" &&
+      nogood.resolvedByDecisionId.trim().length > 0
+        ? { resolvedByDecisionId: nogood.resolvedByDecisionId.trim() }
+        : {}),
+      source: nogood.source,
+      confidence: typeof nogood.confidence === "number" ? nogood.confidence : 1,
+      rationale: typeof nogood.rationale === "string" ? nogood.rationale : "",
+      createdAt: typeof nogood.createdAt === "string" ? nogood.createdAt : "",
+      ...(typeof nogood.updatedAt === "string" ? { updatedAt: nogood.updatedAt } : {}),
+    });
+  }
+
+  return normalized;
 }
 
 function buildEdgeKey(sourceId: string, targetId: string, relation: DecisionEdgeRelation): string {
@@ -423,7 +626,7 @@ export function assertAcyclicDecisionGraph(
   }
 
   for (const edge of edges) {
-    if (!edge) continue;
+    if (!edge || !isActiveStructuralEdge(edge)) continue;
     addNeighbor(edge.sourceDecisionId.trim(), edge.targetDecisionId.trim());
   }
 
@@ -462,8 +665,9 @@ export function assertAcyclicDecisionGraph(
 }
 
 /**
- * Synchronizes `nodes`, `edges`, `dependsOn`, and `dependedBy`, excludes system-reserved
- * sentinels, asserts acyclicity, and keeps `decisions` mirrored to `nodes`.
+ * Synchronizes `nodes`, `edges`, `dependsOn`, `dependedBy`, and `justification.inList`,
+ * excludes system-reserved sentinels, asserts acyclicity over active structural edges,
+ * defaults `nogoods` to `[]`, and emits canonical `v2.1.0` without `decisions` mirror.
  */
 export function normalizeLedgerGraphIntegrity(
   doc: DecisionLedgerDocument,
@@ -520,10 +724,6 @@ export function normalizeLedgerGraphIntegrity(
 
     for (const childId of node.dependedBy) {
       if (childId === node.decisionId) continue;
-      const childNode = normalizedNodes[childId];
-      if (childNode && !childNode.dependsOn.includes(node.decisionId)) {
-        childNode.dependsOn.push(node.decisionId);
-      }
       const hasExplicitEdge =
         edgeMap.has(buildEdgeKey(childId, node.decisionId, "DEPENDS_ON")) ||
         edgeMap.has(buildEdgeKey(childId, node.decisionId, "REFINES")) ||
@@ -542,8 +742,14 @@ export function normalizeLedgerGraphIntegrity(
 
   const normalizedEdges = Array.from(edgeMap.values());
 
-  // Re-derive dependsOn / dependedBy consistently from edges + existing dependsOn
+  // Re-derive dependsOn / dependedBy strictly from active structural edges
+  for (const node of Object.values(normalizedNodes)) {
+    node.dependsOn = [];
+    node.dependedBy = [];
+  }
+
   for (const edge of normalizedEdges) {
+    if (!isActiveStructuralEdge(edge)) continue;
     const sourceNode = normalizedNodes[edge.sourceDecisionId];
     if (sourceNode && !sourceNode.dependsOn.includes(edge.targetDecisionId)) {
       sourceNode.dependsOn.push(edge.targetDecisionId);
@@ -561,25 +767,77 @@ export function normalizeLedgerGraphIntegrity(
     node.dependedBy = normalizeDecisionReferences(node.dependedBy).filter(
       (id) => id !== node.decisionId,
     );
+
+    if (node.justification) {
+      const activeDeps = new Set(node.dependsOn);
+      node.justification = {
+        ...node.justification,
+        inList: normalizeDecisionReferences(node.justification.inList).filter((id) =>
+          activeDeps.has(id),
+        ),
+      };
+    }
   }
 
   assertAcyclicDecisionGraph(normalizedNodes, normalizedEdges);
 
   return {
-    schemaVersion: "2.0.0",
+    schemaVersion: "2.1.0",
     workspaceId: doc.workspaceId,
     updatedAt: doc.updatedAt || new Date().toISOString(),
     taxonomy: doc.taxonomy ?? null,
     nodes: normalizedNodes,
     edges: normalizedEdges,
-    decisions: normalizedNodes,
+    nogoods: normalizeNogoods(doc.nogoods),
   };
 }
 
+function hydrateLegacyNodeToV21(
+  rawNode: DecisionGraphNode,
+  fallbackTimestamp: string,
+): DecisionGraphNode {
+  const normalizedProvenance = normalizeDecisionProvenance(rawNode.provenance);
+  const legacyEvidenceRefs = Array.isArray(rawNode.evidenceRefs)
+    ? normalizeUniqueStrings(
+        rawNode.evidenceRefs
+          .filter((ref) => ref && typeof ref.fileId === "string" && typeof ref.headingSlug === "string")
+          .map((ref) => `${ref.fileId.trim()}#${ref.headingSlug.trim()}`),
+      )
+    : [];
+
+  let justification = rawNode.justification;
+  if (legacyEvidenceRefs.length > 0) {
+    if (justification) {
+      justification = {
+        ...justification,
+        evidenceRefs: normalizeUniqueStrings([
+          ...justification.evidenceRefs,
+          ...legacyEvidenceRefs,
+        ]),
+      };
+    } else {
+      justification = {
+        justificationId: `just_${rawNode.decisionId}`,
+        inList: normalizeDecisionReferences(rawNode.dependsOn ?? []),
+        evidenceRefs: legacyEvidenceRefs,
+        createdAt: rawNode.createdAt ?? fallbackTimestamp,
+      };
+    }
+  }
+
+  const hydrated: DecisionGraphNode = {
+    ...rawNode,
+    lifecycleStatus: normalizeLifecycleStatus(rawNode.lifecycleStatus),
+    ...(normalizedProvenance !== undefined ? { provenance: normalizedProvenance } : {}),
+    ...(justification !== undefined ? { justification } : {}),
+  };
+  delete hydrated.evidenceRefs;
+  return hydrated;
+}
+
 /**
- * Normalizes either a v2.0 `DecisionLedgerDocument` (`nodes`, `edges`) or a legacy
- * Phase 2 `IWorkspaceProvider` ledger (`decisions: Record<string, unknown>`) into
- * a validated v2.0 `DecisionLedgerDocument`.
+ * Normalizes a `v2.0.0` (including legacy `decisions` map) or `v2.1.0` ledger payload
+ * into a validated `v2.1.0` `DecisionLedgerDocument`.
  */
 export function normalizeProviderLedgerToV2(
   raw: unknown,
@@ -601,6 +859,10 @@ export function normalizeProviderLedgerToV2(
     ? (record.edges as DirectedDecisionEdge[])
     : [];
 
+  const rawNogoods = Array.isArray(record.nogoods)
+    ? (record.nogoods as ScopedSemanticNogood[])
+    : [];
+
   const rawTaxonomy =
     record.taxonomy && typeof record.taxonomy === "object" && !Array.isArray(record.taxonomy)
       ? (record.taxonomy as ProjectTaxonomyState)
@@ -616,19 +878,81 @@ export function normalizeProviderLedgerToV2(
       ? record.workspaceId.trim()
       : workspaceId;
 
+  const hydratedNodes: Record<string, DecisionGraphNode> = {};
+  for (const [key, value] of Object.entries(
+    rawNodesCandidate as Record<string, DecisionGraphNode>,
+  )) {
+    if (!value || typeof value !== "object") continue;
+    hydratedNodes[key] = hydrateLegacyNodeToV21(value, updatedAt);
+  }
+
   return normalizeLedgerGraphIntegrity({
-    schemaVersion: "2.0.0",
+    schemaVersion: "2.1.0",
     workspaceId: resolvedWorkspaceId,
     updatedAt,
     taxonomy: rawTaxonomy,
-    nodes: rawNodesCandidate as Record<string, DecisionGraphNode>,
+    nodes: hydratedNodes,
     edges: rawEdges,
+    nogoods: rawNogoods,
   });
 }
 
 /**
- * Serializes a v2.0 `DecisionLedgerDocument` for `IWorkspaceProvider.writeDecisionLedger`,
- * guaranteeing `decisions` is populated and synchronized with `nodes`.
+ * Compacts `SUPERSEDED` nodes to minimal audit stubs (retaining only the winning
+ * `evaluatedAlternatives` entry matching `selectedOptionKey` while preserving
+ * `decisionId`, `topicSlug`, `questionPrompt`, `conceptTags`, `selectionRationale`,
+ * `lifecycleStatus`, and `supersededByDecisionId`).
+ */
+export function compactSupersededNodes(
+  doc: DecisionLedgerDocument,
+): DecisionLedgerDocument {
+  const normalized = normalizeLedgerGraphIntegrity(doc);
+  const compactedNodes: Record<string, DecisionGraphNode> = {};
+
+  for (const [nodeId, node] of Object.entries(normalized.nodes)) {
+    if (node.lifecycleStatus !== "SUPERSEDED") {
+      compactedNodes[nodeId] = node;
+      continue;
+    }
+
+    const winningAlternative = node.evaluatedAlternatives.find(
+      (alt) => alt.optionKey === node.selectedOptionKey,
+    );
+
+    compactedNodes[nodeId] = {
+      decisionId: node.decisionId,
+      topicSlug: node.topicSlug,
+      questionPrompt: node.questionPrompt,
+      conceptTags: [...node.conceptTags],
+      selectedOptionKey: node.selectedOptionKey,
+      selectionRationale: node.selectionRationale,
+      runnerUpOptionKey: null,
+      evaluatedAlternatives: winningAlternative ? [winningAlternative] : [],
+      status: node.status,
+      lifecycleStatus: "SUPERSEDED",
+      impactTier: node.impactTier,
+      isLoadBearing: node.isLoadBearing,
+      dependsOn: [...node.dependsOn],
+      dependedBy: [...node.dependedBy],
+      affectedSections: [...node.affectedSections],
+      ...(node.supersededByDecisionId !== undefined
+        ? { supersededByDecisionId: node.supersededByDecisionId }
+        : {}),
+      ...(node.provenance !== undefined ? { provenance: node.provenance } : {}),
+      ...(node.createdAt !== undefined ? { createdAt: node.createdAt } : {}),
+      ...(node.updatedAt !== undefined ? { updatedAt: node.updatedAt } : {}),
+    };
+  }
+
+  return {
+    ...normalized,
+    nodes: compactedNodes,
+  };
+}
+
+/**
+ * Thin compatibility bridge for `IWorkspaceProvider.writeDecisionLedger` until Gate 4/5,
+ * populating `decisions` alongside `nodes`.
  */
 export function toProviderLedgerDocument(
   doc: DecisionLedgerDocument,
@@ -646,8 +970,14 @@ export function toProviderLedgerDocument(
 
 export function searchDecisionLedger(
   doc: DecisionLedgerDocument,
-  params: { query?: string; conceptTags?: string[]; fileId?: string },
+  params: {
+    query?: string;
+    conceptTags?: string[];
+    fileId?: string;
+    includeInactive?: boolean;
+  },
 ): DecisionGraphNode[] {
+  const includeInactive = params.includeInactive === true;
   const queryLower =
     typeof params.query === "string" ? params.query.trim().toLowerCase() : "";
   const filterTags = new Set(
@@ -662,6 +992,7 @@ export function searchDecisionLedger(
 
   for (const node of Object.values(doc.nodes ?? {})) {
     if (!node || isSystemReservedDecisionId(node.decisionId)) continue;
+    if (!includeInactive && !isDecisionNodeActive(node)) continue;
 
     if (filterFileId.length > 0) {
       const touchesFile = (node.affectedSections ?? []).some(
@@ -704,23 +1035,66 @@ export function searchDecisionLedger(
 
 export function getDecisionNodeDetails(
   doc: DecisionLedgerDocument,
-  params: { decisionId: string },
+  params: { decisionId: string; includeInactive?: boolean },
 ): { node: DecisionGraphNode | null; incidentEdges: DirectedDecisionEdge[] } {
+  const includeInactive = params.includeInactive === true;
   const targetId = params.decisionId.trim();
   if (!targetId || isSystemReservedDecisionId(targetId)) {
     return { node: null, incidentEdges: [] };
   }
 
   const rawNode = doc.nodes?.[targetId];
-  const node = rawNode ? cloneATMSDecisionNode(rawNode) : null;
+  if (!rawNode || (!includeInactive && !isDecisionNodeActive(rawNode))) {
+    return { node: null, incidentEdges: [] };
+  }
+
+  const node = cloneATMSDecisionNode(rawNode);
   const incidentEdges = (doc.edges ?? [])
-    .filter(
-      (edge) =>
-        edge.sourceDecisionId === targetId || edge.targetDecisionId === targetId,
-    )
+    .filter((edge) => {
+      if (edge.sourceDecisionId !== targetId && edge.targetDecisionId !== targetId) {
+        return false;
+      }
+      if (!includeInactive) {
+        if (!isActiveStructuralEdge(edge)) {
+          return false;
+        }
+        const otherId =
+          edge.sourceDecisionId === targetId
+            ? edge.targetDecisionId
+            : edge.sourceDecisionId;
+        const otherNode = doc.nodes?.[otherId];
+        if (!otherNode || !isDecisionNodeActive(otherNode)) {
+          return false;
+        }
+      }
+      return true;
+    })
     .map(cloneDirectedEdge);
 
   return { node, incidentEdges };
+}
+
+function resolveTraversalEdge(
+  edges: ReadonlyArray<DirectedDecisionEdge>,
+  sourceId: string,
+  targetId: string,
+  includeInactive: boolean,
+): DirectedDecisionEdge | null {
+  const matchingEdges = edges.filter(
+    (e) => e.sourceDecisionId === sourceId && e.targetDecisionId === targetId,
+  );
+  if (matchingEdges.length === 0) {
+    return {
+      edgeId: `${sourceId}->${targetId}:DEPENDS_ON`,
+      sourceDecisionId: sourceId,
+      targetDecisionId: targetId,
+      relation: "DEPENDS_ON",
+    };
+  }
+  const candidate = includeInactive
+    ? matchingEdges[0]
+    : matchingEdges.find(isActiveStructuralEdge);
+  return candidate ? cloneDirectedEdge(candidate) : null;
 }
 
 export function traverseDecisionDependencies(
@@ -729,6 +1103,7 @@ export function traverseDecisionDependencies(
     decisionId: string;
     direction: "upstream" | "downstream" | "both";
     maxDepth: 1 | 2 | "all";
+    includeInactive?: boolean;
   },
 ): {
   rootDecisionId: string;
@@ -736,11 +1111,18 @@ export function traverseDecisionDependencies(
   traversedEdges: DirectedDecisionEdge[];
   topologicalOrder: string[];
 } {
+  const includeInactive = params.includeInactive === true;
   const rootId = params.decisionId.trim();
   const maxDepthNumeric = params.maxDepth === "all" ? Infinity : params.maxDepth;
   const nodesMap = doc.nodes ?? {};
+  const rootNode = nodesMap[rootId];
 
-  if (!rootId || isSystemReservedDecisionId(rootId) || !nodesMap[rootId]) {
+  if (
+    !rootId ||
+    isSystemReservedDecisionId(rootId) ||
+    !rootNode ||
+    (!includeInactive && !isDecisionNodeActive(rootNode))
+  ) {
     return {
       rootDecisionId: rootId,
       visitedNodes: [],
@@ -749,6 +1131,7 @@ export function traverseDecisionDependencies(
     };
   }
 
+  const allEdges = doc.edges ?? [];
   const visitedIds = new Set<string>([rootId]);
   const queue: Array<{ id: string; depth: number }> = [{ id: rootId, depth: 0 }];
   const traversedEdgeMap = new Map<string, DirectedDecisionEdge>();
@@ -763,23 +1146,19 @@ export function traverseDecisionDependencies(
     if (params.direction === "upstream" || params.direction === "both") {
       for (const parentId of currentNode.dependsOn ?? []) {
         if (!parentId || isSystemReservedDecisionId(parentId)) continue;
-        const matchingEdge = (doc.edges ?? []).find(
-          (e) => e.sourceDecisionId === id && e.targetDecisionId === parentId,
-        );
-        const edge: DirectedDecisionEdge = matchingEdge
-          ? cloneDirectedEdge(matchingEdge)
-          : {
-              edgeId: `${id}->${parentId}:DEPENDS_ON`,
-              sourceDecisionId: id,
-              targetDecisionId: parentId,
-              relation: "DEPENDS_ON",
-            };
+        const parentNode = nodesMap[parentId];
+        if (!includeInactive && (!parentNode || !isDecisionNodeActive(parentNode))) {
+          continue;
+        }
+        const edge = resolveTraversalEdge(allEdges, id, parentId, includeInactive);
+        if (!edge) continue;
+
         traversedEdgeMap.set(
           buildEdgeKey(edge.sourceDecisionId, edge.targetDecisionId, edge.relation),
           edge,
         );
 
-        if (nodesMap[parentId] && !visitedIds.has(parentId)) {
+        if (parentNode && !visitedIds.has(parentId)) {
           visitedIds.add(parentId);
           queue.push({ id: parentId, depth: depth + 1 });
         }
@@ -789,23 +1168,19 @@ export function traverseDecisionDependencies(
     if (params.direction === "downstream" || params.direction === "both") {
       for (const childId of currentNode.dependedBy ?? []) {
         if (!childId || isSystemReservedDecisionId(childId)) continue;
-        const matchingEdge = (doc.edges ?? []).find(
-          (e) => e.sourceDecisionId === childId && e.targetDecisionId === id,
-        );
-        const edge: DirectedDecisionEdge = matchingEdge
-          ? cloneDirectedEdge(matchingEdge)
-          : {
-              edgeId: `${childId}->${id}:DEPENDS_ON`,
-              sourceDecisionId: childId,
-              targetDecisionId: id,
-              relation: "DEPENDS_ON",
-            };
+        const childNode = nodesMap[childId];
+        if (!includeInactive && (!childNode || !isDecisionNodeActive(childNode))) {
+          continue;
+        }
+        const edge = resolveTraversalEdge(allEdges, childId, id, includeInactive);
+        if (!edge) continue;
+
         traversedEdgeMap.set(
           buildEdgeKey(edge.sourceDecisionId, edge.targetDecisionId, edge.relation),
           edge,
         );
 
-        if (nodesMap[childId] && !visitedIds.has(childId)) {
+        if (childNode && !visitedIds.has(childId)) {
           visitedIds.add(childId);
           queue.push({ id: childId, depth: depth + 1 });
         }
@@ -863,12 +1238,13 @@ export function traverseDecisionDependencies(
 
 export function getSectionGoverningDecisions(
   doc: DecisionLedgerDocument,
-  params: { fileId: string; headingSlug?: string },
+  params: { fileId: string; headingSlug?: string; includeInactive?: boolean },
 ): {
   directNodes: DecisionGraphNode[];
   loadBearingAncestors: DecisionGraphNode[];
   allGoverningNodes: DecisionGraphNode[];
 } {
+  const includeInactive = params.includeInactive === true;
   const targetFileId = params.fileId.trim();
   const targetHeadingSlug =
     typeof params.headingSlug === "string" ? params.headingSlug.trim() : "";
@@ -879,6 +1255,8 @@ export function getSectionGoverningDecisions(
 
   for (const node of Object.values(nodesMap)) {
     if (!node || isSystemReservedDecisionId(node.decisionId)) continue;
+    if (!includeInactive && !isDecisionNodeActive(node)) continue;
+
     const matchesSection = (node.affectedSections ?? []).some((section) => {
       if (section.fileId !== targetFileId) return false;
       if (targetHeadingSlug.length > 0) {
@@ -907,9 +1285,12 @@ export function getSectionGoverningDecisions(
       if (!parentId || isSystemReservedDecisionId(parentId) || visited.has(parentId)) {
         continue;
       }
+      const parentNode = nodesMap[parentId];
+      if (!includeInactive && (!parentNode || !isDecisionNodeActive(parentNode))) {
+        continue;
+      }
       visited.add(parentId);
       queue.push(parentId);
-      const parentNode = nodesMap[parentId];
       if (parentNode && parentNode.isLoadBearing) {
         loadBearingAncestors.push(cloneATMSDecisionNode(parentNode));
       }

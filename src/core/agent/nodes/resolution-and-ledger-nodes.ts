@@ -68,6 +68,7 @@ export interface ScoredDecisionCandidate {
     readonly fileId: string;
     readonly headingSlug: string;
   }>;
+  readonly reopenedFromDecisionId?: string;
   readonly reason?: string;
 }
 
@@ -244,6 +245,7 @@ export const ledgerCommitNode: AgentGraphNodeFn = async (
         : null,
       evaluatedAlternatives,
       status,
+      lifecycleStatus: "IN",
       impactTier,
       isLoadBearing,
       dependsOn,
