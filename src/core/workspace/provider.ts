@@ -9,10 +9,12 @@
  * contract surface for caller agents and stream route handlers.
  */
 
+import type { DecisionLedgerDocument } from "@/core/agent/atms/dag";
 import type { HeadingNode } from "@/core/ast/heading-slicer";
 import type { LexicalMatchResult } from "@/core/workspace/lexical-bm25";
 import type { SectionMergeOutcome } from "@/lib/sync/diff3";
 
+export type { DecisionLedgerDocument } from "@/core/agent/atms/dag";
 export type { HeadingNode } from "@/core/ast/heading-slicer";
 export type { LexicalMatchResult } from "@/core/workspace/lexical-bm25";
 export type { SectionMergeOutcome } from "@/lib/sync/diff3";
@@ -35,14 +37,13 @@ export interface WorkspaceTreeEntry {
 }
 
 /**
- * Canonical workspace decision ledger JSON structure (v2.0).
+ * Authoritative decision ledger read result pairing the normalized document with
+ * database OCC concurrency tokens (`version`, `etag`).
  */
-export interface DecisionLedgerDocument {
-  schemaVersion: string;
-  workspaceId: string;
-  updatedAt: string;
-  decisions: Record<string, unknown>;
-  [key: string]: unknown;
+export interface DecisionLedgerReadResult {
+  readonly document: DecisionLedgerDocument;
+  readonly version: number; // 0 when decisions.ledger.json has not yet been persisted
+  readonly etag: string;    // "" when decisions.ledger.json has not yet been persisted
 }
 
 /**
@@ -58,7 +59,14 @@ export interface SectionReadResult {
   breadcrumb: string;
   contentOrVaultRef: string;
   isVaultRef: boolean;
+  /** 64-char lowercase hex full-subtree SHA-256 sourced from `HeadingNode.contentHash` (supports Diff3 3-way section merging). */
   readonly sectionHash: string;
+  /**
+   * 32-char (128-bit) lowercase hex SHA-256 prefix over the heading's normalized
+   * direct-body lines stopping before the first subsequent heading of any level.
+   * Sourced from `HeadingNode.ownBodyHash`.
+   */
+  readonly ownBodyHash: string;
   readonly fileEtag: string;
   readonly fileVersion: number;
 }
@@ -179,9 +187,10 @@ export interface IWorkspaceProvider {
   }): Promise<{ fileId: string; deletedAt: string }>;
 
   /**
-   * Reads the workspace's canonical decisions.ledger.json document (initializing v2.0 if absent).
+   * Reads the workspace's canonical decisions.ledger.json document alongside its
+   * OCC concurrency tokens (`version`, `etag`), initializing an empty ledger if absent.
    */
-  readDecisionLedger(): Promise<DecisionLedgerDocument>;
+  readDecisionLedger(): Promise<DecisionLedgerReadResult>;
 
   /**
    * Atomically writes the updated decisions.ledger.json document with optional OCC checks.

@@ -190,12 +190,19 @@ const VAULT_REF_SEARCH_REGEX = /vault_ref:\/\/([^\s#"'`<>(){}[\]\\]+)#([^\s#"'`<
  * 3. Integrity: if a pointer is missing or points to zeroed-out memory, throws
  *    `EphemeralVaultResolutionError`.
  * 4. Purity: does not mutate external state or stored graph structures.
+ * 5. Optional truncation: when `options?.maxChars` is a positive finite number, each
+ *    dereferenced plaintext is truncated to `options.maxChars` characters while
+ *    preserving surrounding text and trailing punctuation.
  *
  * @param text - Input string potentially containing one or more vault reference pointers.
+ * @param options - Optional resolution settings (e.g. `maxChars` for LLM prompt budgets).
  * @returns Substituted string with all pointers dereferenced into plaintext.
  * @throws {EphemeralVaultResolutionError} When resolving an invalid, missing, or zeroed pointer.
  */
-export function resolveVaultRefJustInTime(text: string): string {
+export function resolveVaultRefJustInTime(
+  text: string,
+  options?: { maxChars?: number }
+): string {
   if (!text || typeof text !== "string" || !text.includes(VAULT_REF_PREFIX)) {
     return text;
   }
@@ -206,6 +213,13 @@ export function resolveVaultRefJustInTime(text: string): string {
       "Cannot resolve vault reference outside an active ephemeral vault scope"
     );
   }
+
+  const maxChars =
+    typeof options?.maxChars === "number" &&
+    Number.isFinite(options.maxChars) &&
+    options.maxChars > 0
+      ? Math.floor(options.maxChars)
+      : undefined;
 
   return text.replace(VAULT_REF_SEARCH_REGEX, (match) => {
     let pointer = match;
@@ -244,7 +258,11 @@ export function resolveVaultRefJustInTime(text: string): string {
     }
 
     const decoded = Buffer.from(buffer).toString("utf-8");
-    return decoded + trailing;
+    const resolved =
+      maxChars !== undefined && decoded.length > maxChars
+        ? decoded.slice(0, maxChars)
+        : decoded;
+    return resolved + trailing;
   });
 }
 
@@ -321,4 +339,67 @@ export function getActiveEphemeralVaultPlaintexts(): string[] {
 export function hasActiveVaultPlaintextInMemory(): boolean {
   const map = storage.getStore();
   return Boolean(map && map.size > 0);
+}
+
+const REDACTED_VAULT_CONTEXT = "[REDACTED_VAULT_CONTEXT]";
+
+/**
+ * Redacts any active ephemeral vault plaintext substrings (`>= 4` chars) from
+ * a state-persisted narrative or constraint string before it enters `AgentGraphState`
+ * or `decisions.ledger.json`.
+ *
+ * Matches the exact raw, trimmed, and JSON-escaped (`>= 4` chars, non-`vault_ref://`)
+ * needle semantics enforced by `assertNoVaultPlaintextLeak` in `checkpoint-serializer.ts`,
+ * sorting needles by descending character length so longer secrets are redacted before
+ * substrings.
+ *
+ * @param input - Input string to sanitize.
+ * @returns Sanitized string with active vault plaintexts replaced by `"[REDACTED_VAULT_CONTEXT]"`.
+ */
+export function redactVaultPlaintextsForState(input: string): string {
+  if (!input || typeof input !== "string") {
+    return input;
+  }
+
+  const plaintexts = getActiveEphemeralVaultPlaintexts();
+  if (plaintexts.length === 0) {
+    return input;
+  }
+
+  const needles = new Set<string>();
+  const addCandidateWithEscaped = (candidate: string): void => {
+    if (candidate.length < 4 || candidate.startsWith(VAULT_REF_PREFIX)) {
+      return;
+    }
+    needles.add(candidate);
+    const escaped = JSON.stringify(candidate).slice(1, -1);
+    if (escaped.length >= 4 && !escaped.startsWith(VAULT_REF_PREFIX)) {
+      needles.add(escaped);
+    }
+  };
+
+  for (const rawText of plaintexts) {
+    if (!rawText || typeof rawText !== "string" || rawText.startsWith(VAULT_REF_PREFIX)) {
+      continue;
+    }
+    addCandidateWithEscaped(rawText);
+    const trimmed = rawText.trim();
+    if (trimmed !== rawText) {
+      addCandidateWithEscaped(trimmed);
+    }
+  }
+
+  if (needles.size === 0) {
+    return input;
+  }
+
+  const sortedNeedles = Array.from(needles).sort((a, b) => b.length - a.length);
+  let result = input;
+  for (const needle of sortedNeedles) {
+    if (result.includes(needle)) {
+      result = result.split(needle).join(REDACTED_VAULT_CONTEXT);
+    }
+  }
+
+  return result;
 }

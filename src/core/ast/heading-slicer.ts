@@ -9,6 +9,8 @@
  * `node:crypto` imports, pure bitwise FIPS 180-4 SHA-256 implementation.
  */
 
+export const OWN_BODY_HASH_HEX_LENGTH = 32;
+
 export interface HeadingNode {
   headingSlug: string;
   title: string;
@@ -18,7 +20,8 @@ export interface HeadingNode {
   endLine: number;     // 1-based inclusive
   startOffset: number; // 0-based UTF-16 offset in original content
   endOffset: number;   // 0-based UTF-16 offset in original content (excluding separator newline before next heading)
-  contentHash: string; // 64-char lowercase hex SHA-256 of normalized section content
+  contentHash: string; // 64-char lowercase hex SHA-256 of normalized section content (retained intact for Diff3)
+  readonly ownBodyHash: string; // 32-char (128-bit) lowercase hex SHA-256 prefix of normalized direct-body-only content
 }
 
 export interface ExtractedSection {
@@ -420,6 +423,25 @@ export function parseMarkdownHeadingTree(content: string): HeadingNode[] {
     const sectionContent = content.slice(startOffset, endOffset);
     const contentHash = computeSectionHash(sectionContent);
 
+    const bodyStartLineIndex = current.lineIndex + 1;
+    const nextAnyHeading = k + 1 < rawHeadings.length ? rawHeadings[k + 1] : null;
+    const bodyEndLineIndex = nextAnyHeading
+      ? nextAnyHeading.lineIndex - 1
+      : lines.length - 1;
+
+    let ownBodyContent = '';
+    if (bodyStartLineIndex <= bodyEndLineIndex && bodyStartLineIndex < lines.length) {
+      ownBodyContent = content.slice(
+        lines[bodyStartLineIndex].startOffset,
+        lines[bodyEndLineIndex].endOffset
+      );
+    }
+
+    const ownBodyHash = computeSectionHash(ownBodyContent).slice(
+      0,
+      OWN_BODY_HASH_HEX_LENGTH
+    );
+
     headingNodes.push({
       headingSlug: current.slug,
       title: current.title,
@@ -430,6 +452,7 @@ export function parseMarkdownHeadingTree(content: string): HeadingNode[] {
       startOffset,
       endOffset,
       contentHash,
+      ownBodyHash,
     });
   }
 

@@ -6,11 +6,12 @@
  * client-side ephemeral plaintext reconciliation, and Diff3 section merges.
  */
 
-import { createHash, randomUUID } from "node:crypto";
+import { randomUUID } from "node:crypto";
 import { and, eq, inArray, isNull } from "drizzle-orm";
 import { db as defaultDb, schema } from "@/server/db";
 import { deriveDefaultWorkspaceId } from "@/server/db/schema/files";
 import { generateETagSync } from "@/lib/sync/etag-generator.server";
+import { normalizeProviderLedgerToV2 } from "@/core/agent/atms/dag";
 import {
   parseMarkdownHeadingTree,
   extractSectionBySlug,
@@ -31,6 +32,7 @@ import {
   type SectionReadResult,
   type WorkspaceTreeEntry,
   type DecisionLedgerDocument,
+  type DecisionLedgerReadResult,
   VaultAIAccessDeniedError,
   WorkspaceFileAccessDeniedError,
   WorkspaceSectionNotFoundError,
@@ -143,18 +145,7 @@ export class CloudPostgresWorkspaceProvider implements IWorkspaceProvider {
       Boolean(r.isEncrypted)
     );
     if (hasEncrypted) {
-      const query = this.db
-        .select()
-        .from(schema.userVaultProfiles)
-        .where(eq(schema.userVaultProfiles.userId, this.userId));
-
-      const queryRes = typeof query?.limit === "function" ? await query.limit(1) : await query;
-      const profiles = Array.isArray(queryRes) ? queryRes : [];
-      const profile = profiles[0];
-
-      if (!profile || profile.allowAIOnEncryptedFiles !== true) {
-        throw new VaultAIAccessDeniedError();
-      }
+      await this.assertVaultAIAccessAllowed();
     }
 
     return accessibleRecords.map(
@@ -195,6 +186,21 @@ export class CloudPostgresWorkspaceProvider implements IWorkspaceProvider {
         };
       }
     );
+  }
+
+  private async assertVaultAIAccessAllowed(): Promise<void> {
+    const query = this.db
+      .select()
+      .from(schema.userVaultProfiles)
+      .where(eq(schema.userVaultProfiles.userId, this.userId));
+
+    const queryRes = typeof query?.limit === "function" ? await query.limit(1) : await query;
+    const profiles = Array.isArray(queryRes) ? queryRes : [];
+    const profile = profiles[0];
+
+    if (!profile || profile.allowAIOnEncryptedFiles !== true) {
+      throw new VaultAIAccessDeniedError();
+    }
   }
 
   private async isWorkspaceEncrypted(): Promise<boolean> {
@@ -351,9 +357,8 @@ export class CloudPostgresWorkspaceProvider implements IWorkspaceProvider {
     }
 
     const resolvedHeadingSlug = section.heading.headingSlug || headingSlug;
-    const sectionHash = createHash("sha256")
-      .update(section.sectionContent)
-      .digest("hex");
+    const sectionHash = section.heading.contentHash;
+    const ownBodyHash = section.heading.ownBodyHash;
 
     if (file.isEncrypted) {
       const vaultRef = storeEphemeralVaultSection(
@@ -368,6 +373,7 @@ export class CloudPostgresWorkspaceProvider implements IWorkspaceProvider {
         contentOrVaultRef: vaultRef,
         isVaultRef: true,
         sectionHash,
+        ownBodyHash,
         fileEtag: file.etag,
         fileVersion: file.version,
       };
@@ -380,6 +386,7 @@ export class CloudPostgresWorkspaceProvider implements IWorkspaceProvider {
       contentOrVaultRef: section.sectionContent,
       isVaultRef: false,
       sectionHash,
+      ownBodyHash,
       fileEtag: file.etag,
       fileVersion: file.version,
     };
@@ -708,9 +715,11 @@ export class CloudPostgresWorkspaceProvider implements IWorkspaceProvider {
   }
 
   /**
-   * Reads the workspace's canonical decisions.ledger.json document (initializing v2.0 if absent).
+   * Reads the workspace's canonical decisions.ledger.json document alongside its
+   * OCC concurrency tokens (`version`, `etag`), normalizing legacy `v2.0.0` payloads
+   * to `v2.1.0` (or initializing an empty `v2.1.0` ledger if absent).
    */
-  public async readDecisionLedger(): Promise<DecisionLedgerDocument> {
+  public async readDecisionLedger(): Promise<DecisionLedgerReadResult> {
     const rows = await this.db
       .select()
       .from(schema.files)
@@ -726,15 +735,25 @@ export class CloudPostgresWorkspaceProvider implements IWorkspaceProvider {
     const record = Array.isArray(rows) ? rows[0] : undefined;
     if (!record) {
       return {
-        schemaVersion: "2.0",
-        workspaceId: this.workspaceId,
-        updatedAt: new Date().toISOString(),
-        decisions: {},
+        document: normalizeProviderLedgerToV2(
+          {
+            schemaVersion: "2.1.0",
+            workspaceId: this.workspaceId,
+            taxonomy: null,
+            nodes: {},
+            edges: [],
+            nogoods: [],
+          },
+          this.workspaceId
+        ),
+        version: 0,
+        etag: "",
       };
     }
 
     let rawContent: string;
     if (record.isEncrypted) {
+      await this.assertVaultAIAccessAllowed();
       const candidate =
         this.liveDocumentSnapshots[record.id] ??
         this.ephemeralVaultPayloads[record.id];
@@ -751,35 +770,41 @@ export class CloudPostgresWorkspaceProvider implements IWorkspaceProvider {
         "";
     }
 
+    const version = record.version ?? 1;
+    const etag = record.etag ?? "";
+
     try {
-      const parsed = JSON.parse(rawContent) as Partial<DecisionLedgerDocument>;
+      const parsed = JSON.parse(rawContent) as unknown;
       if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
         return {
-          ...parsed,
-          schemaVersion: typeof parsed.schemaVersion === "string" ? parsed.schemaVersion : "2.0",
-          workspaceId: typeof parsed.workspaceId === "string" ? parsed.workspaceId : this.workspaceId,
-          updatedAt:
-            typeof parsed.updatedAt === "string" ? parsed.updatedAt : new Date().toISOString(),
-          decisions:
-            parsed.decisions && typeof parsed.decisions === "object" && !Array.isArray(parsed.decisions)
-              ? parsed.decisions
-              : {},
+          document: normalizeProviderLedgerToV2(parsed, this.workspaceId),
+          version,
+          etag,
         };
       }
     } catch {
-      // Fall through to empty v2.0 ledger
+      // Fall through to empty v2.1.0 ledger
     }
 
     return {
-      schemaVersion: "2.0",
-      workspaceId: this.workspaceId,
-      updatedAt: new Date().toISOString(),
-      decisions: {},
+      document: normalizeProviderLedgerToV2(
+        {
+          schemaVersion: "2.1.0",
+          workspaceId: this.workspaceId,
+          taxonomy: null,
+          nodes: {},
+          edges: [],
+          nogoods: [],
+        },
+        this.workspaceId
+      ),
+      version,
+      etag,
     };
   }
 
   /**
-   * Atomically writes the updated decisions.ledger.json document with optional OCC checks.
+   * Atomically writes the compact `v2.1.0` decisions.ledger.json document with SQL OCC checks.
    */
   public async writeDecisionLedger(
     document: DecisionLedgerDocument,
@@ -798,15 +823,29 @@ export class CloudPostgresWorkspaceProvider implements IWorkspaceProvider {
       );
 
     const existing = Array.isArray(rows) ? rows[0] : undefined;
+    const workspaceEncrypted = existing?.isEncrypted
+      ? true
+      : await this.isWorkspaceEncrypted();
+    if (existing?.isEncrypted || workspaceEncrypted) {
+      throw new VaultAIAccessDeniedError(
+        "Cannot write plaintext decision ledger directly to PostgreSQL in an encrypted workspace or encrypted ledger file"
+      );
+    }
+
     const now = new Date();
-    const normalizedDoc: DecisionLedgerDocument = {
-      ...document,
-      schemaVersion: document.schemaVersion || "2.0",
-      workspaceId: this.workspaceId,
-      updatedAt: now.toISOString(),
-      decisions: document.decisions ?? {},
+    const { decisions: _legacyDecisions, ...rest } = document as DecisionLedgerDocument & {
+      decisions?: unknown;
     };
-    const serialized = JSON.stringify(normalizedDoc, null, 2);
+    const normalizedDoc = normalizeProviderLedgerToV2(
+      {
+        ...rest,
+        schemaVersion: "2.1.0",
+        workspaceId: this.workspaceId,
+        updatedAt: now.toISOString(),
+      },
+      this.workspaceId
+    );
+    const serialized = JSON.stringify(normalizedDoc);
 
     if (existing) {
       const currentVersion = existing.version ?? 1;
@@ -830,15 +869,16 @@ export class CloudPostgresWorkspaceProvider implements IWorkspaceProvider {
         );
       }
 
-      const nextVersion = currentVersion + 1;
+      const expectedVersion = options?.expectedVersion ?? currentVersion;
+      const nextVersion = expectedVersion + 1;
       const nextEtag = generateETagSync({
         id: existing.id,
         content: serialized,
         updatedAt: now,
-        isEncrypted: Boolean(existing.isEncrypted),
+        isEncrypted: false,
       });
 
-      await this.db
+      const updatedRows = await this.db
         .update(schema.files)
         .set({
           content: serialized,
@@ -851,9 +891,17 @@ export class CloudPostgresWorkspaceProvider implements IWorkspaceProvider {
             eq(schema.files.id, existing.id),
             eq(schema.files.workspaceId, this.workspaceId),
             eq(schema.files.userId, this.userId),
+            eq(schema.files.version, expectedVersion),
             isNull(schema.files.deletedAt)
           )
+        )
+        .returning({ id: schema.files.id });
+
+      if (!Array.isArray(updatedRows) || updatedRows.length === 0) {
+        throw new DecisionLedgerConflictError(
+          `Decision ledger concurrent write conflict: expected version ${expectedVersion}`
         );
+      }
 
       return { etag: nextEtag, version: nextVersion };
     }
@@ -864,33 +912,57 @@ export class CloudPostgresWorkspaceProvider implements IWorkspaceProvider {
       );
     }
 
-    const workspaceEncrypted = await this.isWorkspaceEncrypted();
+    if (options?.expectedEtag !== undefined && options.expectedEtag !== "") {
+      throw new DecisionLedgerConflictError(
+        `Decision ledger etag conflict: expected ${options.expectedEtag}, ledger does not exist`
+      );
+    }
+
     const id = randomUUID();
     const version = 1;
     const etag = generateETagSync({
       id,
       content: serialized,
       updatedAt: now,
-      isEncrypted: workspaceEncrypted,
+      isEncrypted: false,
     });
 
-    await this.db.insert(schema.files).values({
-      id,
-      userId: this.userId,
-      workspaceId: this.workspaceId,
-      parentFolderId: null,
-      title: "decisions.ledger.json",
-      content: serialized,
-      isFolder: false,
-      isEncrypted: workspaceEncrypted,
-      isAiExcluded: false,
-      artifactRole: "decision_ledger",
-      etag,
-      version,
-      createdAt: now,
-      updatedAt: now,
-    });
+    try {
+      await this.db.insert(schema.files).values({
+        id,
+        userId: this.userId,
+        workspaceId: this.workspaceId,
+        parentFolderId: null,
+        title: "decisions.ledger.json",
+        content: serialized,
+        isFolder: false,
+        isEncrypted: false,
+        isAiExcluded: false,
+        artifactRole: "decision_ledger",
+        etag,
+        version,
+        createdAt: now,
+        updatedAt: now,
+      });
+    } catch (err) {
+      if (isUniqueConstraintViolation(err)) {
+        throw new DecisionLedgerConflictError(
+          "Decision ledger concurrent creation conflict: decisions.ledger.json already exists"
+        );
+      }
+      throw err;
+    }
 
     return { etag, version };
   }
+}
+
+function isUniqueConstraintViolation(err: unknown): boolean {
+  if (!err || typeof err !== "object") return false;
+  const record = err as { code?: unknown; cause?: unknown };
+  if (record.code === "23505") return true;
+  if (record.cause && typeof record.cause === "object") {
+    return (record.cause as { code?: unknown }).code === "23505";
+  }
+  return false;
 }
