@@ -17,22 +17,28 @@
  */
 
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
+import { gateGPSVG } from "@/core/agent/graph";
 import { intentAndScopeRouterNode } from "@/core/agent/nodes/orchestrator-node";
 import { rawSearchDiscoveryNode } from "@/core/agent/nodes/search-nodes";
 import {
   rawAssumptionExtractorNode,
-  conflictAndWeightGateNode,
+  rawConflictAndWeightGateNode,
   type AnalyzedAssumptionItem,
 } from "@/core/agent/nodes/assumption-and-linker-nodes";
 import { rawJevConformalScorerNode } from "@/core/agent/nodes/jev-scoring-nodes";
 import { hitlClarificationNode } from "@/core/agent/nodes/hitl-nodes";
-import { ledgerCommitNode } from "@/core/agent/nodes/resolution-and-ledger-nodes";
+import {
+  ledgerCommitNode,
+  postSettlementViabilityGateNode,
+  rawPostSettlementViabilityGateNode,
+} from "@/core/agent/nodes/resolution-and-ledger-nodes";
 import { rawWorkspaceMutatorNode } from "@/core/agent/nodes/document-writer-node";
 import {
   applyStateDelta,
   createInitialAgentGraphState,
   type AgentPermissionMode,
   type PendingFileLifecycleAction,
+  type ScoredDecisionCandidate,
 } from "@/core/agent/state";
 import type {
   AgentRuntimeContext,
@@ -40,14 +46,20 @@ import type {
 } from "@/core/agent/engine/runner";
 import type { DecisionGraphNode } from "@/core/agent/atms/dag";
 import { calibrationStore } from "@/lib/jev/calibration-store";
-import { TIER1_DEFAULT_MODEL } from "@/lib/jev/client";
-import type {
-  DecisionLedgerDocument as ProviderDecisionLedgerDocument,
-  HeadingNode,
-  IWorkspaceProvider,
-  SectionMergeOutcome,
-  SectionReadResult,
-  WorkspaceTreeEntry,
+import {
+  DEFAULT_ARABIC_PRIMARY_MODEL,
+  type SystemOneSharedContextRequest,
+  type SystemOneSharedContextResult,
+} from "@/lib/jev/client";
+import { MeteringServiceUnavailableError } from "@/lib/metering/lua-scripts";
+import {
+  DecisionLedgerConflictError,
+  type DecisionLedgerDocument as ProviderDecisionLedgerDocument,
+  type HeadingNode,
+  type IWorkspaceProvider,
+  type SectionMergeOutcome,
+  type SectionReadResult,
+  type WorkspaceTreeEntry,
 } from "@/core/workspace/provider";
 import {
   runWithEphemeralVaultScope,
@@ -58,6 +70,14 @@ const mockExecuteStreamingGeneration = vi.hoisted(() => vi.fn());
 const mockExecuteStructuredGeneration = vi.hoisted(() => vi.fn());
 const mockExecuteToolAgentGeneration = vi.hoisted(() => vi.fn());
 const mockGetApiKeys = vi.hoisted(() => vi.fn<() => string[]>());
+const mockEvaluateSharedContextPredicates = vi.hoisted(() =>
+  vi.fn<
+    (
+      request: SystemOneSharedContextRequest,
+      options?: { readonly abortSignal?: AbortSignal },
+    ) => Promise<SystemOneSharedContextResult>
+  >(),
+);
 
 vi.mock("@/lib/ai/client", () => ({
   executeStreamingGeneration: mockExecuteStreamingGeneration,
@@ -68,6 +88,38 @@ vi.mock("@/lib/ai/client", () => ({
 vi.mock("@/lib/ai/key-rotation", () => ({
   getApiKeys: mockGetApiKeys,
 }));
+
+vi.mock("@/lib/jev/client", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/lib/jev/client")>();
+  return {
+    ...actual,
+    createSystemOneProvider: vi.fn((config) => {
+      const realProvider = actual.createSystemOneProvider(config);
+      return {
+        ...realProvider,
+        resolveEffectiveLocale:
+          realProvider.resolveEffectiveLocale.bind(realProvider),
+        getActiveMaxQuestionsPerRequest:
+          realProvider.getActiveMaxQuestionsPerRequest.bind(realProvider),
+        setEmpiricalEceDegraded:
+          realProvider.setEmpiricalEceDegraded.bind(realProvider),
+        evaluateDecisionsPass1:
+          realProvider.evaluateDecisionsPass1.bind(realProvider),
+        evaluateComparativePass2:
+          realProvider.evaluateComparativePass2.bind(realProvider),
+        evaluateSharedContextPredicates: (
+          request: SystemOneSharedContextRequest,
+          options?: { readonly abortSignal?: AbortSignal },
+        ) => {
+          if (mockEvaluateSharedContextPredicates.getMockImplementation()) {
+            return mockEvaluateSharedContextPredicates(request, options);
+          }
+          return realProvider.evaluateSharedContextPredicates(request, options);
+        },
+      };
+    }),
+  };
+});
 
 function createDecisionNode(
   decisionId: string,
@@ -330,13 +382,30 @@ describe("Node 6: hitl_clarification_node (hitl-nodes.ts — BUG-02, Anti-Domino
     },
   );
 
-  it("resumes with user answers: stamps USER_EXPLICIT_HITL, records empirical nonconformity score 1 - p_tilde(a_user) into calibrationStore (BUG-02), and updates DELETE_FILE approvals", async () => {
-    const recordSpy = vi.spyOn(calibrationStore, "recordFeedbackScore");
+  it("resumes with user answers: stamps USER_EXPLICIT_HITL, records purified COUT_COVERAGE_MISS / CLEAN_IN_COUT_HITL drift telemetry excluding DELETE_FILE & empty C_out (BUG-02 / SRS-06 §4.2), and updates DELETE_FILE approvals", async () => {
+    const driftSpy = vi.spyOn(calibrationStore, "recordDriftObservation");
+    const auxSpy = vi.spyOn(calibrationStore, "recordAuxiliaryTelemetry");
 
     const provider = createMockWorkspaceProvider();
     const { ctx } = createRuntimeContext(provider);
 
     const state = createInitialAgentGraphState({
+      question_queue: {
+        questions: [
+          {
+            questionId: "dec_u1",
+            topicSlug: "queue_backend",
+            questionPrompt: "Select queue backend?",
+            options: [
+              { optionKey: "upstash_qstash", neutralSummary: "Upstash QStash" },
+              { optionKey: "pg_boss", neutralSummary: "PostgreSQL pg-boss" },
+              { optionKey: "bullmq", neutralSummary: "BullMQ" },
+            ],
+            primaryOptionKeys: ["upstash_qstash", "bullmq"],
+            collapsedOptionKeys: ["pg_boss"],
+          },
+        ],
+      },
       scored_decisions: [
         {
           decisionId: "dec_u1",
@@ -344,6 +413,8 @@ describe("Node 6: hitl_clarification_node (hitl-nodes.ts — BUG-02, Anti-Domino
           questionPrompt: "Select queue backend?",
           status: "UNRESOLVED",
           selectionRationale: "Ambiguous core set",
+          evaluatedByModelId: DEFAULT_ARABIC_PRIMARY_MODEL,
+          predictionSetOut: ["upstash_qstash", "bullmq"],
           evaluatedAlternatives: [
             {
               optionKey: "upstash_qstash",
@@ -359,6 +430,14 @@ describe("Node 6: hitl_clarification_node (hitl-nodes.ts — BUG-02, Anti-Domino
             },
           ],
         },
+        {
+          decisionId: "dec_empty_cout",
+          topicSlug: "retry_backoff",
+          questionPrompt: "Select backoff?",
+          status: "UNRESOLVED",
+          evaluatedByModelId: DEFAULT_ARABIC_PRIMARY_MODEL,
+          predictionSetOut: [],
+        },
       ],
       unresolved_ledger: [
         {
@@ -367,6 +446,13 @@ describe("Node 6: hitl_clarification_node (hitl-nodes.ts — BUG-02, Anti-Domino
           questionPrompt: "Select queue backend?",
           conceptTags: ["system_architecture"],
           reason: "MULTI_OPTION_CORE_PREDICTION_SET",
+        },
+        {
+          decisionId: "dec_empty_cout",
+          topicSlug: "retry_backoff",
+          questionPrompt: "Select backoff?",
+          conceptTags: ["reliability"],
+          reason: "SYSTEM1_CHUNK_TRANSPORT_FAILURE",
         },
       ],
       pending_file_actions: [
@@ -392,6 +478,10 @@ describe("Node 6: hitl_clarification_node (hitl-nodes.ts — BUG-02, Anti-Domino
             selectedOptionKey: "pg_boss",
             customNotes: "Avoid extra infrastructure dependency",
           },
+          {
+            questionId: "dec_empty_cout",
+            selectedOptionKey: "exponential_jitter",
+          },
           { questionId: "del-approve", selectedOptionKey: "approve_delete" },
           { questionId: "del-reject", selectedOptionKey: "reject_delete" },
         ],
@@ -401,13 +491,35 @@ describe("Node 6: hitl_clarification_node (hitl-nodes.ts — BUG-02, Anti-Domino
     const res = await hitlClarificationNode(state, ctx);
     expect(res.status).toBe("COMPLETED");
 
-    // BUG-02: Empirical nonconformity score s(x, pg_boss) = 1 - 0.35 = 0.65
-    expect(recordSpy).toHaveBeenCalledTimes(1);
-    expect(recordSpy).toHaveBeenCalledWith(
-      TIER1_DEFAULT_MODEL,
-      expect.closeTo(0.65, 6),
+    // BUG-02 / SRS-06 §4.2: Expanded "Show all options" pick outside C_out records COUT_COVERAGE_MISS;
+    // empty predictionSetOut: [] records CLEAN_IN_COUT_HITL (never false-positive COUT_COVERAGE_MISS);
+    // DELETE_FILE actions are strictly excluded from drift observation.
+    expect(driftSpy).toHaveBeenCalledTimes(2);
+    expect(driftSpy).toHaveBeenCalledWith(
+      expect.objectContaining({
+        modelId: DEFAULT_ARABIC_PRIMARY_MODEL,
+        userId: ctx.userId,
+        decisionId: "dec_u1",
+        eventKind: "COUT_COVERAGE_MISS",
+        isError: true,
+      }),
     );
-    expect(calibrationStore.getWindowSize(TIER1_DEFAULT_MODEL)).toBe(1);
+    expect(driftSpy).toHaveBeenCalledWith(
+      expect.objectContaining({
+        modelId: DEFAULT_ARABIC_PRIMARY_MODEL,
+        userId: ctx.userId,
+        decisionId: "dec_empty_cout",
+        eventKind: "CLEAN_IN_COUT_HITL",
+        isError: false,
+      }),
+    );
+    expect(auxSpy).toHaveBeenCalledWith(
+      expect.objectContaining({
+        modelId: DEFAULT_ARABIC_PRIMARY_MODEL,
+        kind: "HITL_RESOLUTION",
+        isOutsideCout: true,
+      }),
+    );
 
     const nextState = applyStateDelta(state, res.stateDelta);
     expect(nextState.unresolved_ledger).toEqual([]);
@@ -426,6 +538,233 @@ describe("Node 6: hitl_clarification_node (hitl-nodes.ts — BUG-02, Anti-Domino
       expect.objectContaining({ actionId: "del-approve", approved: true }),
       expect.objectContaining({ actionId: "del-reject", approved: false }),
     ]);
+  });
+
+  it("merges multi-source question_queue up to 12 with non-destructive pruning metadata, resolves antidomino via conflictingAssumptionIds, filters REQUIREMENT_PIVOT vs MODEL_ASSESSMENT_ERROR, increments confirmationCount, and stages redacted nogood resolutions", async () => {
+    const driftSpy = vi.spyOn(calibrationStore, "recordDriftObservation");
+    const provider = createMockWorkspaceProvider();
+    const { ctx } = createRuntimeContext(provider, { permissionMode: "semi_auto" });
+
+    // 1. Multi-source buildQuestionQueue merge without early return + non-destructive pruning metadata
+    const mergeState = createInitialAgentGraphState({
+      question_queue: {
+        questions: [
+          {
+            questionId: "antidomino_dec_root",
+            topicSlug: "db_engine",
+            questionPrompt: "Override root?",
+            options: [
+              { optionKey: "preserve_prior", neutralSummary: "Keep prior" },
+              { optionKey: "confirm_override", neutralSummary: "Override" },
+            ],
+            conflictingAssumptionIds: ["asmp_conflict_1"],
+          },
+        ],
+      },
+      scored_decisions: [
+        {
+          decisionId: "dec_pruned_2",
+          topicSlug: "cache",
+          questionPrompt: "Pick cache?",
+          status: "UNRESOLVED",
+          predictionSetOut: ["redis", "memcached"],
+          evaluatedAlternatives: [
+            { optionKey: "redis", neutralSummary: "Redis", rationaleAndPremises: "" },
+            { optionKey: "memcached", neutralSummary: "Memcached", rationaleAndPremises: "" },
+            { optionKey: "sqlite_cache", neutralSummary: "SQLite", rationaleAndPremises: "" },
+          ],
+        },
+        {
+          decisionId: "dec_badge_1",
+          topicSlug: "log_fmt",
+          questionPrompt: "Pick log format?",
+          status: "UNRESOLVED",
+          predictionSetOut: ["json"],
+          evaluatedAlternatives: [
+            { optionKey: "json", neutralSummary: "JSON", rationaleAndPremises: "" },
+            { optionKey: "logfmt", neutralSummary: "Logfmt", rationaleAndPremises: "" },
+            { optionKey: "plain", neutralSummary: "Plain", rationaleAndPremises: "" },
+          ],
+        },
+      ],
+      unresolved_ledger: [
+        { decisionId: "dec_pruned_2", topicSlug: "cache", questionPrompt: "Pick cache?", conceptTags: [], reason: "AMBIGUOUS" },
+        { decisionId: "dec_badge_1", topicSlug: "log_fmt", questionPrompt: "Pick log format?", conceptTags: [], reason: "AMBIGUOUS" },
+      ],
+      pending_file_actions: [
+        {
+          actionId: "del_extra",
+          type: "DELETE_FILE",
+          relativePath: "docs/old.md",
+          fileId: "f-old",
+          rationale: "Cleanup",
+        },
+      ],
+    });
+
+    const mergeInterrupt = await hitlClarificationNode(mergeState, ctx);
+    expect(mergeInterrupt.status).toBe("INTERRUPTED");
+    const mergedQs = mergeInterrupt.stateDelta.question_queue?.questions ?? [];
+    expect(mergedQs.map((q) => q.questionId)).toEqual([
+      "antidomino_dec_root",
+      "dec_pruned_2",
+      "dec_badge_1",
+      "del_extra",
+    ]);
+    const prunedQ = mergedQs.find((q) => q.questionId === "dec_pruned_2");
+    expect(prunedQ?.options).toHaveLength(3);
+    expect(prunedQ?.primaryOptionKeys).toEqual(["redis", "memcached"]);
+    expect(prunedQ?.collapsedOptionKeys).toEqual(["sqlite_cache"]);
+    const badgeQ = mergedQs.find((q) => q.questionId === "dec_badge_1");
+    expect(badgeQ?.primaryOptionKeys).toBeUndefined();
+    expect(badgeQ?.candidateBadgeOptionKeys).toEqual(["json"]);
+
+    // 2. Resumption via conflictingAssumptionIds (when candidateDecisionIds omits priorId):
+    //    - preserve_prior increments confirmationCount on priorNode
+    //    - confirm_override with REQUIREMENT_PIVOT records 0 drift, while MODEL_ASSESSMENT_ERROR records drift
+    //    - stages RESOLVED_BY_BRIDGE / OVERRIDDEN_BY_HITL into nogoods + pending_nogood_mutations with redaction
+    await runWithEphemeralVaultScope(async () => {
+      storeEphemeralVaultSection("doc-s", "sec", "VaultSecretNogoodPhrase");
+
+      const priorKeep = createDecisionNode("dec_keep", { confirmationCount: 2 });
+      const priorPivot = createDecisionNode("dec_pivot");
+      const priorModelErr = createDecisionNode("dec_model_err", {
+        evaluatedByModelId: DEFAULT_ARABIC_PRIMARY_MODEL,
+      });
+
+      const resumeState = createInitialAgentGraphState({
+        master_ledger: {
+          dec_keep: priorKeep,
+          dec_pivot: priorPivot,
+          dec_model_err: priorModelErr,
+        },
+        question_queue: {
+          questions: [
+            {
+              questionId: "antidomino_dec_keep",
+              topicSlug: "keep",
+              questionPrompt: "Keep?",
+              options: [
+                { optionKey: "preserve_prior", neutralSummary: "Keep" },
+                { optionKey: "confirm_override", neutralSummary: "Override" },
+              ],
+              conflictingAssumptionIds: ["asmp_keep_target"],
+              isOverridePrompt: true,
+            },
+            {
+              questionId: "antidomino_dec_pivot",
+              topicSlug: "pivot",
+              questionPrompt: "Pivot?",
+              options: [
+                { optionKey: "preserve_prior", neutralSummary: "Keep" },
+                { optionKey: "confirm_override", neutralSummary: "Override" },
+              ],
+              conflictingAssumptionIds: ["asmp_pivot_target"],
+              isOverridePrompt: true,
+            },
+            {
+              questionId: "antidomino_dec_model_err",
+              topicSlug: "err",
+              questionPrompt: "Err?",
+              options: [
+                { optionKey: "preserve_prior", neutralSummary: "Keep" },
+                { optionKey: "confirm_override", neutralSummary: "Override" },
+              ],
+              conflictingAssumptionIds: ["asmp_err_target"],
+              isOverridePrompt: true,
+            },
+          ],
+        },
+        assumptions: [
+          { assumptionId: "asmp_keep_target", statement: "S1", intentType: "DIRECT_USER_INSTRUCTION", conceptTags: [], affectedSections: [], dependsOn: [] },
+          { assumptionId: "asmp_pivot_target", statement: "S2", intentType: "DIRECT_USER_INSTRUCTION", conceptTags: [], affectedSections: [], dependsOn: [] },
+          { assumptionId: "asmp_err_target", statement: "S3", intentType: "DIRECT_USER_INSTRUCTION", conceptTags: [], affectedSections: [], dependsOn: [] },
+        ],
+        scored_decisions: [
+          {
+            decisionId: "dec_bridged",
+            topicSlug: "bridge_topic",
+            questionPrompt: "Resolve conflict?",
+            status: "UNRESOLVED",
+            vetoedByNogoodId: "ng_bridge",
+          } as ScoredDecisionCandidate & { vetoedByNogoodId?: string },
+        ],
+        nogoods: [
+          {
+            nogoodId: "ng_bridge",
+            conflictingAssignments: [
+              { decisionId: "dec_bridged", optionKey: "direct_write" },
+              { decisionId: "dec_keep", optionKey: "opt_a" },
+            ],
+            conflictPrinciple: "Conflict with VaultSecretNogoodPhrase",
+            conceptTags: ["system_architecture"],
+            status: "ACTIVE",
+            source: "VERIFIED_RELATIONAL_CONFLICT",
+            confidence: 0.94,
+            rationale: "Contains VaultSecretNogoodPhrase",
+            createdAt: "2026-11-20T00:00:00.000Z",
+          },
+          {
+            nogoodId: "ng_pivot_override",
+            conflictingAssignments: [
+              { decisionId: "dec_pivot", optionKey: "opt_a" },
+              { decisionId: "dec_keep", optionKey: "opt_a" },
+            ],
+            conflictPrinciple: "Pivot conflict",
+            conceptTags: ["system_architecture"],
+            status: "ACTIVE",
+            source: "VERIFIED_RELATIONAL_CONFLICT",
+            confidence: 0.93,
+            rationale: "Pivot rationale",
+            createdAt: "2026-11-20T00:00:00.000Z",
+          },
+        ],
+        clarification_answers: {
+          answers: [
+            { questionId: "antidomino_dec_keep", selectedOptionKey: "preserve_prior" },
+            { questionId: "antidomino_dec_pivot", selectedOptionKey: "confirm_override", overrideReason: "REQUIREMENT_PIVOT" },
+            { questionId: "antidomino_dec_model_err", selectedOptionKey: "confirm_override", overrideReason: "MODEL_ASSESSMENT_ERROR" },
+            { questionId: "dec_bridged", selectedOptionKey: "cqrs_bridge_adapter", customNotes: "Bridge via CQRS adapter" },
+          ],
+        },
+      });
+
+      const resumeRes = await hitlClarificationNode(resumeState, ctx);
+      const next = applyStateDelta(resumeState, resumeRes.stateDelta);
+
+      // preserve_prior incremented confirmationCount (2 -> 3) and constrained matching assumption
+      expect(next.master_ledger.dec_keep?.confirmationCount).toBe(3);
+      expect(
+        (next.assumptions.find((a) => a.assumptionId === "asmp_keep_target") as AnalyzedAssumptionItem)?.constrainedByPrior,
+      ).toBe(true);
+      // confirm_override stamped reopenedFromDecisionId via conflictingAssumptionIds
+      expect(
+        next.assumptions.find((a) => a.assumptionId === "asmp_pivot_target")?.reopenedFromDecisionId,
+      ).toBe("dec_pivot");
+      expect(
+        next.assumptions.find((a) => a.assumptionId === "asmp_err_target")?.reopenedFromDecisionId,
+      ).toBe("dec_model_err");
+
+      // REQUIREMENT_PIVOT excluded from drift; MODEL_ASSESSMENT_ERROR recorded
+      expect(driftSpy).toHaveBeenCalledWith(
+        expect.objectContaining({
+          decisionId: "dec_model_err",
+          eventKind: "MODEL_ASSESSMENT_ERROR",
+          isError: true,
+        }),
+      );
+      expect(driftSpy).not.toHaveBeenCalledWith(
+        expect.objectContaining({ decisionId: "dec_pivot" }),
+      );
+
+      // Redacted nogood status transitions staged in both state.nogoods and pending_nogood_mutations
+      const bridgedNg = next.pending_nogood_mutations.find((n) => n.nogoodId === "ng_bridge");
+      expect(bridgedNg?.status).toBe("RESOLVED_BY_BRIDGE");
+      expect(bridgedNg?.resolvedByDecisionId).toBe("dec_bridged");
+      expect(bridgedNg?.conflictPrinciple).not.toContain("VaultSecretNogoodPhrase");
+      const overriddenNg = next.pending_nogood_mutations.find((n) => n.nogoodId === "ng_pivot_override");
+      expect(overriddenNg?.status).toBe("OVERRIDDEN_BY_HITL");
+    });
   });
 
   it("handles Anti-Domino preserve_prior resumption by adding priorNode to governing_constraints and flagging matching assumptions constrainedByPrior", async () => {
@@ -665,6 +1004,484 @@ describe("Node 6: hitl_clarification_node (hitl-nodes.ts — BUG-02, Anti-Domino
       commitRes.stateDelta.master_ledger?.["dec_commit_default"]?.selectionRationale,
     ).toBe("Adopted during resolution commit.");
   });
+
+  it("resumes cycle_* HITL prompts: break_cycle_soft_alignment appends deduplicated CYCLE_GUARD_DOWNGRADE edge and override_prior_cycle_target stamps reopenedFromDecisionId + invalidates + runs BFS cascade", async () => {
+    const provider = createMockWorkspaceProvider();
+    const { ctx } = createRuntimeContext(provider);
+
+    const priorTarget = createDecisionNode("dec_prior_cycle", {
+      lifecycleStatus: "IN",
+      impactTier: "CORE_ARCHITECTURAL",
+      dependedBy: ["dec_cycle_child"],
+      affectedSections: [{ fileId: "doc-arch", headingSlug: "cycle-root" }],
+    });
+    const downstreamChild = createDecisionNode("dec_cycle_child", {
+      lifecycleStatus: "IN",
+      dependsOn: ["dec_prior_cycle"],
+      affectedSections: [{ fileId: "doc-arch", headingSlug: "cycle-child" }],
+    });
+
+    // 1. break_cycle_soft_alignment appends SOFT_ALIGNMENT / CYCLE_GUARD_DOWNGRADE edge & deduplicates existing edgeId
+    const softAlignState = createInitialAgentGraphState({
+      question_queue: {
+        questions: [
+          {
+            questionId: "cycle_asmp_new_dec_prior_cycle",
+            topicSlug: "cycle-guard-resolution",
+            questionPrompt: "Break cycle or override prior?",
+            options: [
+              { optionKey: "break_cycle_soft_alignment", neutralSummary: "Soft alignment" },
+              { optionKey: "override_prior_cycle_target", neutralSummary: "Override prior" },
+            ],
+            conflictingAssumptionIds: ["asmp_new"],
+          },
+          {
+            questionId: "cycle_asmp_dup_dec_existing",
+            topicSlug: "cycle-guard-resolution",
+            questionPrompt: "Duplicate edge guard?",
+            options: [
+              { optionKey: "break_cycle_soft_alignment", neutralSummary: "Soft alignment" },
+              { optionKey: "override_prior_cycle_target", neutralSummary: "Override prior" },
+            ],
+            conflictingAssumptionIds: ["asmp_dup"],
+          },
+        ],
+      },
+      ledger_edges: [
+        {
+          edgeId: "asmp_dup->dec_existing:DEPENDS_ON",
+          sourceDecisionId: "asmp_dup",
+          targetDecisionId: "dec_existing",
+          relation: "DEPENDS_ON",
+          edgeStrength: "SOFT_ALIGNMENT",
+          source: "CYCLE_GUARD_DOWNGRADE",
+          cycleGuardDowngraded: true,
+          confidence: 1,
+          justification: "Pre-existing soft alignment edge",
+          createdAt: "2026-11-20T00:00:00.000Z",
+        },
+      ],
+      clarification_answers: {
+        answers: [
+          {
+            questionId: "cycle_asmp_new_dec_prior_cycle",
+            selectedOptionKey: "break_cycle_soft_alignment",
+            customNotes: "Keep as advisory alignment",
+          },
+          {
+            questionId: "cycle_asmp_dup_dec_existing",
+            selectedOptionKey: "break_cycle_soft_alignment",
+          },
+        ],
+      },
+    });
+
+    const softRes = await hitlClarificationNode(softAlignState, ctx);
+    expect(softRes.status).toBe("COMPLETED");
+    const softNext = applyStateDelta(softAlignState, softRes.stateDelta);
+    expect(softNext.ledger_edges).toHaveLength(2);
+    const addedEdge = softNext.ledger_edges.find(
+      (e) => e.edgeId === "asmp_new->dec_prior_cycle:DEPENDS_ON",
+    );
+    expect(addedEdge).toMatchObject({
+      sourceDecisionId: "asmp_new",
+      targetDecisionId: "dec_prior_cycle",
+      relation: "DEPENDS_ON",
+      edgeStrength: "SOFT_ALIGNMENT",
+      source: "CYCLE_GUARD_DOWNGRADE",
+      cycleGuardDowngraded: true,
+    });
+
+    // 2. override_prior_cycle_target stamps reopenedFromDecisionId, computes invalidation_map, and runs resolveATMSCascadeBFS
+    const overrideState = createInitialAgentGraphState({
+      assumptions: [
+        {
+          assumptionId: "asmp_override_cycle",
+          statement: "Replace legacy cycle root",
+          intentType: "DIRECT_USER_INSTRUCTION",
+          conceptTags: ["architecture"],
+          affectedSections: [{ fileId: "doc-arch", headingSlug: "cycle-root" }],
+          dependsOn: [],
+        },
+      ],
+      master_ledger: {
+        dec_prior_cycle: priorTarget,
+        dec_cycle_child: downstreamChild,
+      },
+      question_queue: {
+        questions: [
+          {
+            questionId: "cycle_asmp_override_cycle_dec_prior_cycle",
+            topicSlug: "cycle-guard-resolution",
+            questionPrompt: "Break cycle or override prior?",
+            options: [
+              { optionKey: "break_cycle_soft_alignment", neutralSummary: "Soft alignment" },
+              { optionKey: "override_prior_cycle_target", neutralSummary: "Override prior" },
+            ],
+            conflictingAssumptionIds: ["asmp_override_cycle"],
+          },
+        ],
+      },
+      clarification_answers: {
+        answers: [
+          {
+            questionId: "cycle_asmp_override_cycle_dec_prior_cycle",
+            selectedOptionKey: "override_prior_cycle_target",
+          },
+        ],
+      },
+    });
+
+    const overrideRes = await hitlClarificationNode(overrideState, ctx);
+    expect(overrideRes.status).toBe("COMPLETED");
+    const overrideNext = applyStateDelta(overrideState, overrideRes.stateDelta);
+    expect(overrideNext.assumptions[0]?.reopenedFromDecisionId).toBe("dec_prior_cycle");
+    expect(overrideNext.invalidation_map.dec_prior_cycle).toEqual([
+      { fileId: "doc-arch", headingSlug: "cycle-root" },
+    ]);
+    expect(overrideNext.master_ledger.dec_prior_cycle?.lifecycleStatus).toBe("STALE");
+    expect(overrideNext.master_ledger.dec_cycle_child?.lifecycleStatus).toBe("STALE");
+  });
+
+  it("enforces COUT_COVERAGE_MISS and CLEAN_IN_COUT_HITL precedence on reopened isOverridePrompt=true decisions while honoring explicit REQUIREMENT_PIVOT exclusion", async () => {
+    const driftSpy = vi.spyOn(calibrationStore, "recordDriftObservation");
+    const provider = createMockWorkspaceProvider();
+    const { ctx } = createRuntimeContext(provider);
+
+    const state = createInitialAgentGraphState({
+      question_queue: {
+        questions: [
+          {
+            questionId: "dec_reopen_miss",
+            topicSlug: "reopened_cache",
+            questionPrompt: "Select cache backend?",
+            options: [
+              { optionKey: "redis", neutralSummary: "Redis" },
+              { optionKey: "memcached", neutralSummary: "Memcached" },
+              { optionKey: "in_memory", neutralSummary: "In-memory" },
+            ],
+            primaryOptionKeys: ["redis", "memcached"],
+            collapsedOptionKeys: ["in_memory"],
+            isOverridePrompt: true,
+          },
+          {
+            questionId: "dec_reopen_clean",
+            topicSlug: "reopened_transport",
+            questionPrompt: "Select transport?",
+            options: [
+              { optionKey: "http2", neutralSummary: "HTTP/2" },
+              { optionKey: "grpc", neutralSummary: "gRPC" },
+            ],
+            primaryOptionKeys: ["http2", "grpc"],
+            isOverridePrompt: true,
+          },
+          {
+            questionId: "dec_reopen_pivot",
+            topicSlug: "reopened_storage",
+            questionPrompt: "Select storage?",
+            options: [
+              { optionKey: "s3", neutralSummary: "S3" },
+              { optionKey: "gcs", neutralSummary: "GCS" },
+            ],
+            primaryOptionKeys: ["s3", "gcs"],
+            isOverridePrompt: true,
+          },
+        ],
+      },
+      scored_decisions: [
+        {
+          decisionId: "dec_reopen_miss",
+          topicSlug: "reopened_cache",
+          questionPrompt: "Select cache backend?",
+          status: "UNRESOLVED",
+          reopenedFromDecisionId: "dec_old_1",
+          evaluatedByModelId: DEFAULT_ARABIC_PRIMARY_MODEL,
+          predictionSetOut: ["redis", "memcached"],
+        },
+        {
+          decisionId: "dec_reopen_clean",
+          topicSlug: "reopened_transport",
+          questionPrompt: "Select transport?",
+          status: "UNRESOLVED",
+          reopenedFromDecisionId: "dec_old_2",
+          evaluatedByModelId: DEFAULT_ARABIC_PRIMARY_MODEL,
+          predictionSetOut: ["http2", "grpc"],
+        },
+        {
+          decisionId: "dec_reopen_pivot",
+          topicSlug: "reopened_storage",
+          questionPrompt: "Select storage?",
+          status: "UNRESOLVED",
+          reopenedFromDecisionId: "dec_old_3",
+          evaluatedByModelId: DEFAULT_ARABIC_PRIMARY_MODEL,
+          predictionSetOut: ["s3", "gcs"],
+        },
+      ],
+      unresolved_ledger: [
+        {
+          decisionId: "dec_reopen_miss",
+          topicSlug: "reopened_cache",
+          questionPrompt: "Select cache backend?",
+          conceptTags: ["caching"],
+          reason: "OVERRIDE_REOPENS",
+        },
+        {
+          decisionId: "dec_reopen_clean",
+          topicSlug: "reopened_transport",
+          questionPrompt: "Select transport?",
+          conceptTags: ["transport"],
+          reason: "OVERRIDE_REOPENS",
+        },
+        {
+          decisionId: "dec_reopen_pivot",
+          topicSlug: "reopened_storage",
+          questionPrompt: "Select storage?",
+          conceptTags: ["storage"],
+          reason: "OVERRIDE_REOPENS",
+        },
+      ],
+      clarification_answers: {
+        answers: [
+          // Out-of-C_out pick with omitted overrideReason (Zod-defaulted REQUIREMENT_PIVOT) -> COUT_COVERAGE_MISS
+          { questionId: "dec_reopen_miss", selectedOptionKey: "in_memory" },
+          // In-C_out pick without explicit REQUIREMENT_PIVOT/DELETE_FILE -> CLEAN_IN_COUT_HITL
+          { questionId: "dec_reopen_clean", selectedOptionKey: "http2" },
+          // In-C_out pick with EXPLICIT REQUIREMENT_PIVOT -> excluded from drift observation
+          {
+            questionId: "dec_reopen_pivot",
+            selectedOptionKey: "s3",
+            overrideReason: "REQUIREMENT_PIVOT",
+          },
+        ],
+      },
+    });
+
+    const res = await hitlClarificationNode(state, ctx);
+    expect(res.status).toBe("COMPLETED");
+    expect(driftSpy).toHaveBeenCalledTimes(2);
+    expect(driftSpy).toHaveBeenCalledWith(
+      expect.objectContaining({
+        decisionId: "dec_reopen_miss",
+        eventKind: "COUT_COVERAGE_MISS",
+        isError: true,
+      }),
+    );
+    expect(driftSpy).toHaveBeenCalledWith(
+      expect.objectContaining({
+        decisionId: "dec_reopen_clean",
+        eventKind: "CLEAN_IN_COUT_HITL",
+        isError: false,
+      }),
+    );
+    expect(driftSpy).not.toHaveBeenCalledWith(
+      expect.objectContaining({ decisionId: "dec_reopen_pivot" }),
+    );
+  });
+});
+
+describe("Node 6b: post_settlement_viability_gate_node (resolution-and-ledger-nodes.ts)", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    mockEvaluateSharedContextPredicates.mockReset();
+  });
+
+  it("applies 0.85/0.80 viability cutoff, RESCORE_EXISTING_OPTIONS (stripping rationaleAndPremises), REGENERATE_OPTION_SPACE (<= 1 cap + pAbstain >= 0.25), and fails closed on failedChunks + missing Redis", async () => {
+    const parentIn = createDecisionNode("dec_parent", { lifecycleStatus: "IN" });
+    const childCutoff = createDecisionNode("dec_child_cutoff", {
+      lifecycleStatus: "STALE",
+      dependsOn: ["dec_parent"],
+      affectedSections: [{ fileId: "doc-arch", headingSlug: "cutoff-sec" }],
+    });
+    const childRescore = createDecisionNode("dec_child_rescore", {
+      lifecycleStatus: "STALE",
+      dependsOn: ["dec_parent"],
+      evaluatedAlternatives: [
+        { optionKey: "a", neutralSummary: "Opt A", rationaleAndPremises: "OLD_SECRET_PREMISE", technicalConstraints: ["C1"] },
+        { optionKey: "b", neutralSummary: "Opt B", rationaleAndPremises: "OLD_B", technicalConstraints: ["C2"] },
+        { optionKey: "c", neutralSummary: "Opt C", rationaleAndPremises: "OLD_C", technicalConstraints: ["C3"] },
+      ],
+    });
+    const childRegenFirst = createDecisionNode("dec_child_regen", {
+      lifecycleStatus: "STALE",
+      dependsOn: ["dec_parent"],
+    });
+    const childRegenCapped = createDecisionNode("dec_child_regen_capped", {
+      lifecycleStatus: "STALE",
+      dependsOn: ["dec_parent"],
+    });
+
+    mockEvaluateSharedContextPredicates.mockResolvedValueOnce({
+      results: [
+        {
+          pairOrDecisionId: "dec_child_cutoff",
+          evaluatedByModelId: DEFAULT_ARABIC_PRIMARY_MODEL,
+          selectedOptionRemainsValid: 0.9,
+          optionSpaceRemainsViable: 0.88,
+          pAbstain: 0.05,
+        },
+        {
+          pairOrDecisionId: "dec_child_rescore",
+          evaluatedByModelId: DEFAULT_ARABIC_PRIMARY_MODEL,
+          selectedOptionRemainsValid: 0.4,
+          optionSpaceRemainsViable: 0.85,
+          pAbstain: 0.1,
+        },
+        {
+          pairOrDecisionId: "dec_child_regen",
+          evaluatedByModelId: DEFAULT_ARABIC_PRIMARY_MODEL,
+          selectedOptionRemainsValid: 0.9,
+          optionSpaceRemainsViable: 0.9,
+          pAbstain: 0.3, // >= 0.25 abstention triggers REGENERATE_OPTION_SPACE
+        },
+        {
+          pairOrDecisionId: "dec_child_regen_capped",
+          evaluatedByModelId: DEFAULT_ARABIC_PRIMARY_MODEL,
+          selectedOptionRemainsValid: 0.2,
+          optionSpaceRemainsViable: 0.4,
+          pAbstain: 0.1,
+        },
+      ],
+      failedChunks: [],
+      usage: [
+        {
+          modelId: DEFAULT_ARABIC_PRIMARY_MODEL,
+          inputTokens: 600,
+          cachedInputTokens: 100,
+          outputTokens: 0,
+          latencyMs: 12,
+          questionCount: 12,
+        },
+      ],
+    });
+
+    const provider = createMockWorkspaceProvider();
+    const { ctx } = createRuntimeContext(provider);
+
+    const state = createInitialAgentGraphState({
+      revalidation_wave_depth: 1,
+      regenerated_decision_ids: ["dec_child_regen_capped"],
+      master_ledger: {
+        dec_parent: parentIn,
+        dec_child_cutoff: childCutoff,
+        dec_child_rescore: childRescore,
+        dec_child_regen: childRegenFirst,
+        dec_child_regen_capped: childRegenCapped,
+      },
+    });
+
+    const res = await rawPostSettlementViabilityGateNode(state, ctx);
+    expect(res.status).toBe("COMPLETED");
+    expect(res.stateDelta.revalidation_wave_depth).toBe(2);
+    expect(res.stateDelta.cutoff_surviving_ids).toEqual(["dec_child_cutoff"]);
+    expect(res.stateDelta.prose_ref_sync_targets).toEqual([
+      { fileId: "doc-arch", headingSlug: "cutoff-sec", proseRefSyncOnly: true },
+    ]);
+    // RESCORE_EXISTING_OPTIONS strips rationaleAndPremises
+    const rescoreAsmp = res.stateDelta.assumptions?.find(
+      (a) => a.assumptionId === "dec_child_rescore",
+    );
+    expect(rescoreAsmp?.revalidationOrigin).toBe("ATMS_STALE_RESCORE");
+    for (const opt of rescoreAsmp?.neutralOptions ?? []) {
+      expect("rationaleAndPremises" in opt).toBe(false);
+    }
+    // <= 1 REGENERATE_OPTION_SPACE cap: dec_child_regen queued, already-regenerated dec_child_regen_capped deferred
+    expect(res.stateDelta.stale_regeneration_queue).toEqual(["dec_child_regen"]);
+    expect(res.stateDelta.regenerated_decision_ids).toEqual(["dec_child_regen"]);
+    expect(res.stateDelta.deferredStaleDecisionIds).toEqual(["dec_child_regen_capped"]);
+    expect(res.usage?.inputTokens).toBe(600);
+    expect(BigInt(res.actualTotalCostMicro ?? 0)).toBeGreaterThan(BigInt(0));
+
+    // Fail-closed error propagation on failedChunks
+    mockEvaluateSharedContextPredicates.mockResolvedValueOnce({
+      results: [],
+      failedChunks: [
+        {
+          chunkIndex: 0,
+          affectedIds: ["dec_child_cutoff"],
+          reason: "SYSTEM1_CHUNK_TRANSPORT_FAILURE",
+          statusCode: 503,
+          sanitizedMessage: "Upstream 503",
+        },
+      ],
+      usage: [],
+    });
+    await expect(rawPostSettlementViabilityGateNode(state, ctx)).rejects.toThrow(
+      /Post-settlement viability evaluation failed/,
+    );
+
+    // Metered wrapper enforces fail-closed MeteringServiceUnavailableError when Redis absent
+    await expect(postSettlementViabilityGateNode(state, ctx)).rejects.toBeInstanceOf(
+      MeteringServiceUnavailableError,
+    );
+  });
+
+  it("enforces Wave-4 deferredStaleDecisionIds and CORE_ARCHITECTURAL/isLoadBearing pre-commit HITL even when Wave 4 ready nodes exit via SEMANTIC_EARLY_CUTOFF", async () => {
+    const parentIn = createDecisionNode("dec_p", { lifecycleStatus: "IN" });
+    const readyCutoff = createDecisionNode("dec_ready_w4", {
+      lifecycleStatus: "STALE",
+      impactTier: "PERIPHERAL",
+      isLoadBearing: false,
+      dependsOn: ["dec_p"],
+      affectedSections: [{ fileId: "doc-arch", headingSlug: "ready" }],
+    });
+    const unreadyCoreGrandchild = createDecisionNode("dec_core_grandchild", {
+      lifecycleStatus: "STALE",
+      impactTier: "CORE_ARCHITECTURAL",
+      isLoadBearing: true,
+      dependsOn: ["dec_ready_w4"],
+      affectedSections: [{ fileId: "doc-arch", headingSlug: "core-gc" }],
+    });
+
+    mockEvaluateSharedContextPredicates.mockResolvedValueOnce({
+      results: [
+        {
+          pairOrDecisionId: "dec_ready_w4",
+          evaluatedByModelId: DEFAULT_ARABIC_PRIMARY_MODEL,
+          selectedOptionRemainsValid: 0.92,
+          optionSpaceRemainsViable: 0.91,
+          pAbstain: 0.02,
+        },
+      ],
+      failedChunks: [],
+      usage: [
+        {
+          modelId: DEFAULT_ARABIC_PRIMARY_MODEL,
+          inputTokens: 150,
+          cachedInputTokens: 0,
+          outputTokens: 0,
+          latencyMs: 5,
+          questionCount: 3,
+        },
+      ],
+    });
+
+    const provider = createMockWorkspaceProvider();
+    const { ctx } = createRuntimeContext(provider);
+
+    const wave3State = createInitialAgentGraphState({
+      revalidation_wave_depth: 3,
+      master_ledger: {
+        dec_p: parentIn,
+        dec_ready_w4: readyCutoff,
+        dec_core_grandchild: unreadyCoreGrandchild,
+      },
+    });
+
+    const res = await rawPostSettlementViabilityGateNode(wave3State, ctx);
+    expect(res.status).toBe("COMPLETED");
+    expect(res.stateDelta.revalidation_wave_depth).toBe(4);
+    expect(res.stateDelta.cutoff_surviving_ids).toEqual(["dec_ready_w4"]);
+    expect(res.stateDelta.deferredStaleDecisionIds).toEqual(["dec_core_grandchild"]);
+    expect(res.stateDelta.question_queue?.questions[0]?.questionId).toBe(
+      "dec_core_grandchild",
+    );
+    expect(res.stateDelta.unresolved_ledger?.[0]?.decisionId).toBe(
+      "dec_core_grandchild",
+    );
+    expect(gateGPSVG(applyStateDelta(wave3State, res.stateDelta))).toBe(
+      "hitl_clarification_node",
+    );
+  });
 });
 
 describe("Node 7: ledger_commit_node (resolution-and-ledger-nodes.ts)", () => {
@@ -672,7 +1489,7 @@ describe("Node 7: ledger_commit_node (resolution-and-ledger-nodes.ts)", () => {
     vi.clearAllMocks();
   });
 
-  it("commits approved decisions, recomputes W(d) for committed + connected parent nodes, writes v2.0 ledger, and emits vault_file_commit_required when ledger is encrypted", async () => {
+  it("commits approved decisions, recomputes W(d) for committed + connected parent nodes, and emits vault_file_commit_required with OCC tokens without writing plaintext SQL when ledger is encrypted", async () => {
     const parentNode = createDecisionNode("dec_parent", {
       couplingLevel: 1.5,
       rollbackCost: 1.5,
@@ -732,7 +1549,10 @@ describe("Node 7: ledger_commit_node (resolution-and-ledger-nodes.ts)", () => {
 
     const res = await ledgerCommitNode(state, ctx);
     expect(res.status).toBe("COMPLETED");
-    expect(writeSpy).toHaveBeenCalledTimes(1);
+    // Zero-Knowledge Vault Isolation: encrypted ledger MUST emit vault_file_commit_required and NEVER write plaintext to SQL
+    expect(writeSpy).not.toHaveBeenCalled();
+    expect(res.stateDelta.clearInvalidationMap).toBe(true);
+    expect(res.stateDelta.question_queue).toBeNull();
 
     const nextState = applyStateDelta(state, res.stateDelta);
     expect(nextState.master_ledger.dec_child_new).toBeDefined();
@@ -759,12 +1579,14 @@ describe("Node 7: ledger_commit_node (resolution-and-ledger-nodes.ts)", () => {
       { fileId: "doc-arch", headingSlug: "child" },
     ]);
 
-    // Encrypted decision ledger emits vault_file_commit_required SSE event
+    // Encrypted decision ledger emits vault_file_commit_required SSE event with OCC expectedVersion & expectedEtag
     const vaultEvent = events.find((e) => e.type === "vault_file_commit_required");
     expect(vaultEvent).toBeDefined();
     if (vaultEvent?.type === "vault_file_commit_required") {
       expect(vaultEvent.fileId).toBe("ledger-enc-id");
       expect(vaultEvent.relativePath).toBe("decisions.ledger.json");
+      expect(vaultEvent.expectedVersion).toBe(1);
+      expect(vaultEvent.expectedEtag).toBe("etag-ledger-1");
       const parsed = JSON.parse(vaultEvent.mergedContent) as {
         schemaVersion: string;
         nodes: Record<string, unknown>;
@@ -772,6 +1594,180 @@ describe("Node 7: ledger_commit_node (resolution-and-ledger-nodes.ts)", () => {
       expect(parsed.schemaVersion).toBe("2.1.0");
       expect(parsed.nodes.dec_child_new).toBeDefined();
     }
+  });
+
+  it("executes SQL OCC 1-shot Rebase on DecisionLedgerConflictError, compacts SUPERSEDED nodes, halts cutoff-aware invalidation traversal past cutoff survivors, and merges pendingHashRefreshes & full-ledger nogoods", async () => {
+    const priorOld = createDecisionNode("dec_old_root", {
+      lifecycleStatus: "STALE",
+      dependedBy: ["dec_survivor"],
+      affectedSections: [{ fileId: "doc-arch", headingSlug: "old-sec" }],
+    });
+    const cutoffSurvivor = createDecisionNode("dec_survivor", {
+      lifecycleStatus: "STALE",
+      dependsOn: ["dec_old_root"],
+      dependedBy: ["dec_grandchild_in"],
+      confirmationCount: 1,
+      affectedSections: [{ fileId: "doc-arch", headingSlug: "survivor-sec" }],
+    });
+    const untouchedGrandchild = createDecisionNode("dec_grandchild_in", {
+      lifecycleStatus: "IN",
+      dependsOn: ["dec_survivor"],
+      affectedSections: [{ fileId: "doc-arch", headingSlug: "grandchild-sec" }],
+    });
+    const concurrentRemoteNode = createDecisionNode("dec_remote_concurrent", {
+      lifecycleStatus: "IN",
+      affectedSections: [{ fileId: "doc-other", headingSlug: "remote" }],
+    });
+    const cosmeticNode = createDecisionNode("dec_cosmetic", {
+      lifecycleStatus: "IN",
+      affectedSections: [{ fileId: "doc-arch", headingSlug: "cosmetic", ownBodyHash: "1".repeat(32) }],
+    });
+
+    const readSpy = vi
+      .fn()
+      .mockResolvedValueOnce({
+        document: {
+          schemaVersion: "2.1.0" as const,
+          workspaceId: "ws-n678",
+          updatedAt: "2026-11-20T00:00:00.000Z",
+          nodes: {
+            dec_old_root: priorOld,
+            dec_survivor: cutoffSurvivor,
+            dec_grandchild_in: untouchedGrandchild,
+            dec_cosmetic: cosmeticNode,
+          },
+          edges: [],
+          nogoods: [],
+          taxonomy: null,
+        },
+        version: 3,
+        etag: "etag-v3",
+      })
+      .mockResolvedValueOnce({
+        document: {
+          schemaVersion: "2.1.0" as const,
+          workspaceId: "ws-n678",
+          updatedAt: "2026-11-20T00:01:00.000Z",
+          nodes: {
+            dec_old_root: priorOld,
+            dec_survivor: cutoffSurvivor,
+            dec_grandchild_in: untouchedGrandchild,
+            dec_cosmetic: cosmeticNode,
+            dec_remote_concurrent: concurrentRemoteNode,
+          },
+          edges: [],
+          nogoods: [],
+          taxonomy: null,
+        },
+        version: 4,
+        etag: "etag-v4",
+      });
+
+    const writeSpy = vi
+      .fn()
+      .mockRejectedValueOnce(new DecisionLedgerConflictError("OCC conflict at v3"))
+      .mockResolvedValueOnce({ etag: "etag-v5", version: 5 });
+
+    const provider = createMockWorkspaceProvider({
+      readDecisionLedger: readSpy,
+      writeDecisionLedger: writeSpy,
+    });
+    const { ctx } = createRuntimeContext(provider);
+
+    const state = createInitialAgentGraphState({
+      master_ledger: {
+        dec_old_root: priorOld,
+        dec_survivor: cutoffSurvivor,
+        dec_grandchild_in: untouchedGrandchild,
+        dec_cosmetic: cosmeticNode,
+      },
+      cutoff_surviving_ids: ["dec_survivor"],
+      prose_ref_sync_targets: [
+        { fileId: "doc-arch", headingSlug: "survivor-sec", proseRefSyncOnly: true },
+      ],
+      pendingHashRefreshes: [
+        {
+          decisionId: "dec_cosmetic",
+          fileId: "doc-arch",
+          headingSlug: "cosmetic",
+          previousOwnBodyHash: "1".repeat(32),
+          updatedOwnBodyHash: "9".repeat(32),
+        },
+      ],
+      pending_nogood_mutations: [
+        {
+          nogoodId: "ng_persisted",
+          conflictingAssignments: [
+            { decisionId: "dec_new_root", optionKey: "opt_new" },
+            { decisionId: "dec_cosmetic", optionKey: "opt_a" },
+          ],
+          conflictPrinciple: "Persisted nogood principle",
+          conceptTags: ["system_architecture"],
+          status: "ACTIVE",
+          source: "VERIFIED_RELATIONAL_CONFLICT",
+          confidence: 0.94,
+          rationale: "Verified conflict",
+          createdAt: "2026-11-20T00:00:00.000Z",
+        },
+      ],
+      scored_decisions: [
+        {
+          decisionId: "dec_new_root",
+          topicSlug: "new_root",
+          questionPrompt: "Select new root",
+          conceptTags: ["system_architecture"],
+          status: "APPROVED_DIRECT",
+          provenance: "SYSTEM1_DIRECT_APS" as never, // legacy provenance normalized to provider-agnostic SYSTEM1_PRIMARY_DIRECT
+          selectedOptionKey: "opt_new",
+          reopenedFromDecisionId: "dec_old_root",
+          affectedSections: [{ fileId: "doc-arch", headingSlug: "new-sec" }],
+        },
+      ],
+    });
+
+    const res = await ledgerCommitNode(state, ctx);
+    expect(res.status).toBe("COMPLETED");
+    expect(readSpy).toHaveBeenCalledTimes(2);
+    expect(writeSpy).toHaveBeenCalledTimes(2);
+    expect(writeSpy).toHaveBeenNthCalledWith(1, expect.anything(), {
+      expectedVersion: 3,
+      expectedEtag: "etag-v3",
+    });
+    expect(writeSpy).toHaveBeenNthCalledWith(2, expect.anything(), {
+      expectedVersion: 4,
+      expectedEtag: "etag-v4",
+    });
+
+    const committedDoc = writeSpy.mock.calls[1][0] as ProviderDecisionLedgerDocument;
+    expect(committedDoc.schemaVersion).toBe("2.1.0");
+    // Rebase preserved concurrent remote commit
+    expect(committedDoc.nodes?.dec_remote_concurrent).toBeDefined();
+    // Provider-agnostic provenance emitted
+    expect(committedDoc.nodes?.dec_new_root?.provenance).toBe("SYSTEM1_PRIMARY_DIRECT");
+    // SUPERSEDED compaction + OVERRIDES edge
+    expect(committedDoc.nodes?.dec_old_root?.lifecycleStatus).toBe("SUPERSEDED");
+    expect(committedDoc.nodes?.dec_old_root?.supersededByDecisionId).toBe("dec_new_root");
+    expect(committedDoc.edges).toContainEqual(
+      expect.objectContaining({
+        sourceDecisionId: "dec_new_root",
+        targetDecisionId: "dec_old_root",
+        relation: "OVERRIDES",
+      }),
+    );
+    // Cutoff survivor restored STALE -> IN with confirmationCount incremented (1 -> 2)
+    expect(committedDoc.nodes?.dec_survivor?.lifecycleStatus).toBe("IN");
+    expect(committedDoc.nodes?.dec_survivor?.confirmationCount).toBe(2);
+    // Cosmetic hash refresh applied and queue cleared
+    expect(committedDoc.nodes?.dec_cosmetic?.affectedSections[0]?.ownBodyHash).toBe("9".repeat(32));
+    expect(res.stateDelta.pendingHashRefreshes).toEqual([]);
+    expect(res.stateDelta.pending_nogood_mutations).toEqual([]);
+    expect(committedDoc.nogoods?.some((n) => n.nogoodId === "ng_persisted")).toBe(true);
+
+    // Cutoff-aware invalidation_map: dec_survivor gets proseRefSyncOnly=true, and downstream dec_grandchild_in is NOT invalidated!
+    expect(res.stateDelta.invalidation_map?.dec_survivor).toEqual([
+      { fileId: "doc-arch", headingSlug: "survivor-sec", proseRefSyncOnly: true },
+    ]);
+    expect(res.stateDelta.invalidation_map?.dec_grandchild_in).toBeUndefined();
   });
 
   it("rejects committing a decision that introduces a dependency cycle before writing decisions.ledger.json", async () => {
@@ -1061,6 +2057,94 @@ describe("Node 8: workspace_mutator_node (document-writer-node.ts — BUG-03, Pe
       action: "updated",
     });
   });
+
+  it("filters IN-only ledger governance, runs proseRefSyncOnly mode, surfaces deferredStaleDecisionIds details, populates expectedVersion/expectedEtag on encrypted commits, and returns exact/zero usage", async () => {
+    let capturedSystem = "";
+    let capturedPrompt = "";
+    mockExecuteStreamingGeneration.mockImplementationOnce(
+      async (params: { system: string; prompt: string }) => {
+        capturedSystem = params.system;
+        capturedPrompt = params.prompt;
+        return {
+          text: Promise.resolve("## architecture\nSynchronized prose references."),
+          usage: Promise.resolve({ inputTokens: 140, outputTokens: 50, totalTokens: 190 }),
+          executedModelId: "google/gemini-4-argon",
+        };
+      },
+    );
+
+    const encTree: WorkspaceTreeEntry[] = [
+      {
+        fileId: "doc-arch",
+        parentFolderId: null,
+        title: "Architecture",
+        relativePath: "docs/architecture.md",
+        isFolder: false,
+        isEncrypted: true,
+        isAiExcluded: false,
+        artifactRole: "document",
+        etag: "etag-enc-7",
+        version: 7,
+        updatedAt: "2026-11-20T00:00:00.000Z",
+      },
+    ];
+    const provider = createMockWorkspaceProvider({
+      listWorkspaceTree: vi.fn(async () => encTree),
+    });
+    const { ctx, events } = createRuntimeContext(provider, {
+      permissionMode: "full_auto",
+    });
+
+    const state = createInitialAgentGraphState({
+      master_ledger: {
+        dec_active: createDecisionNode("dec_active", {
+          lifecycleStatus: "IN",
+          topicSlug: "active_protocol",
+          affectedSections: [{ fileId: "doc-arch", headingSlug: "architecture" }],
+        }),
+        dec_superseded: createDecisionNode("dec_superseded", {
+          lifecycleStatus: "SUPERSEDED",
+          topicSlug: "obsolete_protocol",
+          affectedSections: [{ fileId: "doc-arch", headingSlug: "architecture" }],
+        }),
+        dec_deferred: createDecisionNode("dec_deferred", {
+          lifecycleStatus: "STALE",
+          topicSlug: "deferred_cache_sync",
+          affectedSections: [{ fileId: "doc-cache", headingSlug: "ttl" }],
+        }),
+      },
+      prose_ref_sync_targets: [
+        { fileId: "doc-arch", headingSlug: "architecture", proseRefSyncOnly: true },
+      ],
+      deferredStaleDecisionIds: ["dec_active", "dec_deferred"],
+    });
+
+    const res = await rawWorkspaceMutatorNode(state, ctx);
+    expect(res.status).toBe("COMPLETED");
+    expect(capturedSystem).toContain("prose-reference synchronization");
+    expect(capturedPrompt).toContain("proseRefSyncOnly");
+    expect(capturedPrompt).toContain("dec_active");
+    expect(capturedPrompt).not.toContain("dec_superseded");
+    expect(res.usage).toEqual({
+      inputTokens: 140,
+      outputTokens: 50,
+      executedModelId: "google/gemini-4-argon",
+    });
+    expect(res.stateDelta.messages?.[0].content).toContain("1 deferred STALE decision(s)");
+    expect(res.stateDelta.messages?.[0].content).toContain("deferred_cache_sync");
+    expect(res.stateDelta.messages?.[0].content).toContain("(doc-cache, ttl)");
+    expect(res.stateDelta.messages?.[0].content).not.toContain("active_protocol");
+    expect(events[0]).toMatchObject({
+      type: "vault_file_commit_required",
+      fileId: "doc-arch",
+      expectedVersion: 7,
+      expectedEtag: "etag-enc-7",
+    });
+
+    // Zero targets -> zero token usage and zero LLM calls
+    const zeroRes = await rawWorkspaceMutatorNode(createInitialAgentGraphState(), ctx);
+    expect(zeroRes.usage).toEqual({ inputTokens: 0, outputTokens: 0 });
+  });
 });
 
 describe("Cross-Contract Pipeline Handoff: Node 1 -> 2 -> 3 -> 4 -> 5 -> 6 -> 7 -> 8 (Real applyStateDelta)", () => {
@@ -1131,7 +2215,7 @@ describe("Cross-Contract Pipeline Handoff: Node 1 -> 2 -> 3 -> 4 -> 5 -> 6 -> 7 
     const extractedId = state.assumptions[0].assumptionId;
 
     // Node 4: Conflict & Weight Gate
-    const n4 = await conflictAndWeightGateNode(state, ctx);
+    const n4 = await rawConflictAndWeightGateNode(state, ctx);
     state = applyStateDelta(state, n4.stateDelta);
     expect(state.question_queue).toBeNull();
 

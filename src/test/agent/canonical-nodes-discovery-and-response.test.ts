@@ -43,10 +43,24 @@ import {
   resolveVaultRefJustInTime,
 } from "@/lib/vault/ephemeral-memory-map";
 
+import {
+  DEFAULT_ARABIC_PRIMARY_MODEL,
+  type SystemOneSharedContextRequest,
+  type SystemOneSharedContextResult,
+} from "@/lib/jev/client";
+
 const mockExecuteStructuredGeneration = vi.hoisted(() => vi.fn());
 const mockExecuteToolAgentGeneration = vi.hoisted(() => vi.fn());
 const mockExecuteStreamingGeneration = vi.hoisted(() => vi.fn());
 const mockGetApiKeys = vi.hoisted(() => vi.fn<() => string[]>());
+const mockEvaluateSharedContextPredicates = vi.hoisted(() =>
+  vi.fn<
+    (
+      request: SystemOneSharedContextRequest,
+      options?: { readonly abortSignal?: AbortSignal },
+    ) => Promise<SystemOneSharedContextResult>
+  >(),
+);
 
 vi.mock("@/lib/ai/client", () => ({
   executeStructuredGeneration: mockExecuteStructuredGeneration,
@@ -57,6 +71,38 @@ vi.mock("@/lib/ai/client", () => ({
 vi.mock("@/lib/ai/key-rotation", () => ({
   getApiKeys: mockGetApiKeys,
 }));
+
+vi.mock("@/lib/jev/client", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/lib/jev/client")>();
+  return {
+    ...actual,
+    createSystemOneProvider: vi.fn((config) => {
+      const realProvider = actual.createSystemOneProvider(config);
+      return {
+        ...realProvider,
+        resolveEffectiveLocale:
+          realProvider.resolveEffectiveLocale.bind(realProvider),
+        getActiveMaxQuestionsPerRequest:
+          realProvider.getActiveMaxQuestionsPerRequest.bind(realProvider),
+        setEmpiricalEceDegraded:
+          realProvider.setEmpiricalEceDegraded.bind(realProvider),
+        evaluateDecisionsPass1:
+          realProvider.evaluateDecisionsPass1.bind(realProvider),
+        evaluateComparativePass2:
+          realProvider.evaluateComparativePass2.bind(realProvider),
+        evaluateSharedContextPredicates: (
+          request: SystemOneSharedContextRequest,
+          options?: { readonly abortSignal?: AbortSignal },
+        ) => {
+          if (mockEvaluateSharedContextPredicates.getMockImplementation()) {
+            return mockEvaluateSharedContextPredicates(request, options);
+          }
+          return realProvider.evaluateSharedContextPredicates(request, options);
+        },
+      };
+    }),
+  };
+});
 
 function createDecisionNode(
   decisionId: string,
@@ -362,6 +408,8 @@ describe("Node 1: intent_and_scope_router_node (orchestrator-node.ts)", () => {
         intent: "CONFLICTING_OVERRIDE",
         rationale: "User requested replacing prior database decision.",
       },
+      usage: { inputTokens: 120, outputTokens: 25, totalTokens: 145 },
+      executedModelId: "google/gemini-4-argon",
     });
 
     const provider = createMockWorkspaceProvider();
@@ -381,6 +429,13 @@ describe("Node 1: intent_and_scope_router_node (orchestrator-node.ts)", () => {
 
     const res = await intentAndScopeRouterNode(state, ctx);
     expect(res.stateDelta.classified_intent).toBe("CONFLICTING_OVERRIDE");
+    expect(res.stateDelta.replaceMasterLedger).toBe(true);
+    expect(res.stateDelta.resetSearchLoopCount).toBe(true);
+    expect(res.usage).toEqual({
+      inputTokens: 120,
+      outputTokens: 25,
+      executedModelId: "google/gemini-4-argon",
+    });
     expect(mockExecuteStructuredGeneration).toHaveBeenCalledWith(
       expect.objectContaining({
         modelId: "google/gemini-4-argon",
@@ -392,6 +447,119 @@ describe("Node 1: intent_and_scope_router_node (orchestrator-node.ts)", () => {
     mockExecuteStructuredGeneration.mockRejectedValueOnce(abortErr);
     await expect(intentAndScopeRouterNode(state, ctx)).rejects.toThrow("Aborted");
   });
+
+  it("resets turn-scoped HTMS channels, preserves pendingHashRefreshes across turns, hydrates redacted cycle-scoped nogoods, and fails closed outside NODE_ENV=test", async () => {
+    const provider = createMockWorkspaceProvider({
+      readDecisionLedger: vi.fn(async () => ({
+        document: {
+          schemaVersion: "2.1.0" as const,
+          workspaceId: "ws-wave32",
+          updatedAt: "2026-11-20T00:00:00.000Z",
+          nodes: { dec_a: createDecisionNode("dec_a"), dec_b: createDecisionNode("dec_b") },
+          edges: [],
+          nogoods: [
+            {
+              nogoodId: "ng_1",
+              conflictingAssignments: [
+                { decisionId: "dec_a", optionKey: "opt_a" },
+                { decisionId: "dec_b", optionKey: "opt_b" },
+              ],
+              conflictPrinciple: "Incompatible with TopSecretVaultCipherPhrase",
+              conceptTags: ["system_architecture"],
+              status: "ACTIVE" as const,
+              source: "VERIFIED_RELATIONAL_CONFLICT" as const,
+              confidence: 0.95,
+              rationale: "Conflict referencing TopSecretVaultCipherPhrase",
+              createdAt: "2026-11-20T00:00:00.000Z",
+            },
+          ],
+          taxonomy: null,
+        },
+        version: 1,
+        etag: "etag-ledger-1",
+      })),
+    });
+
+    const { ctx } = createRuntimeContext(provider);
+
+    await runWithEphemeralVaultScope(async () => {
+      storeEphemeralVaultSection(
+        "doc-secret",
+        "vault",
+        "TopSecretVaultCipherPhrase",
+      );
+
+      const carriedRefresh = {
+        decisionId: "dec_a",
+        fileId: "doc-arch",
+        headingSlug: "overview",
+        previousOwnBodyHash: "1".repeat(32),
+        updatedOwnBodyHash: "2".repeat(32),
+      };
+      const dirtyState = createInitialAgentGraphState({
+        user_request: {
+          prompt: "Explain architecture",
+          workspaceId: "ws-wave32",
+          turnId: "turn-reset",
+          targetFileIds: ["doc-arch"],
+          permissionMode: "safe",
+          selectedSystem2ModelId: "google/gemini-3.8-flash",
+        },
+        search_loop_count: 3,
+        revalidation_wave_depth: 3,
+        cutoff_surviving_ids: ["dec_old"],
+        stale_regeneration_queue: ["dec_stale"],
+        regenerated_decision_ids: ["dec_regen"],
+        deferredStaleDecisionIds: ["dec_def"],
+        prose_ref_sync_targets: [{ fileId: "doc-arch", headingSlug: "overview", proseRefSyncOnly: true }],
+        pending_nogood_mutations: [],
+        searchLoopOrigin: "G05_VACUUM",
+        bypassRelationalLinkingForStaleChild: true,
+        pendingHashRefreshes: [carriedRefresh],
+      });
+
+      const res = await intentAndScopeRouterNode(dirtyState, ctx);
+      const next = applyStateDelta(dirtyState, res.stateDelta);
+
+      expect(next.search_loop_count).toBe(0);
+      expect(next.revalidation_wave_depth).toBe(0);
+      expect(next.cutoff_surviving_ids).toEqual([]);
+      expect(next.stale_regeneration_queue).toEqual([]);
+      expect(next.regenerated_decision_ids).toEqual([]);
+      expect(next.deferredStaleDecisionIds).toEqual([]);
+      expect(next.prose_ref_sync_targets).toEqual([]);
+      expect(next.searchLoopOrigin).toBeNull();
+      expect(next.bypassRelationalLinkingForStaleChild).toBe(false);
+      // Pending cosmetic hash refreshes MUST survive Node 1 until flushed by Node 7
+      expect(next.pendingHashRefreshes).toEqual([carriedRefresh]);
+      // Cycle-scoped nogoods hydrated & vault-redacted
+      expect(next.nogoods).toHaveLength(1);
+      expect(next.nogoods[0].conflictPrinciple).not.toContain("TopSecretVaultCipherPhrase");
+    });
+
+    // Fail-closed outside NODE_ENV === "test" when no API keys are configured
+    const originalNodeEnv = process.env.NODE_ENV;
+    try {
+      (process.env as { NODE_ENV?: string }).NODE_ENV = "production";
+      await expect(
+        intentAndScopeRouterNode(
+          createInitialAgentGraphState({
+            user_request: {
+              prompt: "Analyze architecture",
+              workspaceId: "ws-wave32",
+              turnId: "turn-fc",
+              targetFileIds: [],
+              permissionMode: "safe",
+              selectedSystem2ModelId: "google/gemini-3.8-flash",
+            },
+          }),
+          ctx,
+        ),
+      ).rejects.toThrow(/No AI API keys configured/);
+    } finally {
+      (process.env as { NODE_ENV?: string }).NODE_ENV = originalNodeEnv;
+    }
+  });
 });
 
 describe("Node 2: search_discovery_node (search-nodes.ts — 8-Tool Dual Toolset & BUG-07)", () => {
@@ -400,6 +568,7 @@ describe("Node 2: search_discovery_node (search-nodes.ts — 8-Tool Dual Toolset
   beforeEach(() => {
     vi.clearAllMocks();
     mockGetApiKeys.mockReturnValue([]);
+    mockEvaluateSharedContextPredicates.mockReset();
     delete process.env.GEMINI_API_KEY;
   });
 
@@ -478,6 +647,8 @@ describe("Node 2: search_discovery_node (search-nodes.ts — 8-Tool Dual Toolset
         return {
           text: "Discovered crypto and sync sections plus governing ledger node.",
           steps,
+          usage: { inputTokens: 300, outputTokens: 80, totalTokens: 380 },
+          executedModelId: "google/gemini-4-argon",
         };
       },
     );
@@ -539,8 +710,14 @@ describe("Node 2: search_discovery_node (search-nodes.ts — 8-Tool Dual Toolset
       breadcrumb: ["Security", "Crypto"],
       textExcerpt: "AES-256-GCM cipher parameters",
       vaultRef: undefined,
+      evidenceKind: "section_body",
     });
     expect(res.stateDelta.search_loop_count).toBe(1);
+    expect(res.usage).toEqual({
+      inputTokens: 300,
+      outputTokens: 80,
+      executedModelId: "google/gemini-4-argon",
+    });
   });
 
   it("increments search_loop_count additively across repeated runs and clamps at MAX_SEARCH_LOOPS (3) via applyStateDelta", async () => {
@@ -584,6 +761,165 @@ describe("Node 2: search_discovery_node (search-nodes.ts — 8-Tool Dual Toolset
 
     expect(state.local_inspection_state).toContain("doc-arch#overview");
     expect(state.search_report.evidenceItems).toHaveLength(1);
+  });
+
+  it("executes Post-Node 2 O(N) Lazy Semantic Drift Guard: hydrates mismatched heading_stub, transitions semantic drift IN -> STALE + enqueues stale_regeneration_queue for FAST_LOCAL_EDIT, stages cosmetic pendingHashRefreshes with 0 DB writes, and fails closed on DRIFT_CHECK failure", async () => {
+    const oldHash = "a".repeat(32);
+    const newHash = "f".repeat(32);
+    const readSectionSpy = vi.fn(
+      async (fileId: string, headingSlug: string): Promise<SectionReadResult> => ({
+        fileId,
+        headingSlug,
+        breadcrumb: "Architecture > Overview",
+        contentOrVaultRef: "Switched storage to MongoDB document engine.",
+        isVaultRef: true,
+        sectionHash: "sec-hash-new",
+        ownBodyHash: newHash,
+        fileEtag: "etag-2",
+        fileVersion: 2,
+      }),
+    );
+    const writeLedgerSpy = vi.fn();
+    const provider = createMockWorkspaceProvider({
+      listHeadingsTree: vi.fn(async (): Promise<Record<string, HeadingNode[]>> => ({
+        "doc-arch": [
+          {
+            headingSlug: "overview",
+            title: "Overview",
+            level: 2,
+            breadcrumb: "Architecture > Overview",
+            startLine: 1,
+            endLine: 10,
+            startOffset: 0,
+            endOffset: 100,
+            contentHash: "1".repeat(64),
+            ownBodyHash: newHash,
+          },
+        ],
+      })),
+      readSectionByHeading: readSectionSpy,
+      writeDecisionLedger: writeLedgerSpy,
+    });
+
+    const governedNode = createDecisionNode("dec_gov_storage", {
+      lifecycleStatus: "IN",
+      affectedSections: [
+        { fileId: "doc-arch", headingSlug: "overview", ownBodyHash: oldHash },
+      ],
+    });
+
+    // 1. Confirmed semantic drift on FAST_LOCAL_EDIT -> IN -> STALE, semanticDrift=true, stale_regeneration_queue populated, 0 DB writes
+    mockEvaluateSharedContextPredicates.mockResolvedValueOnce({
+      results: [
+        {
+          pairOrDecisionId: "dec_gov_storage",
+          evaluatedByModelId: DEFAULT_ARABIC_PRIMARY_MODEL,
+          sectionEditInvalidatesDecision: 0.88,
+        },
+      ],
+      failedChunks: [],
+      usage: [
+        {
+          modelId: DEFAULT_ARABIC_PRIMARY_MODEL,
+          inputTokens: 500,
+          cachedInputTokens: 100,
+          outputTokens: 0,
+          latencyMs: 12,
+          questionCount: 1,
+        },
+      ],
+    });
+
+    const { ctx } = createRuntimeContext(provider);
+
+    await runWithEphemeralVaultScope(async () => {
+      const fastEditState = createInitialAgentGraphState({
+        classified_intent: "FAST_LOCAL_EDIT",
+        master_ledger: { dec_gov_storage: governedNode },
+        user_request: {
+          prompt: "Polish wording in overview",
+          workspaceId: "ws-wave32",
+          turnId: "turn-drift",
+          targetFileIds: ["doc-arch"],
+          permissionMode: "semi_auto",
+          selectedSystem2ModelId: "google/gemini-3.8-flash",
+        },
+      });
+
+      const driftRes = await rawSearchDiscoveryNode(fastEditState, ctx);
+      expect(driftRes.status).toBe("COMPLETED");
+      expect(readSectionSpy).toHaveBeenCalledWith("doc-arch", "overview");
+      expect(writeLedgerSpy).not.toHaveBeenCalled();
+
+      // Vault section replaced with opaque vault_ref:// pointer (zero plaintext in state)
+      const hydratedBody = driftRes.stateDelta.search_report?.evidenceItems.find(
+        (e) => e.evidenceKind === "section_body",
+      );
+      expect(hydratedBody?.vaultRef).toMatch(/^vault_ref:\/\//);
+      expect(hydratedBody?.textExcerpt).toMatch(/^vault_ref:\/\//);
+
+      expect(driftRes.stateDelta.master_ledger?.dec_gov_storage?.lifecycleStatus).toBe("STALE");
+      expect(driftRes.stateDelta.master_ledger?.dec_gov_storage?.semanticDrift).toBe(true);
+      expect(driftRes.stateDelta.stale_regeneration_queue).toEqual(["dec_gov_storage"]);
+      expect(driftRes.usage?.inputTokens).toBe(500);
+      expect(driftRes.usage?.cachedInputTokens).toBe(100);
+      expect(BigInt(driftRes.actualTotalCostMicro ?? 0)).toBeGreaterThan(BigInt(0));
+
+      // 2. Cosmetic edit (< 0.5) -> stages pendingHashRefreshes with 0 DB writes and keeps node IN
+      mockEvaluateSharedContextPredicates.mockResolvedValueOnce({
+        results: [
+          {
+            pairOrDecisionId: "dec_gov_storage",
+            evaluatedByModelId: DEFAULT_ARABIC_PRIMARY_MODEL,
+            sectionEditInvalidatesDecision: 0.12,
+          },
+        ],
+        failedChunks: [],
+        usage: [
+          {
+            modelId: DEFAULT_ARABIC_PRIMARY_MODEL,
+            inputTokens: 200,
+            cachedInputTokens: 0,
+            outputTokens: 0,
+            latencyMs: 8,
+            questionCount: 1,
+          },
+        ],
+      });
+
+      const cosmeticRes = await rawSearchDiscoveryNode(fastEditState, ctx);
+      expect(cosmeticRes.stateDelta.master_ledger).toBeUndefined();
+      expect(cosmeticRes.stateDelta.stale_regeneration_queue).toBeUndefined();
+      expect(cosmeticRes.stateDelta.pendingHashRefreshes).toEqual([
+        {
+          decisionId: "dec_gov_storage",
+          fileId: "doc-arch",
+          headingSlug: "overview",
+          previousOwnBodyHash: oldHash,
+          updatedOwnBodyHash: newHash,
+        },
+      ]);
+      expect(writeLedgerSpy).not.toHaveBeenCalled();
+
+      // 3. Fail-Closed when DRIFT_CHECK returns failedChunks
+      mockEvaluateSharedContextPredicates.mockResolvedValueOnce({
+        results: [],
+        failedChunks: [
+          {
+            chunkIndex: 0,
+            affectedIds: ["dec_gov_storage"],
+            reason: "SYSTEM1_CHUNK_TRANSPORT_FAILURE",
+            statusCode: 503,
+            sanitizedMessage: "Upstream 503",
+          },
+        ],
+        usage: [],
+      });
+
+      await expect(rawSearchDiscoveryNode(fastEditState, ctx)).rejects.toThrow(
+        /DRIFT_CHECK failed/,
+      );
+    });
   });
 });
 
@@ -729,5 +1065,111 @@ describe("Node 9: direct_response_node (direct-response-node.ts) & Node 1 -> 2 -
     state = applyStateDelta(state, n9.stateDelta);
     expect(state.messages.map((m) => m.role)).toEqual(["user", "assistant"]);
     expect(state.messages[1].content).toContain("Active ATMS decisions: 1.");
+  });
+
+  it("propagates fullStream part.type=error fail-closed, filters IN-only ledger context with CONSTRAINED_BY_PRIOR & deferredStaleDecisionIds details, and emits terminal update SSE on offline response", async () => {
+    const provider = createMockWorkspaceProvider();
+    const { ctx, events } = createRuntimeContext(provider);
+
+    const activeNode = createDecisionNode("dec_active_in", {
+      lifecycleStatus: "IN",
+      topicSlug: "active_topic",
+      selectedOptionKey: "opt_in",
+    });
+    const staleDeferredNode = createDecisionNode("dec_stale_def", {
+      lifecycleStatus: "STALE",
+      topicSlug: "deferred_cache_policy",
+      affectedSections: [{ fileId: "doc-cache", headingSlug: "ttl-rules" }],
+    });
+    const supersededNode = createDecisionNode("dec_old_sup", {
+      lifecycleStatus: "SUPERSEDED",
+      topicSlug: "retired_topic",
+    });
+
+    const baseState = createInitialAgentGraphState({
+      classified_intent: "DECISION_LEDGER_QUERY",
+      user_request: {
+        prompt: "What decisions currently govern the architecture?",
+        workspaceId: "ws-wave32",
+        turnId: "turn-n9-advisory",
+        targetFileIds: [],
+        permissionMode: "safe",
+        selectedSystem2ModelId: "google/gemini-4-argon",
+      },
+      master_ledger: {
+        dec_active_in: activeNode,
+        dec_stale_def: staleDeferredNode,
+        dec_old_sup: supersededNode,
+      },
+      assumptions: [
+        {
+          assumptionId: "asmp_shielded",
+          statement: "Attempted collateral switch",
+          intentType: "INFERRED_COLLATERAL_ASSUMPTION",
+          conceptTags: ["system_architecture"],
+          affectedSections: [],
+          dependsOn: ["dec_active_in"],
+          constrainedByPrior: true,
+        },
+      ],
+      deferredStaleDecisionIds: ["dec_active_in", "dec_stale_def"],
+    });
+
+    // 1. Offline path emits terminal update SSE event, filters settled IN dec_active_in out of deferredStaleDecisionIds, and surfaces deferred STALE topicSlug + [fileId#headingSlug]
+    const offlineRes = await rawDirectResponseNode(baseState, ctx);
+    expect(offlineRes.status).toBe("COMPLETED");
+    expect(events.filter((e) => e.type === "update")).toHaveLength(1);
+    expect(offlineRes.stateDelta.messages?.[0].content).toContain("deferred_cache_policy");
+    expect(offlineRes.stateDelta.messages?.[0].content).toContain("doc-cache#ttl-rules");
+    expect(offlineRes.stateDelta.messages?.[0].content).not.toContain("active_topic");
+
+    // 2. Online fullStream filters IN-only ledger, includes CONSTRAINED_BY_PRIOR & STALE-only deferred advisory, and propagates cachedInputTokens & reasoningTokens
+    mockGetApiKeys.mockReturnValue(["test-gemini-key"]);
+    let capturedPrompt = "";
+    mockExecuteStreamingGeneration.mockImplementationOnce(async (params: { prompt: string }) => {
+      capturedPrompt = params.prompt;
+      return {
+        fullStream: (async function* () {
+          yield { type: "text-delta", textDelta: "Grounded answer." };
+        })(),
+        usage: Promise.resolve({
+          inputTokens: 180,
+          outputTokens: 40,
+          cachedInputTokens: 60,
+          reasoningTokens: 25,
+          totalTokens: 245,
+        }),
+        executedModelId: "google/gemini-4-argon",
+      };
+    });
+
+    const onlineRes = await rawDirectResponseNode(baseState, ctx);
+    expect(capturedPrompt).toContain("dec_active_in");
+    expect(capturedPrompt).not.toContain("dec_old_sup");
+    expect(capturedPrompt).toContain("[CONSTRAINED_BY_PRIOR] asmp_shielded");
+    expect(capturedPrompt).toContain("deferred_cache_policy");
+    expect(capturedPrompt).toContain("doc-cache#ttl-rules");
+    expect(capturedPrompt).not.toContain("dec_active_in (active_topic)");
+    expect(onlineRes.usage).toEqual({
+      inputTokens: 180,
+      outputTokens: 40,
+      cachedInputTokens: 60,
+      reasoningTokens: 25,
+      executedModelId: "google/gemini-4-argon",
+    });
+
+    // 3. fullStream error part fails closed (propagates error into withMeteredNodeGate for 100% refund)
+    mockExecuteStreamingGeneration.mockResolvedValueOnce({
+      fullStream: (async function* () {
+        yield { type: "text-delta", textDelta: "Partial..." };
+        yield { type: "error", error: new Error("Upstream stream reset 503") };
+      })(),
+      usage: Promise.resolve({ inputTokens: 50, outputTokens: 5, totalTokens: 55 }),
+      executedModelId: "google/gemini-4-argon",
+    });
+
+    await expect(rawDirectResponseNode(baseState, ctx)).rejects.toThrow(
+      "Upstream stream reset 503",
+    );
   });
 });

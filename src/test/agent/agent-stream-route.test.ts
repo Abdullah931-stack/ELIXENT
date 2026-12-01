@@ -476,12 +476,17 @@ describe("POST /api/agent/stream Route Handler", () => {
   });
 
   describe("6. Native Checkpoint Resumption (resumeFromCheckpoint)", () => {
-    it("should invoke elixentAgentGraph with native resumeFromCheckpoint and clarification_answers when resumePayload is provided", async () => {
+    it("should invoke elixentAgentGraph with native resumeFromCheckpoint and validated ClarificationResponseSchema when resumePayload is provided", async () => {
       graphConfigState.chunksToEmit = [{ resumed: true }];
 
       const resumePayload = {
-        questionId: "dec_cache_ttl",
-        selectedOptionKey: "redis_ttl_300s",
+        answers: [
+          {
+            questionId: "dec_cache_ttl",
+            selectedOptionKey: "redis_ttl_300s",
+            overrideReason: "REQUIREMENT_PIVOT" as const,
+          },
+        ],
       };
 
       const req = new Request("http://localhost:3000/api/agent/stream", {
@@ -496,6 +501,7 @@ describe("POST /api/agent/stream Route Handler", () => {
       });
 
       const res = await route.POST(req);
+      expect(res.status).toBe(200);
       await readStreamToText(res);
 
       expect(graphConfigState.lastInput).toEqual({
@@ -504,6 +510,50 @@ describe("POST /api/agent/stream Route Handler", () => {
           clarification_answers: resumePayload,
         },
       });
+    });
+
+    it("should accept { resumeReason: 'INSUFFICIENT_CREDITS' } resumePayload for credit-top-up resumption", async () => {
+      graphConfigState.chunksToEmit = [{ resumed: true }];
+      const resumePayload = { resumeReason: "INSUFFICIENT_CREDITS" as const };
+
+      const req = new Request("http://localhost:3000/api/agent/stream", {
+        method: "POST",
+        body: JSON.stringify({
+          threadId: "thread-credit-resume",
+          projectId: "project-xyz",
+          targetFileIds: ["file-1"],
+          resumePayload,
+        }),
+        headers: { "Content-Type": "application/json" },
+      });
+
+      const res = await route.POST(req);
+      expect(res.status).toBe(200);
+      await readStreamToText(res);
+
+      expect(graphConfigState.lastInput).toEqual({
+        resumeFromCheckpoint: true,
+        stateOverrides: {
+          clarification_answers: resumePayload,
+        },
+      });
+    });
+
+    it("should return 400 when resumePayload violates AgentStreamResumePayloadSchema (untyped object or primitive)", async () => {
+      const req = new Request("http://localhost:3000/api/agent/stream", {
+        method: "POST",
+        body: JSON.stringify({
+          threadId: "thread-invalid-resume",
+          projectId: "project-xyz",
+          targetFileIds: ["file-1"],
+          resumePayload: { questionId: "dec_1", selectedOptionKey: "opt_a" },
+        }),
+        headers: { "Content-Type": "application/json" },
+      });
+
+      const res = await route.POST(req);
+      expect(res.status).toBe(400);
+      expect(res.headers.get("Content-Type")).toBe("application/problem+json");
     });
   });
 
@@ -786,14 +836,31 @@ describe("POST /api/agent/stream Route Handler", () => {
       expect(parseFail.success).toBe(false);
     });
 
-    it("should accept resumePayload containing primitives, arrays, and nested structures", () => {
-      for (const resumePayload of [
-        "simple-string",
-        42,
-        true,
-        ["step1", "step2"],
-        { decisionId: "d1", choice: "retry", metadata: { score: 0.95 } },
-      ]) {
+    it("should enforce strict AgentStreamResumePayloadSchema (accepts ClarificationResponseSchema & INSUFFICIENT_CREDITS, rejects arbitrary primitives/arrays/untyped objects)", () => {
+      const validPayloads = [
+        {
+          answers: [
+            {
+              questionId: "dec_1",
+              selectedOptionKey: "opt_a",
+              customNotes: "Fits our latency budget",
+              overrideReason: "REQUIREMENT_PIVOT",
+            },
+          ],
+        },
+        {
+          answers: [
+            {
+              questionId: "dec_2",
+              selectedOptionKey: "opt_b",
+              overrideReason: "MODEL_ASSESSMENT_ERROR",
+            },
+          ],
+        },
+        { resumeReason: "INSUFFICIENT_CREDITS" },
+      ];
+
+      for (const resumePayload of validPayloads) {
         const result = parseAgentStreamPayload({
           threadId: "th-resume",
           projectId: "proj-1",
@@ -801,6 +868,24 @@ describe("POST /api/agent/stream Route Handler", () => {
           resumePayload,
         });
         expect(result.success).toBe(true);
+      }
+
+      for (const invalidResumePayload of [
+        "simple-string",
+        42,
+        true,
+        ["step1", "step2"],
+        { decisionId: "d1", choice: "retry" },
+        { resumeReason: "UNKNOWN_REASON" },
+        { answers: [{ questionId: "dec_3", selectedOptionKey: "opt_c", overrideReason: "BOGUS_REASON" }] },
+      ]) {
+        const result = parseAgentStreamPayload({
+          threadId: "th-resume",
+          projectId: "proj-1",
+          targetFileIds: [],
+          resumePayload: invalidResumePayload,
+        });
+        expect(result.success).toBe(false);
       }
     });
   });
@@ -974,16 +1059,16 @@ describe("POST /api/agent/stream Route Handler", () => {
       });
     });
 
-    it("should preserve compatibility for inline __interrupt__ mock chunks without emitting a trailing done frame", async () => {
+    it("should treat purged legacy __interrupt__ payloads as ordinary update chunks (no special interrupt branch)", async () => {
       graphConfigState.chunksToEmit = [
-        { step: "before_interrupt" },
-        { __interrupt__: [{ id: "int_hitl_1", value: "Awaiting confirmation" }] },
+        { step: "before_legacy" },
+        { __interrupt__: [{ id: "int_legacy_1", value: "Legacy format" }] },
       ];
 
       const req = new Request("http://localhost:3000/api/agent/stream", {
         method: "POST",
         body: JSON.stringify({
-          threadId: "th-inline-int",
+          threadId: "th-legacy-int-purged",
           projectId: "proj-1",
           targetFileIds: ["f1"],
         }),
@@ -991,15 +1076,149 @@ describe("POST /api/agent/stream Route Handler", () => {
       });
 
       const res = await route.POST(req);
-      const text = await readStreamToText(res);
-      const frames = parseSSEFrames(text);
+      const frames = parseSSEFrames(await readStreamToText(res));
 
-      const intFrame = frames.find((f) => f.event === "interrupt");
-      expect(intFrame).toBeDefined();
-      expect(intFrame?.data.interrupts).toEqual([
-        { id: "int_hitl_1", value: "Awaiting confirmation" },
-      ]);
-      expect(frames.some((f) => f.event === "done")).toBe(false);
+      expect(frames.some((f) => f.event === "interrupt")).toBe(false);
+      expect(frames.filter((f) => f.event === "update")).toHaveLength(2);
+      expect(frames[frames.length - 1]?.event).toBe("done");
+    });
+
+    it("should deliver terminal direct_response_node update when no non-empty assistant chunk was emitted, and deduplicate only when assistant text streamed with no extra metadata", async () => {
+      // Case A: direct_response_node did NOT emit an assistant message via emitSseEvent -> terminal yield MUST be forwarded
+      graphConfigState.chunksToEmit = [
+        {
+          nodeId: "direct_response_node",
+          stepIndex: 2,
+          status: "COMPLETED",
+          stateDelta: {
+            messages: [
+              {
+                id: "m1",
+                role: "assistant",
+                content: "Terminal fallback response.",
+                createdAt: "2026-12-01T00:00:00.000Z",
+              },
+            ],
+          },
+          state: { deferredStaleDecisionIds: [] },
+        },
+      ];
+
+      const reqA = new Request("http://localhost:3000/api/agent/stream", {
+        method: "POST",
+        body: JSON.stringify({
+          threadId: "th-direct-not-streamed",
+          projectId: "proj-1",
+          targetFileIds: ["f1"],
+        }),
+        headers: { "Content-Type": "application/json" },
+      });
+      const framesA = parseSSEFrames(await readStreamToText(await route.POST(reqA)));
+      const updatesA = framesA.filter((f) => f.event === "update");
+      expect(updatesA).toHaveLength(1);
+      expect((updatesA[0].data.chunk as { nodeId: string }).nodeId).toBe(
+        "direct_response_node",
+      );
+
+      // Case B: direct_response_node streamed a non-empty assistant chunk AND carries deferredStaleDecisionIds -> terminal yield MUST still be forwarded
+      graphConfigState.chunksToEmit = [
+        {
+          nodeId: "direct_response_node",
+          stepIndex: 2,
+          status: "COMPLETED",
+          stateDelta: {
+            messages: [
+              {
+                id: "m2",
+                role: "assistant",
+                content: "Streamed answer.",
+                createdAt: "2026-12-01T00:00:00.000Z",
+              },
+            ],
+          },
+          state: { deferredStaleDecisionIds: ["dec_deferred_wave4"] },
+        },
+      ];
+      graphConfigState.onYieldChunk = null;
+      const origStream = graphConfigState.chunksToEmit;
+      // Trigger emitSseEvent before yielding terminal direct_response_node chunk
+      const emitBeforeYield = vi.fn(() => {
+        const ctx = graphConfigState.lastConfig as AgentRuntimeContext;
+        ctx.emitSseEvent({
+          type: "update",
+          nodeId: "direct_response_node",
+          stepIndex: 2,
+          stateDelta: {
+            messages: [
+              {
+                id: "m2",
+                role: "assistant",
+                content: "Streamed answer.",
+                createdAt: "2026-12-01T00:00:00.000Z",
+              },
+            ],
+          },
+        });
+      });
+      graphConfigState.chunksToEmit = [{ step: "prep" }, ...origStream];
+      graphConfigState.onYieldChunk = (idx) => {
+        if (idx === 0) emitBeforeYield();
+      };
+
+      const reqB = new Request("http://localhost:3000/api/agent/stream", {
+        method: "POST",
+        body: JSON.stringify({
+          threadId: "th-direct-deferred-stale",
+          projectId: "proj-1",
+          targetFileIds: ["f1"],
+        }),
+        headers: { "Content-Type": "application/json" },
+      });
+      const framesB = parseSSEFrames(await readStreamToText(await route.POST(reqB)));
+      const directUpdatesB = framesB.filter(
+        (f) =>
+          f.event === "update" &&
+          (f.data.nodeId === "direct_response_node" ||
+            (f.data.chunk as { nodeId?: string } | undefined)?.nodeId ===
+              "direct_response_node"),
+      );
+      expect(directUpdatesB).toHaveLength(2);
+      expect(
+        (
+          directUpdatesB[1].data.chunk as {
+            state?: { deferredStaleDecisionIds?: string[] };
+          }
+        ).state?.deferredStaleDecisionIds,
+      ).toEqual(["dec_deferred_wave4"]);
+    });
+
+    it("should schedule single-flight settlement flush strictly in stream finally/cancel (never before stream closes, never twice)", async () => {
+      let scheduledDuringStream = -1;
+      graphConfigState.chunksToEmit = [{ step: "mid_stream" }];
+      graphConfigState.onYieldChunk = () => {
+        scheduledDuringStream = scheduledAfterCallbacks.length;
+      };
+
+      const req = new Request("http://localhost:3000/api/agent/stream", {
+        method: "POST",
+        body: JSON.stringify({
+          threadId: "th-single-flight-flush",
+          projectId: "proj-1",
+          targetFileIds: ["f1"],
+        }),
+        headers: { "Content-Type": "application/json" },
+      });
+
+      const res = await route.POST(req);
+      // Before consuming stream, settlement flush must NOT have been eagerly scheduled
+      expect(scheduledAfterCallbacks).toHaveLength(0);
+
+      const reader = res.body!.getReader();
+      await reader.read(); // read start / first chunk
+      await reader.cancel("client_disconnect");
+
+      expect(scheduledDuringStream).toBeLessThanOrEqual(0);
+      expect(scheduledAfterCallbacks).toHaveLength(1);
     });
 
     it.each([

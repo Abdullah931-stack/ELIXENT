@@ -51,19 +51,70 @@ import {
   PROJECT_TAXONOMY_SENTINEL_ID,
   type ProjectTaxonomyState,
 } from "@/core/agent/taxonomy/predefined-tags";
-import { linkAssumptionsToPriorDecisions } from "@/core/agent/atms/relational-linker";
+import {
+  linkAssumptionsToPriorDecisions,
+  linkAssumptionsToPriorDecisionsWithUsage,
+} from "@/core/agent/atms/relational-linker";
 import {
   resolveATMSCascadeBFS,
   computeMinimalSectionInvalidationMap,
   type LinkedAssumptionInput,
 } from "@/core/agent/atms/invalidation";
-import { evaluateRelationalLinksBatch } from "@/lib/jev/client";
+import {
+  DEFAULT_ARABIC_PRIMARY_MODEL,
+  JevApiError,
+  type SystemOneSharedContextRequest,
+  type SystemOneSharedContextResult,
+} from "@/lib/jev/client";
+
+const { mockEvaluateSharedContextPredicates, mockActualCreateSystemOneProvider } =
+  vi.hoisted(() => ({
+    mockEvaluateSharedContextPredicates: vi.fn<
+      (
+        request: SystemOneSharedContextRequest,
+        options?: { readonly abortSignal?: AbortSignal },
+      ) => Promise<SystemOneSharedContextResult>
+    >(),
+    mockActualCreateSystemOneProvider: {
+      current: null as
+        | null
+        | typeof import("@/lib/jev/client").createSystemOneProvider,
+    },
+  }));
 
 vi.mock("@/lib/jev/client", async (importOriginal) => {
   const actual = await importOriginal<typeof import("@/lib/jev/client")>();
+  mockActualCreateSystemOneProvider.current = actual.createSystemOneProvider;
   return {
     ...actual,
-    evaluateRelationalLinksBatch: vi.fn(actual.evaluateRelationalLinksBatch),
+    createSystemOneProvider: vi.fn((config) => {
+      const realProvider = actual.createSystemOneProvider(config);
+      return {
+        ...realProvider,
+        resolveEffectiveLocale:
+          realProvider.resolveEffectiveLocale.bind(realProvider),
+        getActiveMaxQuestionsPerRequest:
+          realProvider.getActiveMaxQuestionsPerRequest.bind(realProvider),
+        setEmpiricalEceDegraded:
+          realProvider.setEmpiricalEceDegraded.bind(realProvider),
+        evaluateDecisionsPass1:
+          realProvider.evaluateDecisionsPass1.bind(realProvider),
+        evaluateComparativePass2:
+          realProvider.evaluateComparativePass2.bind(realProvider),
+        evaluateSharedContextPredicates: (
+          request: SystemOneSharedContextRequest,
+          options?: { readonly abortSignal?: AbortSignal },
+        ) => {
+          if (mockEvaluateSharedContextPredicates.getMockImplementation()) {
+            return mockEvaluateSharedContextPredicates(request, options);
+          }
+          return mockEvaluateSharedContextPredicates
+            .mockImplementation((req, opts) =>
+              realProvider.evaluateSharedContextPredicates(req, opts),
+            )(request, options);
+        },
+      };
+    }),
   };
 });
 
@@ -1563,6 +1614,7 @@ describe("Deterministic Candidate Prior Decisions Retriever (candidate-retriever
 describe("Justification-Driven ATMS Relational Linker (relational-linker.ts)", () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    mockEvaluateSharedContextPredicates.mockReset();
   });
 
   const mockLedger: Record<string, ATMSDecisionNode> = {
@@ -1603,8 +1655,6 @@ describe("Justification-Driven ATMS Relational Linker (relational-linker.ts)", (
 
   describe("1. Boundary conditions & Short-Circuit Defense", () => {
     it("should return empty array without calling external evaluator when assumptions is empty, null, or undefined", async () => {
-      const mockBatch = vi.mocked(evaluateRelationalLinksBatch);
-
       expect(await linkAssumptionsToPriorDecisions([], mockLedger)).toEqual([]);
       expect(
         await linkAssumptionsToPriorDecisions(
@@ -1619,11 +1669,10 @@ describe("Justification-Driven ATMS Relational Linker (relational-linker.ts)", (
         )
       ).toEqual([]);
 
-      expect(mockBatch).not.toHaveBeenCalled();
+      expect(mockEvaluateSharedContextPredicates).not.toHaveBeenCalled();
     });
 
     it("should return assumptions mapped with empty relations when masterLedger is empty, null, or undefined", async () => {
-      const mockBatch = vi.mocked(evaluateRelationalLinksBatch);
       const assumptions: CandidateRetrievalInput[] = [
         { assumptionId: "asm-1", conceptTags: ["security"] },
         { assumptionId: "asm-2", conceptTags: ["database"] },
@@ -1643,11 +1692,10 @@ describe("Justification-Driven ATMS Relational Linker (relational-linker.ts)", (
       expect(resNull).toHaveLength(2);
       expect(resNull[0].relations).toEqual([]);
 
-      expect(mockBatch).not.toHaveBeenCalled();
+      expect(mockEvaluateSharedContextPredicates).not.toHaveBeenCalled();
     });
 
     it("should return assumptions with empty relations without calling evaluator when no candidates match or maxCandidates is 0", async () => {
-      const mockBatch = vi.mocked(evaluateRelationalLinksBatch);
       const assumptions: CandidateRetrievalInput[] = [
         { assumptionId: "asm-1", conceptTags: ["quantum_computing_nonexistent"] },
       ];
@@ -1658,14 +1706,12 @@ describe("Justification-Driven ATMS Relational Linker (relational-linker.ts)", (
 
       expect(result).toHaveLength(1);
       expect(result[0].relations).toEqual([]);
-      expect(mockBatch).not.toHaveBeenCalled();
+      expect(mockEvaluateSharedContextPredicates).not.toHaveBeenCalled();
     });
   });
 
   describe("2. Single Flat Batch Pairing & Waterfall Prevention", () => {
-    it("should collect all assumption-candidate comparison pairs across multiple assumptions into a single flat evaluateRelationalLinksBatch call", async () => {
-      const mockBatch = vi.mocked(evaluateRelationalLinksBatch);
-
+    it("should collect all assumption-candidate comparison pairs across multiple assumptions into a single flat SystemOneProvider NODE4_RELATIONAL call", async () => {
       const assumptions: CandidateRetrievalInput[] = [
         {
           assumptionId: "asm-auth",
@@ -1685,10 +1731,12 @@ describe("Justification-Driven ATMS Relational Linker (relational-linker.ts)", (
         maxCandidates: 2,
       });
 
-      // Crucial architectural invariant: Exactly 1 unified batch call (no N+1 waterfall!)
-      expect(mockBatch).toHaveBeenCalledTimes(1);
+      // Crucial architectural invariant: Exactly 1 unified NODE4_RELATIONAL batch call (no N+1 waterfall!)
+      expect(mockEvaluateSharedContextPredicates).toHaveBeenCalledTimes(1);
 
-      const calledPairs = mockBatch.mock.calls[0][0];
+      const calledRequest = mockEvaluateSharedContextPredicates.mock.calls[0][0];
+      expect(calledRequest.mode).toBe("NODE4_RELATIONAL");
+      const calledPairs = calledRequest.pairs ?? [];
       expect(calledPairs.length).toBeGreaterThanOrEqual(2);
 
       // Verify pair properties
@@ -1718,28 +1766,41 @@ describe("Justification-Driven ATMS Relational Linker (relational-linker.ts)", (
       expect(result[1].assumption.assumptionId).toBe("asm-db");
     });
 
-    it("should normalize confidence < 0.45 to INDEPENDENT while preserving edgeStrength and explicit override metadata", async () => {
-      const mockBatch = vi.mocked(evaluateRelationalLinksBatch);
-      mockBatch.mockResolvedValueOnce([
-        {
-          assumptionId: "asm-zone",
-          targetDecisionId: "dec-auth",
-          relationType: "REOPENS_OR_OVERRIDES",
-          confidence: 0.42,
-          justification: "Weak coincidental lexical overlap",
-          edgeStrength: "SOFT_ALIGNMENT",
-          is_explicit_user_override_request: false,
-        },
-        {
-          assumptionId: "asm-zone",
-          targetDecisionId: "dec-db",
-          relationType: "REOPENS_OR_OVERRIDES",
-          confidence: 0.62,
-          justification: "Ambiguous coupling candidate",
-          edgeStrength: "HARD_PREREQUISITE",
-          is_explicit_user_override_request: true,
-        },
-      ]);
+    it("should normalize confidence < 0.45 to INDEPENDENT while mapping edgeStrength, explicit override, and contradiction predicates", async () => {
+      mockEvaluateSharedContextPredicates.mockResolvedValueOnce({
+        results: [
+          {
+            pairOrDecisionId: "asm-zone:dec-auth",
+            evaluatedByModelId: DEFAULT_ARABIC_PRIMARY_MODEL,
+            relationType: "DEPENDS_ON",
+            relationConfidence: 0.42,
+            justification: "Weak coincidental lexical overlap",
+            isHardPrerequisite: 0.3,
+            isExplicitUserOverrideRequest: 0.1,
+            isIrreconcilableContradiction: 0.05,
+          },
+          {
+            pairOrDecisionId: "asm-zone:dec-db",
+            evaluatedByModelId: DEFAULT_ARABIC_PRIMARY_MODEL,
+            relationType: "REOPENS_OR_OVERRIDES",
+            relationConfidence: 0.62,
+            justification: "Ambiguous coupling candidate",
+            isExplicitUserOverrideRequest: 0.85,
+            isIrreconcilableContradiction: 0.93,
+          },
+        ],
+        failedChunks: [],
+        usage: [
+          {
+            modelId: DEFAULT_ARABIC_PRIMARY_MODEL,
+            inputTokens: 400,
+            cachedInputTokens: 0,
+            outputTokens: 0,
+            latencyMs: 10,
+            questionCount: 10,
+          },
+        ],
+      });
 
       const result = await linkAssumptionsToPriorDecisions(
         [
@@ -1760,34 +1821,38 @@ describe("Justification-Driven ATMS Relational Linker (relational-linker.ts)", (
       expect(authRel?.relationType).toBe("INDEPENDENT");
       expect(authRel?.edgeStrength).toBe("SOFT_ALIGNMENT");
       expect(authRel?.isExplicitUserOverrideRequest).toBe(false);
+      expect(authRel?.isIrreconcilableContradiction).toBe(0.05);
 
       expect(dbRel?.relationType).toBe("REOPENS_OR_OVERRIDES");
-      expect(dbRel?.edgeStrength).toBe("HARD_PREREQUISITE");
       expect(dbRel?.isExplicitUserOverrideRequest).toBe(true);
+      expect(dbRel?.isIrreconcilableContradiction).toBe(0.93);
     });
   });
 
-  describe("3. Deterministic Ordering & Adjudication Mapping", () => {
+  describe("3. Deterministic Ordering, Usage Metering & Fail-Closed Handling", () => {
     it("should strictly preserve input assumption order and candidate ranking order even with shuffled batch responses", async () => {
-      const mockBatch = vi.mocked(evaluateRelationalLinksBatch);
-
-      // Mock evaluateRelationalLinksBatch returning scrambled order
-      mockBatch.mockResolvedValueOnce([
-        {
-          assumptionId: "asm-2",
-          targetDecisionId: "dec-db",
-          relationType: "DEPENDS_ON",
-          confidence: 0.95,
-          justification: "Database dependency",
-        },
-        {
-          assumptionId: "asm-1",
-          targetDecisionId: "dec-auth",
-          relationType: "REFINES",
-          confidence: 0.9,
-          justification: "Auth refinement",
-        },
-      ]);
+      mockEvaluateSharedContextPredicates.mockResolvedValueOnce({
+        results: [
+          {
+            pairOrDecisionId: "asm-2:dec-db",
+            evaluatedByModelId: DEFAULT_ARABIC_PRIMARY_MODEL,
+            relationType: "DEPENDS_ON",
+            relationConfidence: 0.95,
+            justification: "Database dependency",
+            isHardPrerequisite: 0.9,
+          },
+          {
+            pairOrDecisionId: "asm-1:dec-auth",
+            evaluatedByModelId: DEFAULT_ARABIC_PRIMARY_MODEL,
+            relationType: "REFINES",
+            relationConfidence: 0.9,
+            justification: "Auth refinement",
+            isHardPrerequisite: 0.4,
+          },
+        ],
+        failedChunks: [],
+        usage: [],
+      });
 
       const assumptions: CandidateRetrievalInput[] = [
         {
@@ -1812,18 +1877,21 @@ describe("Justification-Driven ATMS Relational Linker (relational-linker.ts)", (
       expect(result[0].relations).toHaveLength(1);
       expect(result[0].relations[0].targetDecisionId).toBe("dec-auth");
       expect(result[0].relations[0].relationType).toBe("REFINES");
+      expect(result[0].relations[0].edgeStrength).toBe("SOFT_ALIGNMENT");
 
       expect(result[1].assumption.assumptionId).toBe("asm-2");
       expect(result[1].relations).toHaveLength(1);
       expect(result[1].relations[0].targetDecisionId).toBe("dec-db");
       expect(result[1].relations[0].relationType).toBe("DEPENDS_ON");
+      expect(result[1].relations[0].edgeStrength).toBe("HARD_PREREQUISITE");
     });
 
     it("should gracefully handle batch evaluator omitting adjudication for a candidate without throwing", async () => {
-      const mockBatch = vi.mocked(evaluateRelationalLinksBatch);
-
-      // Evaluator returns empty array (e.g. dropped pairs)
-      mockBatch.mockResolvedValueOnce([]);
+      mockEvaluateSharedContextPredicates.mockResolvedValueOnce({
+        results: [],
+        failedChunks: [],
+        usage: [],
+      });
 
       const assumptions: CandidateRetrievalInput[] = [
         {
@@ -1842,8 +1910,7 @@ describe("Justification-Driven ATMS Relational Linker (relational-linker.ts)", (
       expect(result[0].relations).toEqual([]);
     });
 
-    it("should pass through abortSignal to evaluateRelationalLinksBatch", async () => {
-      const mockBatch = vi.mocked(evaluateRelationalLinksBatch);
+    it("should pass through abortSignal to SystemOneProvider.evaluateSharedContextPredicates", async () => {
       const controller = new AbortController();
 
       const assumptions: CandidateRetrievalInput[] = [
@@ -1858,10 +1925,110 @@ describe("Justification-Driven ATMS Relational Linker (relational-linker.ts)", (
         abortSignal: controller.signal,
       });
 
-      expect(mockBatch).toHaveBeenCalledWith(
-        expect.any(Array),
+      expect(mockEvaluateSharedContextPredicates).toHaveBeenCalledWith(
+        expect.objectContaining({ mode: "NODE4_RELATIONAL" }),
         expect.objectContaining({ abortSignal: controller.signal })
       );
+    });
+
+    it("returns multi-model usage and actualTotalCostMicro in linkAssumptionsToPriorDecisionsWithUsage and fails closed when all chunks fail", async () => {
+      mockEvaluateSharedContextPredicates.mockResolvedValueOnce({
+        results: [
+          {
+            pairOrDecisionId: "asm-u:dec-auth",
+            evaluatedByModelId: DEFAULT_ARABIC_PRIMARY_MODEL,
+            relationType: "DEPENDS_ON",
+            relationConfidence: 0.91,
+            isHardPrerequisite: 0.85,
+          },
+        ],
+        failedChunks: [],
+        usage: [
+          {
+            modelId: DEFAULT_ARABIC_PRIMARY_MODEL,
+            inputTokens: 1200,
+            cachedInputTokens: 200,
+            outputTokens: 0,
+            latencyMs: 25,
+            questionCount: 5,
+          },
+        ],
+      });
+
+      const metered = await linkAssumptionsToPriorDecisionsWithUsage(
+        [{ assumptionId: "asm-u", assumptionStatement: "Require JWT", conceptTags: ["authentication"] }],
+        mockLedger,
+        { maxCandidates: 1 },
+      );
+      expect(metered.groups[0].relations[0].relationType).toBe("DEPENDS_ON");
+      expect(metered.usage).toHaveLength(1);
+      expect(metered.usage[0].inputTokens).toBe(1200);
+      expect(metered.actualTotalCostMicro).toBeGreaterThan(BigInt(0));
+
+      // Fail-closed when results are empty and failedChunks is non-empty
+      mockEvaluateSharedContextPredicates.mockResolvedValueOnce({
+        results: [],
+        failedChunks: [
+          {
+            chunkIndex: 0,
+            affectedIds: ["asm-u:dec-auth"],
+            reason: "SYSTEM1_CHUNK_TRANSPORT_FAILURE",
+            statusCode: 503,
+            sanitizedMessage: "Upstream 503 unavailable",
+          },
+        ],
+        usage: [],
+      });
+
+      await expect(
+        linkAssumptionsToPriorDecisionsWithUsage(
+          [{ assumptionId: "asm-u", assumptionStatement: "Require JWT", conceptTags: ["authentication"] }],
+          mockLedger,
+          { maxCandidates: 1 },
+        ),
+      ).rejects.toThrow(/NODE4_RELATIONAL failed/);
+    });
+
+    it("fails closed with JevApiError on partial chunk failure (results.length > 0 && failedChunks.length > 0) instead of defaulting failed pairs to INDEPENDENT", async () => {
+      mockEvaluateSharedContextPredicates.mockResolvedValueOnce({
+        results: [
+          {
+            pairOrDecisionId: "asm-p:dec-auth",
+            evaluatedByModelId: DEFAULT_ARABIC_PRIMARY_MODEL,
+            relationType: "DEPENDS_ON",
+            relationConfidence: 0.92,
+            isHardPrerequisite: 0.88,
+          },
+        ],
+        failedChunks: [
+          {
+            chunkIndex: 1,
+            affectedIds: ["asm-p:dec-db"],
+            reason: "SYSTEM1_CHUNK_TRANSPORT_FAILURE",
+            statusCode: 503,
+            sanitizedMessage: "Chunk 1 upstream 503",
+          },
+        ],
+        usage: [
+          {
+            modelId: DEFAULT_ARABIC_PRIMARY_MODEL,
+            inputTokens: 400,
+            cachedInputTokens: 0,
+            outputTokens: 0,
+            latencyMs: 14,
+            questionCount: 3,
+          },
+        ],
+      });
+
+      const err = await linkAssumptionsToPriorDecisionsWithUsage(
+        [{ assumptionId: "asm-p", assumptionStatement: "Require JWT and Postgres pool", conceptTags: ["authentication", "database"] }],
+        mockLedger,
+        { maxCandidates: 2 },
+      ).catch((e: unknown) => e);
+
+      expect(err).toBeInstanceOf(JevApiError);
+      expect((err as Error).message).toMatch(/NODE4_RELATIONAL failed.*Chunk 1 upstream 503/);
     });
   });
 });

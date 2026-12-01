@@ -586,9 +586,9 @@ describe("Web-Standard Hono Agent Route Module (src/server/routes/agent.routes.t
       );
     });
 
-    it("emits SSE interrupt frame for inline __interrupt__ mock chunk and suppresses done frame", async () => {
+    it("treats purged legacy __interrupt__ chunks as ordinary update frames followed by done", async () => {
       graphState.chunksToEmit = [
-        { __interrupt__: [{ id: "int-inline-1", value: { question: "Approve?" } }] },
+        { __interrupt__: [{ id: "int-legacy-1", value: { question: "Approve?" } }] },
         { writer_node: { status: "completed" } },
       ];
 
@@ -596,7 +596,7 @@ describe("Web-Standard Hono Agent Route Module (src/server/routes/agent.routes.t
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
-          threadId: "th-inline-int",
+          threadId: "th-legacy-int-purged",
           projectId: "proj-1",
           targetFileIds: ["file-1"],
         }),
@@ -605,12 +605,131 @@ describe("Web-Standard Hono Agent Route Module (src/server/routes/agent.routes.t
       const res = await handleAgentStreamPost(req);
       const frames = await drainSSE(res);
 
-      expect(frames.map((f) => f.event)).toEqual(["start", "interrupt", "update"]);
-      expect(frames[1].data).toMatchObject({
-        type: "interrupt",
-        threadId: "th-inline-int",
-        interrupts: [{ id: "int-inline-1", value: { question: "Approve?" } }],
-      });
+      expect(frames.map((f) => f.event)).toEqual(["start", "update", "update", "done"]);
+      expect(frames.some((f) => f.event === "interrupt")).toBe(false);
+    });
+
+    it("delivers terminal direct_response_node yield when no non-empty assistant chunk was streamed or when deferredStaleDecisionIds is non-empty", async () => {
+      // Subcase 1: No assistant chunk streamed via emitSseEvent -> terminal yield is delivered
+      graphState.chunksToEmit = [
+        {
+          nodeId: "direct_response_node",
+          stepIndex: 1,
+          status: "COMPLETED",
+          stateDelta: {
+            messages: [
+              {
+                id: "msg-fallback",
+                role: "assistant",
+                content: "Fallback summary response.",
+                createdAt: "2026-12-01T00:00:00.000Z",
+              },
+            ],
+          },
+          state: { deferredStaleDecisionIds: [] },
+        },
+      ];
+
+      const res1 = await handleAgentStreamPost(
+        new Request("http://localhost/api/agent/stream", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            threadId: "th-direct-terminal-1",
+            projectId: "proj-1",
+            targetFileIds: ["file-1"],
+          }),
+        }),
+      );
+      const frames1 = await drainSSE(res1);
+      expect(frames1.map((f) => f.event)).toEqual(["start", "update", "done"]);
+      expect((frames1[1].data.chunk as { nodeId: string }).nodeId).toBe(
+        "direct_response_node",
+      );
+
+      // Subcase 2: Assistant chunk already streamed via emitSseEvent, AND terminal yield carries deferredStaleDecisionIds
+      graphState.onStreamStart = (ctx) => {
+        ctx.emitSseEvent({
+          type: "update",
+          nodeId: "direct_response_node",
+          stepIndex: 2,
+          stateDelta: {
+            messages: [
+              {
+                id: "msg-streamed",
+                role: "assistant",
+                content: "Streamed answer.",
+                createdAt: "2026-12-01T00:00:00.000Z",
+              },
+            ],
+          },
+        });
+      };
+      graphState.chunksToEmit = [
+        {
+          nodeId: "direct_response_node",
+          stepIndex: 2,
+          status: "COMPLETED",
+          stateDelta: {
+            messages: [
+              {
+                id: "msg-streamed",
+                role: "assistant",
+                content: "Streamed answer.",
+                createdAt: "2026-12-01T00:00:00.000Z",
+              },
+            ],
+          },
+          state: { deferredStaleDecisionIds: ["dec_wave4_deferred"] },
+        },
+      ];
+
+      const res2 = await handleAgentStreamPost(
+        new Request("http://localhost/api/agent/stream", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            threadId: "th-direct-terminal-2",
+            projectId: "proj-1",
+            targetFileIds: ["file-1"],
+          }),
+        }),
+      );
+      const frames2 = await drainSSE(res2);
+      const updates2 = frames2.filter((f) => f.event === "update");
+      expect(updates2).toHaveLength(2);
+      expect(
+        (
+          updates2[1].data.chunk as {
+            state?: { deferredStaleDecisionIds?: string[] };
+          }
+        ).state?.deferredStaleDecisionIds,
+      ).toEqual(["dec_wave4_deferred"]);
+    });
+
+    it("schedules single-flight settlement flush strictly in stream finally/cancel (once on cancel, never eagerly pre-stream)", async () => {
+      graphState.chunksToEmit = [{ ok: true }];
+
+      const res = await handleAgentStreamPost(
+        new Request("http://localhost/api/agent/stream", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            threadId: "th-flush-single-flight",
+            projectId: "proj-1",
+            targetFileIds: ["file-1"],
+          }),
+        }),
+      );
+
+      // Must NOT schedule settlement flush eagerly before stream closes/cancels
+      expect(scheduledAfterTasks).toHaveLength(0);
+
+      const reader = res.body!.getReader();
+      await reader.read();
+      await reader.cancel("client_abort");
+
+      expect(scheduledAfterTasks).toHaveLength(1);
     });
 
     it("emits STREAM_EXECUTION_ERROR when graph.stream throws", async () => {
@@ -688,9 +807,17 @@ describe("Web-Standard Hono Agent Route Module (src/server/routes/agent.routes.t
   });
 
   describe("Hono Router Dispatch (agentRoutes)", () => {
-    it("dispatches POST /stream through agentRoutes.request() with native resumeFromCheckpoint payload", async () => {
+    it("dispatches POST /stream through agentRoutes.request() with validated ClarificationResponseSchema resumePayload", async () => {
       graphState.chunksToEmit = [{ summary_node: { ok: true } }];
-      const resumePayload = { decision: "approve" };
+      const resumePayload = {
+        answers: [
+          {
+            questionId: "dec_1",
+            selectedOptionKey: "approve",
+            overrideReason: "REQUIREMENT_PIVOT" as const,
+          },
+        ],
+      };
 
       const res = await agentRoutes.request("http://localhost/stream", {
         method: "POST",
@@ -706,6 +833,32 @@ describe("Web-Standard Hono Agent Route Module (src/server/routes/agent.routes.t
       expect(res.status).toBe(200);
       expect(res.headers.get("Content-Type")).toBe("text/event-stream; charset=utf-8");
 
+      const frames = await drainSSE(res);
+      expect(frames.map((f) => f.event)).toEqual(["start", "update", "done"]);
+      expect(graphState.lastInput).toEqual({
+        resumeFromCheckpoint: true,
+        stateOverrides: {
+          clarification_answers: resumePayload,
+        },
+      });
+    });
+
+    it("dispatches POST /stream with { resumeReason: 'INSUFFICIENT_CREDITS' } resumePayload", async () => {
+      graphState.chunksToEmit = [{ summary_node: { ok: true } }];
+      const resumePayload = { resumeReason: "INSUFFICIENT_CREDITS" as const };
+
+      const res = await agentRoutes.request("http://localhost/stream", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          threadId: "th-hono-credit-resume",
+          workspaceId: DEFAULT_WORKSPACE_UUID,
+          targetFileIds: ["file-hono-1"],
+          resumePayload,
+        }),
+      });
+
+      expect(res.status).toBe(200);
       const frames = await drainSSE(res);
       expect(frames.map((f) => f.event)).toEqual(["start", "update", "done"]);
       expect(graphState.lastInput).toEqual({

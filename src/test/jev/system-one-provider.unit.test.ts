@@ -24,8 +24,6 @@ import {
 import {
   createSystemOneProvider,
   computeSystemOneMultiModelCostMicro,
-  evaluateDecisionBatch,
-  evaluateRelationalLinksBatch,
   getProviderContextWindowTokens,
   normalizeScoreToUnitInterval,
   sanitizeProviderErrorBody,
@@ -39,11 +37,11 @@ import {
   NOMINAL_MAX_QUESTIONS_PER_REQUEST,
   type GroundedDecisionEvaluationRequestItem,
   type GroundedWorkspaceEvidence,
+  type PostAdjudicationRationaleInput,
   type SystemOneLocale,
   type SystemOneModelUsage,
   type SystemOnePass2Target,
 } from "@/lib/jev/client";
-import { classifyDecisionConformalAPS } from "@/lib/jev/conformal-classifier";
 import {
   runWithEphemeralVaultScope,
   storeEphemeralVaultSection,
@@ -687,18 +685,6 @@ describe("SystemOneProvider Transport, Locale Routing, Chunking & Metering (SRS-
       });
       expect(shared.results).toEqual([]);
       expect(shared.failedChunks[0].reason).toBe("SYSTEM1_CREDENTIALS_UNCONFIGURED");
-
-      // Retained @deprecated facades must also fail closed when NODE_ENV !== "test"
-      await expect(evaluateDecisionBatch({ items: [item] })).rejects.toThrow(JevApiError);
-      const pair: RelationalLinkPairInput = {
-        assumptionId: "asm-1",
-        candidateDecisionId: "dec-1",
-        assumptionStatement: "Depends on primary persistence",
-        candidatePrompt: "Choose database",
-        candidateSelectedOption: "PostgreSQL",
-        sharedConceptTags: [],
-      };
-      await expect(evaluateRelationalLinksBatch([pair])).rejects.toThrow(JevApiError);
       expect(fetchSpy).not.toHaveBeenCalled();
     });
 
@@ -861,25 +847,22 @@ describe("SystemOneProvider Transport, Locale Routing, Chunking & Metering (SRS-
           ],
         });
 
-        const rawClassification = classifyDecisionConformalAPS(
-          {
-            decisionId: item.decisionId,
-            topicSlug: item.topicSlug,
-            questionPrompt: item.questionPrompt,
-            conceptTags: item.conceptTags,
-            evidenceGrounding: 0.92,
-            couplingLevel: 1.6,
-            rollbackCost: 1.5,
-            probabilities: {
-              opt_alpha: 0.93,
-              opt_beta: 0.04,
-              opt_gamma: 0.02,
-              insufficient_evidence: 0.01,
-            },
-            options: item.options,
-          },
-          { qHatCore05: 0.12, qHatPeriph20: 0.25 }
-        );
+        const rawClassification: PostAdjudicationRationaleInput = {
+          status: "APPROVED_DIRECT",
+          selectedOptionKey: "opt_alpha",
+          selectionRationale: "",
+          evaluatedAlternatives: item.options.map((opt, idx) => ({
+            optionKey: opt.optionKey,
+            neutralSummary: opt.neutralSummary,
+            rationaleAndPremises: "",
+            ...("technicalConstraints" in opt && opt.technicalConstraints
+              ? { technicalConstraints: [...opt.technicalConstraints] }
+              : {}),
+            normalizedProbability: idx === 0 ? 0.93 : idx === 1 ? 0.04 : 0.02,
+          })),
+          dominanceMargin: 0.89,
+          evidenceGrounding: 0.92,
+        };
 
         const synthesized = synthesizePostAdjudicationRationales(rawClassification, item);
         expect(synthesized.selectionRationale).not.toContain(vaultPlaintext);

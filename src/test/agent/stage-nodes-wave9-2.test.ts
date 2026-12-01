@@ -15,13 +15,10 @@
  */
 
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
-import {
-  intentAndScopeRouterNode,
-  orchestratorNode,
-} from "@/core/agent/nodes/orchestrator-node";
+import { intentAndScopeRouterNode } from "@/core/agent/nodes/orchestrator-node";
 import { SEARCH_AGENT_STEP_CEILING } from "@/core/agent/nodes/search-nodes";
 import {
-  conflictAndWeightGateNode,
+  rawConflictAndWeightGateNode,
   type AnalyzedAssumptionItem,
 } from "@/core/agent/nodes/assumption-and-linker-nodes";
 import {
@@ -48,7 +45,11 @@ import type {
   AgentStreamEvent,
 } from "@/core/agent/engine/runner";
 import type { DecisionGraphNode } from "@/core/agent/atms/dag";
-import { TIER1_DEFAULT_MODEL } from "@/lib/jev/client";
+import {
+  DEFAULT_ARABIC_PRIMARY_MODEL,
+  type SystemOneSharedContextRequest,
+  type SystemOneSharedContextResult,
+} from "@/lib/jev/client";
 import type {
   DecisionLedgerDocument,
   HeadingNode,
@@ -60,7 +61,14 @@ import type {
 
 const mockExecuteStreamingGeneration = vi.hoisted(() => vi.fn());
 const mockGetApiKeys = vi.hoisted(() => vi.fn<() => string[]>());
-const mockEvaluateRelationalLinksBatch = vi.hoisted(() => vi.fn());
+const mockEvaluateSharedContextPredicates = vi.hoisted(() =>
+  vi.fn<
+    (
+      request: SystemOneSharedContextRequest,
+      options?: { readonly abortSignal?: AbortSignal },
+    ) => Promise<SystemOneSharedContextResult>
+  >(),
+);
 
 vi.mock("@/lib/ai/client", () => ({
   executeStreamingGeneration: mockExecuteStreamingGeneration,
@@ -76,14 +84,31 @@ vi.mock("@/lib/jev/client", async (importOriginal) => {
   const actual = await importOriginal<typeof import("@/lib/jev/client")>();
   return {
     ...actual,
-    evaluateRelationalLinksBatch: (
-      ...args: Parameters<typeof actual.evaluateRelationalLinksBatch>
-    ) => {
-      if (mockEvaluateRelationalLinksBatch.getMockImplementation()) {
-        return mockEvaluateRelationalLinksBatch(...args);
-      }
-      return actual.evaluateRelationalLinksBatch(...args);
-    },
+    createSystemOneProvider: vi.fn((config) => {
+      const realProvider = actual.createSystemOneProvider(config);
+      return {
+        ...realProvider,
+        resolveEffectiveLocale:
+          realProvider.resolveEffectiveLocale.bind(realProvider),
+        getActiveMaxQuestionsPerRequest:
+          realProvider.getActiveMaxQuestionsPerRequest.bind(realProvider),
+        setEmpiricalEceDegraded:
+          realProvider.setEmpiricalEceDegraded.bind(realProvider),
+        evaluateDecisionsPass1:
+          realProvider.evaluateDecisionsPass1.bind(realProvider),
+        evaluateComparativePass2:
+          realProvider.evaluateComparativePass2.bind(realProvider),
+        evaluateSharedContextPredicates: (
+          request: SystemOneSharedContextRequest,
+          options?: { readonly abortSignal?: AbortSignal },
+        ) => {
+          if (mockEvaluateSharedContextPredicates.getMockImplementation()) {
+            return mockEvaluateSharedContextPredicates(request, options);
+          }
+          return realProvider.evaluateSharedContextPredicates(request, options);
+        },
+      };
+    }),
   };
 });
 
@@ -241,7 +266,7 @@ describe("Canonical 9-Node Cross-Contract & Regression Suite (Native Graph Engin
   beforeEach(() => {
     vi.clearAllMocks();
     mockGetApiKeys.mockReturnValue([]);
-    mockEvaluateRelationalLinksBatch.mockReset();
+    mockEvaluateSharedContextPredicates.mockReset();
     delete process.env.GEMINI_API_KEY;
     delete process.env.JEV_API_KEY;
 
@@ -252,6 +277,8 @@ describe("Canonical 9-Node Cross-Contract & Regression Suite (Native Graph Engin
       textStream: (async function* () {
         yield "## Storage Layer\nMigrated cleanly to the confirmed storage specification.";
       })(),
+      usage: Promise.resolve({ inputTokens: 120, outputTokens: 45, totalTokens: 165 }),
+      executedModelId: "google/gemini-3.8-flash",
     });
   });
 
@@ -268,11 +295,11 @@ describe("Canonical 9-Node Cross-Contract & Regression Suite (Native Graph Engin
     }
   });
 
-  describe("1. Canonical Constants, Aliases & Node 1 Provider Failure Resilience", () => {
-    it("preserves canonical step ceiling, JEV scorer model binding, and orchestratorNode alias", () => {
-      expect(orchestratorNode).toBe(intentAndScopeRouterNode);
+  describe("1. Canonical Constants & Node 1 Provider Failure Resilience", () => {
+    it("preserves canonical step ceiling, System-1 Arabic-first primary model binding, and intentAndScopeRouterNode export", () => {
+      expect(typeof intentAndScopeRouterNode).toBe("function");
       expect(SEARCH_AGENT_STEP_CEILING).toBe(6);
-      expect(DECISION_SCORER_MODEL_ID).toBe(TIER1_DEFAULT_MODEL);
+      expect(DECISION_SCORER_MODEL_ID).toBe(DEFAULT_ARABIC_PRIMARY_MODEL);
     });
 
     it("falls back gracefully in Node 1 when listWorkspaceTree and readDecisionLedger reject", async () => {
@@ -352,16 +379,29 @@ describe("Canonical 9-Node Cross-Contract & Regression Suite (Native Graph Engin
         ],
       };
 
-      mockEvaluateRelationalLinksBatch.mockResolvedValueOnce([
-        {
-          assumptionId: "asmp_override_db",
-          targetDecisionId: "dec_db_root",
-          relationType: "REOPENS_OR_OVERRIDES",
-          confidence: 0.96,
-          justification: "Direct user request replaces primary database engine.",
-          is_explicit_user_override_request: true,
-        },
-      ]);
+      mockEvaluateSharedContextPredicates.mockResolvedValueOnce({
+        results: [
+          {
+            pairOrDecisionId: "asmp_override_db:dec_db_root",
+            evaluatedByModelId: DEFAULT_ARABIC_PRIMARY_MODEL,
+            relationType: "REOPENS_OR_OVERRIDES",
+            relationConfidence: 0.96,
+            justification: "Direct user request replaces primary database engine.",
+            isExplicitUserOverrideRequest: 0.95,
+          },
+        ],
+        failedChunks: [],
+        usage: [
+          {
+            modelId: DEFAULT_ARABIC_PRIMARY_MODEL,
+            inputTokens: 200,
+            cachedInputTokens: 0,
+            outputTokens: 0,
+            latencyMs: 5,
+            questionCount: 5,
+          },
+        ],
+      });
 
       const provider = createMockWorkspaceProvider();
       const { ctx, events } = createRuntimeContext(provider);
@@ -376,6 +416,19 @@ describe("Canonical 9-Node Cross-Contract & Regression Suite (Native Graph Engin
           permissionMode: "semi_auto",
           selectedSystem2ModelId: "google/gemini-3.8-flash",
         },
+        search_report: {
+          evidenceItems: [
+            {
+              fileId: "arch.md",
+              headingSlug: "storage-layer",
+              breadcrumb: ["Architecture", "Storage Layer"],
+              textExcerpt: "Current storage layer uses PostgreSQL on Neon.",
+              evidenceKind: "section_body",
+            },
+          ],
+          inspectedPaths: ["arch.md#storage-layer"],
+          summary: "Inspected storage layer",
+        },
         assumptions: [directOverrideAssumption],
         master_ledger: {
           dec_db_root: priorRoot,
@@ -385,7 +438,7 @@ describe("Canonical 9-Node Cross-Contract & Regression Suite (Native Graph Engin
       });
 
       // Step A: Node 4 triggers Anti-Domino ESCALATE_TO_HITL
-      const res4 = await conflictAndWeightGateNode(state, ctx);
+      const res4 = await rawConflictAndWeightGateNode(state, ctx);
       expect(res4.status).toBe("COMPLETED");
       state = applyStateDelta(state, res4.stateDelta);
       expect(state.question_queue).not.toBeNull();
@@ -417,6 +470,7 @@ describe("Canonical 9-Node Cross-Contract & Regression Suite (Native Graph Engin
       expect(res6Resume.status).toBe("COMPLETED");
       state = applyStateDelta(state, res6Resume.stateDelta);
       expect(state.question_queue).toBeNull();
+      expect(state.assumptions[0]?.reopenedFromDecisionId).toBe("dec_db_root");
       expect(gateAfterHitlClarification(state)).toBe(JEV_CONFORMAL_SCORER_NODE);
 
       // Step D: Node 5 scores the confirmed override assumption
@@ -424,12 +478,22 @@ describe("Canonical 9-Node Cross-Contract & Regression Suite (Native Graph Engin
       expect(res5.status).toBe("COMPLETED");
       state = applyStateDelta(state, res5.stateDelta);
       expect(state.scored_decisions.length).toBeGreaterThan(0);
+      expect(state.scored_decisions[0]?.reopenedFromDecisionId).toBe("dec_db_root");
 
-      // Step E: Node 7 commits decisions.ledger.json & computes invalidation_map
+      // Step E: Node 7 commits v2.1.0 decisions.ledger.json, compacts SUPERSEDED prior & computes invalidation_map
       const res7 = await ledgerCommitNode(state, ctx);
       expect(res7.status).toBe("COMPLETED");
       state = applyStateDelta(state, res7.stateDelta);
       expect(provider.writeDecisionLedger).toHaveBeenCalledTimes(1);
+      expect(state.master_ledger.dec_db_root?.lifecycleStatus).toBe("SUPERSEDED");
+      expect(state.master_ledger.dec_db_root?.supersededByDecisionId).toBe("asmp_override_db");
+      expect(state.ledger_edges).toContainEqual(
+        expect.objectContaining({
+          sourceDecisionId: "asmp_override_db",
+          targetDecisionId: "dec_db_root",
+          relation: "OVERRIDES",
+        }),
+      );
       expect(gateG06(state)).toBe(WORKSPACE_MUTATOR_NODE);
 
       // Step F: Node 8 mutates invalidated sections without legacy HTML comment markers (BUG-03)

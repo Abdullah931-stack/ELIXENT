@@ -17,23 +17,34 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import {
   createElixentAgentGraph,
+  gateGPSVG,
+  gateAfterHitlClarification,
+  gateG06,
   INTENT_AND_SCOPE_ROUTER_NODE,
   SEARCH_DISCOVERY_NODE,
   ASSUMPTION_EXTRACTOR_NODE,
   CONFLICT_AND_WEIGHT_GATE_NODE,
   JEV_CONFORMAL_SCORER_NODE,
   HITL_CLARIFICATION_NODE,
+  POST_SETTLEMENT_VIABILITY_GATE_NODE,
   LEDGER_COMMIT_NODE,
   WORKSPACE_MUTATOR_NODE,
   DIRECT_RESPONSE_NODE,
 } from "@/core/agent/graph";
-import type {
-  AgentGraphNodeFn,
-  AgentRuntimeContext,
-  AgentStreamEvent,
+import {
   ElixentNativeGraphRunner,
-  GraphStreamYield,
+  type AgentGraphNodeFn,
+  type AgentRuntimeContext,
+  type AgentStreamEvent,
+  type GraphStreamYield,
 } from "@/core/agent/engine/runner";
+import {
+  postSettlementViabilityGateNode,
+  ledgerCommitNode,
+} from "@/core/agent/nodes/resolution-and-ledger-nodes";
+import { hitlClarificationNode } from "@/core/agent/nodes/hitl-nodes";
+import { workspaceMutatorNode } from "@/core/agent/nodes/document-writer-node";
+import { directResponseNode } from "@/core/agent/nodes/direct-response-node";
 import {
   createInitialAgentGraphState,
   type AgentGraphState,
@@ -74,8 +85,7 @@ const {
   mockExecuteStructuredGeneration,
   mockExecuteToolAgentGeneration,
   mockGetApiKeys,
-  mockEvaluateRelationalLinksBatch,
-  mockActualEvaluateRelationalLinksBatch,
+  mockEvaluateSharedContextPredicates,
 } = vi.hoisted(() => ({
   checkpointRows: new Map<string, PersistedCheckpointRow>(),
   creditGateControl: {
@@ -87,14 +97,7 @@ const {
   mockExecuteStructuredGeneration: vi.fn(),
   mockExecuteToolAgentGeneration: vi.fn(),
   mockGetApiKeys: vi.fn<() => string[]>(),
-  mockEvaluateRelationalLinksBatch: vi.fn<
-    typeof import("@/lib/jev/client").evaluateRelationalLinksBatch
-  >(),
-  mockActualEvaluateRelationalLinksBatch: {
-    current: null as
-      | null
-      | typeof import("@/lib/jev/client").evaluateRelationalLinksBatch,
-  },
+  mockEvaluateSharedContextPredicates: vi.fn(),
 }));
 
 function extractSqlStringParams(node: unknown, out: string[] = []): string[] {
@@ -161,13 +164,25 @@ vi.mock("@/lib/ai/key-rotation", () => ({
 
 vi.mock("@/lib/jev/client", async (importOriginal) => {
   const actual = await importOriginal<typeof import("@/lib/jev/client")>();
-  mockActualEvaluateRelationalLinksBatch.current = actual.evaluateRelationalLinksBatch;
-  mockEvaluateRelationalLinksBatch.mockImplementation(
-    actual.evaluateRelationalLinksBatch,
-  );
   return {
     ...actual,
-    evaluateRelationalLinksBatch: mockEvaluateRelationalLinksBatch,
+    createSystemOneProvider: (
+      ...args: Parameters<typeof actual.createSystemOneProvider>
+    ) => {
+      const realProvider = actual.createSystemOneProvider(...args);
+      return new Proxy(realProvider, {
+        get(target, prop, receiver) {
+          if (
+            prop === "evaluateSharedContextPredicates" &&
+            mockEvaluateSharedContextPredicates.getMockImplementation()
+          ) {
+            return mockEvaluateSharedContextPredicates;
+          }
+          const value = Reflect.get(target, prop, receiver);
+          return typeof value === "function" ? value.bind(target) : value;
+        },
+      });
+    },
   };
 });
 
@@ -390,6 +405,8 @@ describe("Elixent Native Graph Engine — Phase 6 Gap-Closure Suite", () => {
     creditGateControl.requiredMicro = 500_000;
     mockGetApiKeys.mockReturnValue([]);
     mockExecuteStructuredGeneration.mockReset();
+    mockExecuteToolAgentGeneration.mockReset();
+    mockEvaluateSharedContextPredicates.mockReset();
     delete process.env.GEMINI_API_KEY;
     delete process.env.JEV_API_KEY;
 
@@ -398,6 +415,13 @@ describe("Elixent Native Graph Engine — Phase 6 Gap-Closure Suite", () => {
       textStream: (async function* () {
         yield "## Architecture Overview\nUpdated specification section.";
       })(),
+      fullStream: (async function* () {
+        yield {
+          type: "text-delta",
+          text: "## Architecture Overview\nUpdated specification section.",
+        };
+      })(),
+      usage: Promise.resolve({ inputTokens: 15, outputTokens: 20, totalTokens: 35 }),
     });
   });
 
@@ -493,6 +517,7 @@ describe("Elixent Native Graph Engine — Phase 6 Gap-Closure Suite", () => {
           ASSUMPTION_EXTRACTOR_NODE,
           CONFLICT_AND_WEIGHT_GATE_NODE,
           JEV_CONFORMAL_SCORER_NODE,
+          POST_SETTLEMENT_VIABILITY_GATE_NODE,
           LEDGER_COMMIT_NODE,
           WORKSPACE_MUTATOR_NODE,
         ]);
@@ -507,17 +532,23 @@ describe("Elixent Native Graph Engine — Phase 6 Gap-Closure Suite", () => {
       const { ctx } = createRuntimeContext(provider, { threadId: "th-conflict-override" });
       const runner = createElixentAgentGraph();
 
-      mockEvaluateRelationalLinksBatch.mockImplementationOnce(
-        async (pairs, opts) => {
-          const baseline = await mockActualEvaluateRelationalLinksBatch.current!(
-            pairs,
-            opts,
-          );
-          return baseline.map((item) => ({
-            ...item,
-            is_explicit_user_override_request: true,
-          }));
-        },
+      mockEvaluateSharedContextPredicates.mockImplementationOnce(
+        async (request: {
+          pairs?: Array<{ assumptionId: string; candidateDecisionId: string }>;
+        }) => ({
+          results: (request.pairs ?? []).map((pair) => ({
+            pairOrDecisionId: `${pair.assumptionId}:${pair.candidateDecisionId}`,
+            evaluatedByModelId: "google/gemini-decision-1",
+            relationType: "REOPENS_OR_OVERRIDES" as const,
+            relationConfidence: 0.96,
+            isIrreconcilableContradiction: 0.95,
+            isHardPrerequisite: 0.1,
+            isExplicitUserOverrideRequest: 0.95,
+            justification: "Explicit user override against locked prior cache architecture.",
+          })),
+          failedChunks: [],
+          usage: [],
+        }),
       );
 
       const { yields, finalState } = await collectGraphStream(
@@ -601,14 +632,15 @@ describe("Elixent Native Graph Engine — Phase 6 Gap-Closure Suite", () => {
       expect(provider.writeDecisionLedger).not.toHaveBeenCalled();
     });
 
-    it("G-04: CONSTRAINED_BY_PRIOR suppresses collateral assumption without HITL and routes to JEV_CONFORMAL_SCORER_NODE", async () => {
+    it("G-04: CONSTRAINED_BY_PRIOR suppresses collateral assumption without HITL and routes directly to DIRECT_RESPONSE_NODE when zero mutations remain", async () => {
       mockGetApiKeys.mockReturnValue(["test-gemini-key"]);
       mockExecuteStructuredGeneration
         .mockResolvedValueOnce({
           object: {
-            intentCategory: "ARCHITECTURAL_MODIFICATION",
+            intent: "ARCHITECTURAL_MODIFICATION",
             rationale: "Architecture edit",
           },
+          usage: { inputTokens: 12, outputTokens: 8, totalTokens: 20 },
         })
         .mockResolvedValueOnce({
           object: {
@@ -626,7 +658,60 @@ describe("Elixent Native Graph Engine — Phase 6 Gap-Closure Suite", () => {
             ],
             pendingFileActions: [],
           },
+          usage: { inputTokens: 25, outputTokens: 20, totalTokens: 45 },
         });
+      mockExecuteToolAgentGeneration.mockResolvedValue({
+        text: "Inspected cache.md#architecture-overview.",
+        steps: [
+          {
+            toolCalls: [
+              {
+                toolCallId: "tc-cache-1",
+                toolName: "readSectionByHeading",
+                input: { fileId: "cache.md", headingSlug: "architecture-overview" },
+              },
+            ],
+            toolResults: [
+              {
+                toolCallId: "tc-cache-1",
+                toolName: "readSectionByHeading",
+                output: {
+                  fileId: "cache.md",
+                  headingSlug: "architecture-overview",
+                  breadcrumb: "cache.md > architecture-overview",
+                  contentOrVaultRef:
+                    "## Architecture Overview\nBaseline Redis cluster caching architecture.",
+                  isVaultRef: false,
+                  sectionHash: "hash_cache_overview",
+                  ownBodyHash: "c".repeat(32),
+                  fileEtag: "etag-1",
+                  fileVersion: 1,
+                },
+              },
+            ],
+          },
+        ],
+        usage: { inputTokens: 20, outputTokens: 15, totalTokens: 35 },
+        executedModelId: "google/gemini-3.8-flash",
+      });
+      mockEvaluateSharedContextPredicates.mockImplementationOnce(
+        async (request: {
+          pairs?: Array<{ assumptionId: string; candidateDecisionId: string }>;
+        }) => ({
+          results: (request.pairs ?? []).map((pair) => ({
+            pairOrDecisionId: `${pair.assumptionId}:${pair.candidateDecisionId}`,
+            evaluatedByModelId: "google/gemini-decision-1",
+            relationType: "REOPENS_OR_OVERRIDES" as const,
+            relationConfidence: 0.95,
+            isIrreconcilableContradiction: 0.95,
+            isHardPrerequisite: 0.1,
+            isExplicitUserOverrideRequest: 0.05,
+            justification: "Collateral assumption conflicts with locked prior cache backend.",
+          })),
+          failedChunks: [],
+          usage: [],
+        }),
+      );
 
       const provider = createMockWorkspaceProvider({
         dec_cache_prior: makePriorCacheNode(),
@@ -654,14 +739,13 @@ describe("Elixent Native Graph Engine — Phase 6 Gap-Closure Suite", () => {
         SEARCH_DISCOVERY_NODE,
         ASSUMPTION_EXTRACTOR_NODE,
         CONFLICT_AND_WEIGHT_GATE_NODE,
-        JEV_CONFORMAL_SCORER_NODE,
-        LEDGER_COMMIT_NODE,
-        WORKSPACE_MUTATOR_NODE,
+        DIRECT_RESPONSE_NODE,
       ]);
       expect(finalState.question_queue).toBeNull();
       expect(finalState.governing_constraints.map((c) => c.decisionId)).toContain(
         "dec_cache_prior",
       );
+      expect(finalState.assumptions[0]?.constrainedByPrior).toBe(true);
     });
 
     it("G-06: routes from LEDGER_COMMIT_NODE to DIRECT_RESPONSE_NODE (Node 9) when no .md mutations or file actions are pending", async () => {
@@ -669,9 +753,10 @@ describe("Elixent Native Graph Engine — Phase 6 Gap-Closure Suite", () => {
       mockExecuteStructuredGeneration
         .mockResolvedValueOnce({
           object: {
-            intentCategory: "ARCHITECTURAL_MODIFICATION",
+            intent: "ARCHITECTURAL_MODIFICATION",
             rationale: "Conceptual decision without target markdown files.",
           },
+          usage: { inputTokens: 12, outputTokens: 8, totalTokens: 20 },
         })
         .mockResolvedValueOnce({
           object: {
@@ -687,7 +772,42 @@ describe("Elixent Native Graph Engine — Phase 6 Gap-Closure Suite", () => {
             ],
             pendingFileActions: [],
           },
+          usage: { inputTokens: 25, outputTokens: 20, totalTokens: 45 },
         });
+      mockExecuteToolAgentGeneration.mockResolvedValue({
+        text: "Reviewed workspace tree; conceptual decision has no target files.",
+        steps: [
+          {
+            toolCalls: [
+              {
+                toolCallId: "tc-conceptual-1",
+                toolName: "readSectionByHeading",
+                input: { fileId: "cache.md", headingSlug: "architecture-overview" },
+              },
+            ],
+            toolResults: [
+              {
+                toolCallId: "tc-conceptual-1",
+                toolName: "readSectionByHeading",
+                output: {
+                  fileId: "cache.md",
+                  headingSlug: "architecture-overview",
+                  breadcrumb: "cache.md > architecture-overview",
+                  contentOrVaultRef:
+                    "## Architecture Overview\nAll services log timestamps in UTC ISO-8601 format.",
+                  isVaultRef: false,
+                  sectionHash: "hash_cache_overview",
+                  ownBodyHash: "c".repeat(32),
+                  fileEtag: "etag-1",
+                  fileVersion: 1,
+                },
+              },
+            ],
+          },
+        ],
+        usage: { inputTokens: 18, outputTokens: 12, totalTokens: 30 },
+        executedModelId: "google/gemini-3.8-flash",
+      });
 
       const provider = createMockWorkspaceProvider();
       const { ctx } = createRuntimeContext(provider, { threadId: "th-g06-no-mut" });
@@ -714,6 +834,7 @@ describe("Elixent Native Graph Engine — Phase 6 Gap-Closure Suite", () => {
         ASSUMPTION_EXTRACTOR_NODE,
         CONFLICT_AND_WEIGHT_GATE_NODE,
         JEV_CONFORMAL_SCORER_NODE,
+        POST_SETTLEMENT_VIABILITY_GATE_NODE,
         LEDGER_COMMIT_NODE,
         DIRECT_RESPONSE_NODE,
       ]);
@@ -782,12 +903,205 @@ describe("Elixent Native Graph Engine — Phase 6 Gap-Closure Suite", () => {
         ASSUMPTION_EXTRACTOR_NODE,
         CONFLICT_AND_WEIGHT_GATE_NODE,
         JEV_CONFORMAL_SCORER_NODE,
+        POST_SETTLEMENT_VIABILITY_GATE_NODE,
         LEDGER_COMMIT_NODE,
         WORKSPACE_MUTATOR_NODE,
       ]);
       expect(yields2.every((y) => y.status === "COMPLETED")).toBe(true);
       expect(finalState.user_request.prompt).toContain(secretPrompt);
       expect(provider.writeDecisionLedger).toHaveBeenCalledTimes(1);
+    });
+  });
+
+  describe("4. Wave-4 Load-Bearing Pre-Commit HITL Resumption (Anomaly #1)", () => {
+    it("routes PSVG (COMPLETED) -> gateGPSVG -> HITL (INTERRUPTED) -> resume (APPROVED_DIRECT + defer_and_reassess) -> gateAfterHitlClarification -> LEDGER_COMMIT_NODE -> WORKSPACE_MUTATOR_NODE with zero infinite loop", async () => {
+      mockGetApiKeys.mockReturnValue(["test-gemini-key"]);
+      mockExecuteStreamingGeneration.mockResolvedValueOnce({
+        text: Promise.resolve("## Architecture Overview\nUpdated cache settlement."),
+      });
+
+      const d1Alternatives = [
+        {
+          optionKey: "redis_cluster",
+          neutralSummary: "Redis Cluster",
+          rationaleAndPremises: "Distributed eviction control",
+          technicalConstraints: ["Requires Redis cluster"],
+          normalizedProbability: 0.62,
+        },
+        {
+          optionKey: "valkey_sentinel",
+          neutralSummary: "Valkey Sentinel",
+          rationaleAndPremises: "Open-source HA sentinel",
+          technicalConstraints: ["Sentinel quorum"],
+          normalizedProbability: 0.38,
+        },
+      ];
+
+      const parentIn = makePriorCacheNode({
+        decisionId: "dec_parent_w4",
+        lifecycleStatus: "IN",
+      });
+      const readyPeripheral = makePriorCacheNode({
+        decisionId: "dec_ready_periph_w4",
+        lifecycleStatus: "STALE",
+        impactTier: "PERIPHERAL",
+        isLoadBearing: false,
+        dependsOn: ["dec_parent_w4"],
+      });
+      const staleD1 = makePriorCacheNode({
+        decisionId: "dec_lb_d1",
+        topicSlug: "distributed_cache_engine",
+        questionPrompt: "Select distributed cache engine?",
+        lifecycleStatus: "STALE",
+        impactTier: "CORE_ARCHITECTURAL",
+        isLoadBearing: true,
+        selectedOptionKey: "redis_cluster",
+        dependsOn: ["dec_ready_periph_w4"],
+        affectedSections: [{ fileId: "cache.md", headingSlug: "architecture-overview" }],
+        evaluatedAlternatives: d1Alternatives,
+      });
+      const staleD2 = makePriorCacheNode({
+        decisionId: "dec_lb_d2",
+        topicSlug: "cache_failover_policy",
+        questionPrompt: "Confirm cache failover policy?",
+        lifecycleStatus: "STALE",
+        impactTier: "CORE_ARCHITECTURAL",
+        isLoadBearing: true,
+        selectedOptionKey: "active_passive",
+        dependsOn: ["dec_ready_periph_w4"],
+        affectedSections: [{ fileId: "cache.md", headingSlug: "failover" }],
+      });
+
+      mockEvaluateSharedContextPredicates.mockResolvedValueOnce({
+        results: [
+          {
+            pairOrDecisionId: "dec_ready_periph_w4",
+            evaluatedByModelId: "google/gemini-3.8-flash",
+            selectedOptionRemainsValid: 0.94,
+            optionSpaceRemainsViable: 0.92,
+            pAbstain: 0.02,
+          },
+        ],
+        failedChunks: [],
+        usage: [
+          {
+            modelId: "google/gemini-3.8-flash",
+            inputTokens: 120,
+            cachedInputTokens: 0,
+            outputTokens: 0,
+            latencyMs: 5,
+            questionCount: 3,
+          },
+        ],
+      });
+
+      const provider = createMockWorkspaceProvider({
+        dec_parent_w4: parentIn,
+        dec_ready_periph_w4: readyPeripheral,
+        dec_lb_d1: staleD1,
+        dec_lb_d2: staleD2,
+      });
+      const runner = new ElixentNativeGraphRunner({
+        entryNodeId: POST_SETTLEMENT_VIABILITY_GATE_NODE,
+        nodes: {
+          [POST_SETTLEMENT_VIABILITY_GATE_NODE]: postSettlementViabilityGateNode,
+          [HITL_CLARIFICATION_NODE]: hitlClarificationNode,
+          [LEDGER_COMMIT_NODE]: ledgerCommitNode,
+          [WORKSPACE_MUTATOR_NODE]: workspaceMutatorNode,
+          [DIRECT_RESPONSE_NODE]: directResponseNode,
+        },
+        edges: {
+          [POST_SETTLEMENT_VIABILITY_GATE_NODE]: gateGPSVG,
+          [HITL_CLARIFICATION_NODE]: gateAfterHitlClarification,
+          [LEDGER_COMMIT_NODE]: gateG06,
+          [WORKSPACE_MUTATOR_NODE]: null,
+          [DIRECT_RESPONSE_NODE]: null,
+        },
+        maxSuperSteps: 10,
+      });
+
+      const threadId = "th-wave4-hitl-flow";
+      const pass1 = createRuntimeContext(provider, { threadId, turnId: "turn-w4-1" });
+      const initialWave3State = createInitialAgentGraphState({
+        user_request: {
+          prompt: "Settle cache architecture",
+          workspaceId: provider.workspaceId,
+          turnId: "turn-w4-1",
+          targetFileIds: ["cache.md"],
+          permissionMode: "semi_auto",
+          selectedSystem2ModelId: "google/gemini-3.8-flash",
+        },
+        revalidation_wave_depth: 3,
+        master_ledger: {
+          dec_parent_w4: parentIn,
+          dec_ready_periph_w4: readyPeripheral,
+          dec_lb_d1: staleD1,
+          dec_lb_d2: staleD2,
+        },
+      });
+
+      const { yields: yields1, finalState: interruptedState } = await collectGraphStream(
+        runner,
+        initialWave3State,
+        pass1.ctx,
+      );
+
+      expect(yields1.map((y) => [y.nodeId, y.status])).toEqual([
+        [POST_SETTLEMENT_VIABILITY_GATE_NODE, "COMPLETED"],
+        [HITL_CLARIFICATION_NODE, "INTERRUPTED"],
+      ]);
+      expect(yields1[1].interruptReason).toBe("ANTI_DOMINO_CONFIRMATION_REQUIRED");
+      expect(interruptedState.revalidation_wave_depth).toBe(4);
+      expect(interruptedState.question_queue?.questions.map((q) => q.questionId)).toEqual([
+        "dec_lb_d1",
+        "dec_lb_d2",
+      ]);
+
+      // Pass 2: resume with explicit selection for D1 (preserving evaluatedAlternatives) and defer_and_reassess for D2
+      const pass2 = createRuntimeContext(provider, { threadId, turnId: "turn-w4-2" });
+      const { yields: yields2, finalState: finalState2 } = await collectGraphStream(
+        runner,
+        {
+          resumeFromCheckpoint: true,
+          stateOverrides: {
+            clarification_answers: {
+              answers: [
+                { questionId: "dec_lb_d1", selectedOptionKey: "valkey_sentinel" },
+                { questionId: "dec_lb_d2", selectedOptionKey: "defer_and_reassess" },
+              ],
+            },
+          },
+        },
+        pass2.ctx,
+      );
+
+      expect(yields2.map((y) => [y.nodeId, y.status])).toEqual([
+        [HITL_CLARIFICATION_NODE, "COMPLETED"],
+        [LEDGER_COMMIT_NODE, "COMPLETED"],
+        [WORKSPACE_MUTATOR_NODE, "COMPLETED"],
+      ]);
+
+      const resolvedD1 = finalState2.scored_decisions.find(
+        (d) => d.decisionId === "dec_lb_d1",
+      );
+      expect(resolvedD1).toMatchObject({
+        decisionId: "dec_lb_d1",
+        status: "APPROVED_DIRECT",
+        provenance: "USER_EXPLICIT_HITL",
+        selectedOptionKey: "valkey_sentinel",
+        evaluatedAlternatives: d1Alternatives,
+      });
+      expect(finalState2.master_ledger.dec_lb_d1?.lifecycleStatus).toBe("IN");
+      expect(finalState2.master_ledger.dec_lb_d1?.selectedOptionKey).toBe("valkey_sentinel");
+      expect(finalState2.master_ledger.dec_lb_d2?.lifecycleStatus).toBe("STALE");
+      // Set-union reducer preserves dec_lb_d1 in deferredStaleDecisionIds; Node 8 filters against master_ledger so only STALE dec_lb_d2 is surfaced
+      expect(finalState2.deferredStaleDecisionIds).toEqual(["dec_lb_d1", "dec_lb_d2"]);
+
+      const mutatorSummary = finalState2.messages.find((m) =>
+        m.id.startsWith("mutator-summary-"),
+      );
+      expect(mutatorSummary?.content).toContain("cache_failover_policy");
+      expect(mutatorSummary?.content).not.toContain("distributed_cache_engine");
     });
   });
 });

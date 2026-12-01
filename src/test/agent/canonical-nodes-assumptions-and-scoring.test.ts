@@ -13,7 +13,9 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import {
   rawAssumptionExtractorNode,
+  rawConflictAndWeightGateNode,
   conflictAndWeightGateNode,
+  evaluatePreCommitCycleGuard,
   type AnalyzedAssumptionItem,
 } from "@/core/agent/nodes/assumption-and-linker-nodes";
 import { rawJevConformalScorerNode } from "@/core/agent/nodes/jev-scoring-nodes";
@@ -26,6 +28,17 @@ import type { DecisionGraphNode } from "@/core/agent/atms/dag";
 import type { IWorkspaceProvider } from "@/core/workspace/provider";
 import { calibrationStore } from "@/lib/jev/calibration-store";
 import {
+  DEFAULT_ARABIC_PRIMARY_MODEL,
+  type GroundedDecisionEvaluationRequestItem,
+  type SystemOnePass1BatchResult,
+  type SystemOnePass1RawItem,
+  type SystemOnePass2BatchResult,
+  type SystemOnePass2Target,
+  type SystemOneSharedContextRequest,
+  type SystemOneSharedContextResult,
+} from "@/lib/jev/client";
+import { MeteringServiceUnavailableError } from "@/lib/metering/lua-scripts";
+import {
   runWithEphemeralVaultScope,
   storeEphemeralVaultSection,
 } from "@/lib/vault/ephemeral-memory-map";
@@ -33,15 +46,28 @@ import {
 const mockExecuteStructuredGeneration = vi.hoisted(() => vi.fn());
 const mockGetApiKeys = vi.hoisted(() => vi.fn<() => string[]>());
 const {
-  mockEvaluateRelationalLinksBatch,
-  mockActualEvaluateRelationalLinksBatch,
+  mockEvaluateSharedContextPredicates,
+  mockEvaluateDecisionsPass1,
+  mockEvaluateComparativePass2,
 } = vi.hoisted(() => ({
-  mockEvaluateRelationalLinksBatch: vi.fn(),
-  mockActualEvaluateRelationalLinksBatch: {
-    current: null as
-      | null
-      | typeof import("@/lib/jev/client").evaluateRelationalLinksBatch,
-  },
+  mockEvaluateSharedContextPredicates: vi.fn<
+    (
+      request: SystemOneSharedContextRequest,
+      options?: { readonly abortSignal?: AbortSignal },
+    ) => Promise<SystemOneSharedContextResult>
+  >(),
+  mockEvaluateDecisionsPass1: vi.fn<
+    (
+      items: readonly GroundedDecisionEvaluationRequestItem[],
+      options?: { readonly abortSignal?: AbortSignal },
+    ) => Promise<SystemOnePass1BatchResult>
+  >(),
+  mockEvaluateComparativePass2: vi.fn<
+    (
+      targets: readonly SystemOnePass2Target[],
+      options?: { readonly abortSignal?: AbortSignal },
+    ) => Promise<SystemOnePass2BatchResult>
+  >(),
 }));
 
 vi.mock("@/lib/ai/client", () => ({
@@ -54,13 +80,47 @@ vi.mock("@/lib/ai/key-rotation", () => ({
 
 vi.mock("@/lib/jev/client", async (importOriginal) => {
   const actual = await importOriginal<typeof import("@/lib/jev/client")>();
-  mockActualEvaluateRelationalLinksBatch.current = actual.evaluateRelationalLinksBatch;
-  mockEvaluateRelationalLinksBatch.mockImplementation(
-    actual.evaluateRelationalLinksBatch,
-  );
   return {
     ...actual,
-    evaluateRelationalLinksBatch: mockEvaluateRelationalLinksBatch,
+    createSystemOneProvider: vi.fn((config) => {
+      const realProvider = actual.createSystemOneProvider(config);
+      return {
+        ...realProvider,
+        resolveEffectiveLocale:
+          realProvider.resolveEffectiveLocale.bind(realProvider),
+        getActiveMaxQuestionsPerRequest:
+          realProvider.getActiveMaxQuestionsPerRequest.bind(realProvider),
+        setEmpiricalEceDegraded:
+          realProvider.setEmpiricalEceDegraded.bind(realProvider),
+        evaluateDecisionsPass1: (
+          items: readonly GroundedDecisionEvaluationRequestItem[],
+          options?: { readonly abortSignal?: AbortSignal },
+        ) => {
+          if (mockEvaluateDecisionsPass1.getMockImplementation()) {
+            return mockEvaluateDecisionsPass1(items, options);
+          }
+          return realProvider.evaluateDecisionsPass1(items, options);
+        },
+        evaluateComparativePass2: (
+          targets: readonly SystemOnePass2Target[],
+          options?: { readonly abortSignal?: AbortSignal },
+        ) => {
+          if (mockEvaluateComparativePass2.getMockImplementation()) {
+            return mockEvaluateComparativePass2(targets, options);
+          }
+          return realProvider.evaluateComparativePass2(targets, options);
+        },
+        evaluateSharedContextPredicates: (
+          request: SystemOneSharedContextRequest,
+          options?: { readonly abortSignal?: AbortSignal },
+        ) => {
+          if (mockEvaluateSharedContextPredicates.getMockImplementation()) {
+            return mockEvaluateSharedContextPredicates(request, options);
+          }
+          return realProvider.evaluateSharedContextPredicates(request, options);
+        },
+      };
+    }),
   };
 });
 
@@ -165,6 +225,8 @@ describe("Node 3: assumption_extractor_node (assumption-and-linker-nodes.ts)", (
           },
         ],
       },
+      usage: { inputTokens: 210, outputTokens: 65, totalTokens: 275 },
+      executedModelId: "google/gemini-4-argon",
     });
 
     const toolDiscoveredNode = createDecisionNode("dec_tool_found", {
@@ -214,11 +276,18 @@ describe("Node 3: assumption_extractor_node (assumption-and-linker-nodes.ts)", (
 
     const extracted = (res.stateDelta.assumptions ?? []) as AnalyzedAssumptionItem[];
     expect(extracted).toHaveLength(1);
+    expect(extracted[0].assumptionId).toBe("asmp_cache_1");
     expect(extracted[0].intentType).toBe("DIRECT_USER_INSTRUCTION");
     expect(extracted[0].neutralOptions).toHaveLength(3);
+    expect(extracted[0].neutralOptions?.[0].optionKey).toBe("upstash_redis");
     for (const opt of extracted[0].neutralOptions ?? []) {
       expect("rationaleAndPremises" in opt).toBe(false);
     }
+    expect(res.usage).toEqual({
+      inputTokens: 210,
+      outputTokens: 65,
+      executedModelId: "google/gemini-4-argon",
+    });
     // Merged both tool-discovered (`dec_tool_found`) and retriever-matched (`dec_cache_prior`)
     expect(extracted[0].candidateDecisionIds).toContain("dec_tool_found");
     expect(extracted[0].candidateDecisionIds).toContain("dec_cache_prior");
@@ -257,6 +326,130 @@ describe("Node 3: assumption_extractor_node (assumption-and-linker-nodes.ts)", (
       { fileId: "doc-api", headingSlug: "middleware" },
     ]);
   });
+
+  it("executes Bounded Regeneration Mode for stale_regeneration_queue, clears queue, sets bypassRelationalLinkingForStaleChild=true, redacts nogood principles, and fails closed outside NODE_ENV=test", async () => {
+    const parentNode = createDecisionNode("dec_parent_new", {
+      selectedOptionKey: "sqlite_local",
+      selectionRationale: "Switched to embedded SQLite",
+    });
+    const staleChild = createDecisionNode("dec_stale_child", {
+      lifecycleStatus: "STALE",
+      questionPrompt: "Select connection pooling layer",
+      dependsOn: ["dec_parent_new"],
+      selectedOptionKey: "pgbouncer",
+    });
+
+    mockGetApiKeys.mockReturnValue(["test-gemini-key"]);
+    let capturedPrompt = "";
+    mockExecuteStructuredGeneration.mockImplementationOnce(
+      async (params: { prompt: string }) => {
+        capturedPrompt = params.prompt;
+        return {
+          object: {
+            regenerated: [
+              {
+                decisionId: "dec_stale_child",
+                options: [
+                  {
+                    optionKey: "single_writer_queue",
+                    neutralSummary: "Serialized single-writer SQLite queue",
+                    technicalConstraints: ["One write transaction at a time"],
+                  },
+                  {
+                    optionKey: "wal_read_pool",
+                    neutralSummary: "WAL mode with concurrent reader pool",
+                    technicalConstraints: ["Local filesystem WAL checkpointing"],
+                  },
+                  {
+                    optionKey: "in_process_direct",
+                    neutralSummary: "Direct synchronous driver calls",
+                    technicalConstraints: ["Zero pooling overhead"],
+                  },
+                ],
+              },
+            ],
+          },
+          usage: { inputTokens: 150, outputTokens: 55, totalTokens: 205 },
+          executedModelId: "google/gemini-4-argon",
+        };
+      },
+    );
+
+    await runWithEphemeralVaultScope(async () => {
+      storeEphemeralVaultSection("doc-sec", "secret", "VaultTopSecretAlpha");
+
+      const state = createInitialAgentGraphState({
+        stale_regeneration_queue: ["dec_stale_child"],
+        master_ledger: {
+          dec_parent_new: parentNode,
+          dec_stale_child: staleChild,
+        },
+        nogoods: [
+          {
+            nogoodId: "ng_pool",
+            conflictingAssignments: [
+              { decisionId: "dec_stale_child", optionKey: "pgbouncer" },
+              { decisionId: "dec_parent_new", optionKey: "sqlite_local" },
+            ],
+            conflictPrinciple: "PgBouncer incompatible with VaultTopSecretAlpha SQLite",
+            conceptTags: ["data_modeling"],
+            status: "ACTIVE",
+            source: "VERIFIED_RELATIONAL_CONFLICT",
+            confidence: 0.94,
+            rationale: "Protocol mismatch",
+            createdAt: "2026-11-20T00:00:00.000Z",
+          },
+        ],
+      });
+
+      const res = await rawAssumptionExtractorNode(
+        state,
+        createRuntimeContext({ selectedSystem2ModelId: "google/gemini-4-argon" }),
+      );
+      expect(res.status).toBe("COMPLETED");
+      expect(res.stateDelta.stale_regeneration_queue).toEqual([]);
+      expect(res.stateDelta.bypassRelationalLinkingForStaleChild).toBe(true);
+      expect(res.stateDelta.assumptions).toHaveLength(1);
+      expect(res.stateDelta.assumptions?.[0].revalidationOrigin).toBe("ATMS_STALE_RESCORE");
+      expect(res.stateDelta.assumptions?.[0].neutralOptions?.map((o) => o.optionKey)).toEqual([
+        "single_writer_queue",
+        "wal_read_pool",
+        "in_process_direct",
+      ]);
+      expect(res.usage).toEqual({
+        inputTokens: 150,
+        outputTokens: 55,
+        executedModelId: "google/gemini-4-argon",
+      });
+      // Active nogood principle injected into prompt without leaking vault plaintext
+      expect(capturedPrompt).toContain("PgBouncer incompatible");
+      expect(capturedPrompt).not.toContain("VaultTopSecretAlpha");
+    });
+
+    // Fail-closed outside NODE_ENV === "test" when API keys are missing
+    mockGetApiKeys.mockReturnValue([]);
+    const originalNodeEnv = process.env.NODE_ENV;
+    try {
+      (process.env as { NODE_ENV?: string }).NODE_ENV = "production";
+      await expect(
+        rawAssumptionExtractorNode(
+          createInitialAgentGraphState({
+            user_request: {
+              prompt: "Add rate limiting",
+              workspaceId: "ws-n345",
+              turnId: "turn-fc3",
+              targetFileIds: [],
+              permissionMode: "safe",
+              selectedSystem2ModelId: "google/gemini-3.8-flash",
+            },
+          }),
+          createRuntimeContext(),
+        ),
+      ).rejects.toThrow(/failed closed/i);
+    } finally {
+      (process.env as { NODE_ENV?: string }).NODE_ENV = originalNodeEnv;
+    }
+  });
 });
 
 describe("Node 4: conflict_and_weight_gate_node (Anti-Domino Gate & ATMS Cascade)", () => {
@@ -264,6 +457,7 @@ describe("Node 4: conflict_and_weight_gate_node (Anti-Domino Gate & ATMS Cascade
 
   beforeEach(() => {
     vi.clearAllMocks();
+    mockEvaluateSharedContextPredicates.mockReset();
     delete process.env.JEV_API_KEY;
   });
 
@@ -298,7 +492,7 @@ describe("Node 4: conflict_and_weight_gate_node (Anti-Domino Gate & ATMS Cascade
       master_ledger: { dec_core_db: corePrior },
     });
 
-    const res = await conflictAndWeightGateNode(state, createRuntimeContext());
+    const res = await rawConflictAndWeightGateNode(state, createRuntimeContext());
     const nextState = applyStateDelta(state, res.stateDelta);
 
     const updatedAsmp = nextState.assumptions.find(
@@ -350,20 +544,32 @@ describe("Node 4: conflict_and_weight_gate_node (Anti-Domino Gate & ATMS Cascade
       },
     });
 
-    mockEvaluateRelationalLinksBatch.mockImplementationOnce(
-      async (pairs, opts) => {
-        const baseline = await mockActualEvaluateRelationalLinksBatch.current!(
-          pairs,
-          opts,
-        );
-        return baseline.map((item) => ({
-          ...item,
-          is_explicit_user_override_request: true,
-        }));
-      },
-    );
+    mockEvaluateSharedContextPredicates.mockResolvedValueOnce({
+      results: [
+        {
+          pairOrDecisionId: "asmp_user_override:dec_auth_root",
+          evaluatedByModelId: DEFAULT_ARABIC_PRIMARY_MODEL,
+          relationType: "REOPENS_OR_OVERRIDES",
+          relationConfidence: 0.94,
+          justification: "Direct user override of auth token mechanism",
+          isExplicitUserOverrideRequest: 0.92,
+          isIrreconcilableContradiction: 0.93,
+        },
+      ],
+      failedChunks: [],
+      usage: [
+        {
+          modelId: DEFAULT_ARABIC_PRIMARY_MODEL,
+          inputTokens: 250,
+          cachedInputTokens: 0,
+          outputTokens: 0,
+          latencyMs: 5,
+          questionCount: 5,
+        },
+      ],
+    });
 
-    const res = await conflictAndWeightGateNode(state, createRuntimeContext());
+    const res = await rawConflictAndWeightGateNode(state, createRuntimeContext());
     const nextState = applyStateDelta(state, res.stateDelta);
 
     expect(nextState.question_queue).not.toBeNull();
@@ -375,8 +581,87 @@ describe("Node 4: conflict_and_weight_gate_node (Anti-Domino Gate & ATMS Cascade
       "preserve_prior",
       "confirm_override",
     ]);
+    expect(q?.conflictingAssumptionIds).toEqual(["asmp_user_override"]);
+    expect(q?.isOverridePrompt).toBe(true);
     // Must report both direct + indirect dependents (2 transitive dependents)
     expect(q?.contextExplanation).toContain("2 dependent decision(s)");
+    // Irreconcilable contradiction >= 0.90 admits VERIFIED_RELATIONAL_CONFLICT nogood
+    expect(res.stateDelta.pending_nogood_mutations).toHaveLength(1);
+    expect(res.stateDelta.pending_nogood_mutations?.[0].source).toBe(
+      "VERIFIED_RELATIONAL_CONFLICT",
+    );
+  });
+
+  it("admits non-overwriting VERIFIED_RELATIONAL_CONFLICT nogoods for ALL neutralOptions optionKeys on irreconcilable contradiction >= 0.90", async () => {
+    const priorNode = createDecisionNode("dec_prior_db", {
+      impactTier: "CORE_ARCHITECTURAL",
+      isLoadBearing: true,
+      selectedOptionKey: "postgres_primary",
+      conceptTags: ["database"],
+      affectedSections: [{ fileId: "doc-db", headingSlug: "storage" }],
+    });
+
+    const multiOptionAssumption: AnalyzedAssumptionItem = {
+      assumptionId: "asmp_multi_opt",
+      statement: "Adopt a schema-less storage paradigm",
+      intentType: "DIRECT_USER_INSTRUCTION",
+      conceptTags: ["database"],
+      affectedSections: [{ fileId: "doc-db", headingSlug: "storage" }],
+      dependsOn: [],
+      neutralOptions: [
+        { optionKey: "mongo_atlas", neutralSummary: "MongoDB Atlas", technicalConstraints: [] },
+        { optionKey: "dynamodb", neutralSummary: "AWS DynamoDB", technicalConstraints: [] },
+        { optionKey: "couchdb", neutralSummary: "Apache CouchDB", technicalConstraints: [] },
+      ],
+    };
+
+    const state = createInitialAgentGraphState({
+      assumptions: [multiOptionAssumption],
+      master_ledger: { dec_prior_db: priorNode },
+    });
+
+    mockEvaluateSharedContextPredicates.mockResolvedValueOnce({
+      results: [
+        {
+          pairOrDecisionId: "asmp_multi_opt:dec_prior_db",
+          evaluatedByModelId: DEFAULT_ARABIC_PRIMARY_MODEL,
+          relationType: "INDEPENDENT",
+          relationConfidence: 0.72,
+          justification: "Schema-less storage conflicts with relational PostgreSQL constraint",
+          isIrreconcilableContradiction: 0.95,
+        },
+      ],
+      failedChunks: [],
+      usage: [
+        {
+          modelId: DEFAULT_ARABIC_PRIMARY_MODEL,
+          inputTokens: 190,
+          cachedInputTokens: 0,
+          outputTokens: 0,
+          latencyMs: 6,
+          questionCount: 4,
+        },
+      ],
+    });
+
+    const res = await rawConflictAndWeightGateNode(state, createRuntimeContext());
+    const nextState = applyStateDelta(state, res.stateDelta);
+
+    const expectedOptionKeys = ["mongo_atlas", "dynamodb", "couchdb"];
+    expect(res.stateDelta.pending_nogood_mutations).toHaveLength(3);
+    for (const optKey of expectedOptionKeys) {
+      const matching = nextState.nogoods.find(
+        (ng) => ng.nogoodId === `nogood_asmp_multi_opt_${optKey}_dec_prior_db`,
+      );
+      expect(matching).toBeDefined();
+      expect(matching?.status).toBe("ACTIVE");
+      expect(matching?.source).toBe("VERIFIED_RELATIONAL_CONFLICT");
+      expect(matching?.conflictingAssignments).toEqual([
+        { decisionId: "asmp_multi_opt", optionKey: optKey },
+        { decisionId: "dec_prior_db", optionKey: "postgres_primary" },
+      ]);
+    }
+    expect(nextState.nogoods).toHaveLength(3);
   });
 
   it("permits LOCALIZED_OVERRIDE on low-weight isolated peripheral decision and populates minimal invalidation_map", async () => {
@@ -404,7 +689,7 @@ describe("Node 4: conflict_and_weight_gate_node (Anti-Domino Gate & ATMS Cascade
       master_ledger: { dec_periph_fmt: lowPeripheral },
     });
 
-    const res = await conflictAndWeightGateNode(state, createRuntimeContext());
+    const res = await rawConflictAndWeightGateNode(state, createRuntimeContext());
     // Non-destructive Mark-Stale in Node 4's updatedLedger delta AND preserved across real applyStateDelta
     expect(res.stateDelta.master_ledger?.dec_periph_fmt?.lifecycleStatus).toBe("STALE");
     expect(res.stateDelta.replaceMasterLedger).toBe(true);
@@ -414,6 +699,149 @@ describe("Node 4: conflict_and_weight_gate_node (Anti-Domino Gate & ATMS Cascade
       { fileId: "doc-style", headingSlug: "formatting" },
     ]);
     expect(nextState.question_queue).toBeNull();
+    // Localized override stamps reopenedFromDecisionId onto matching assumption
+    const stamped = nextState.assumptions.find((a) => a.assumptionId === "asmp_local_fmt");
+    expect(stamped?.reopenedFromDecisionId).toBe("dec_periph_fmt");
+  });
+
+  it("enforces evaluatePreCommitCycleGuard (soft downgrade vs ESCALATE_CYCLE_HITL), AMBIGUITY_GUARD [0.45, 0.70), G04_EVIDENCE_GAP, and fail-closed metered wrapper", async () => {
+    const nodeA = createDecisionNode("dec_a", {
+      impactTier: "CORE_ARCHITECTURAL",
+      dependsOn: ["dec_b"],
+    });
+    const nodeB = createDecisionNode("dec_b", {
+      impactTier: "CORE_ARCHITECTURAL",
+      dependsOn: [],
+    });
+
+    // 1. Direct evaluatePreCommitCycleGuard: soft downgrade for non-core or soft alignment cycle
+    const softGuard = evaluatePreCommitCycleGuard({
+      sourceId: "dec_b",
+      targetId: "dec_a",
+      relation: "DEPENDS_ON",
+      proposedEdgeStrength: "SOFT_ALIGNMENT",
+      confidence: 0.9,
+      justification: "Soft cyclic link",
+      isSourceCoreArchitectural: false,
+      masterLedger: { dec_a: nodeA, dec_b: nodeB },
+      pendingStructuralEdges: [],
+      nowIso: "2026-11-20T00:00:00.000Z",
+    });
+    expect(softGuard.outcome).toBe("DOWNGRADED_TO_SOFT_ALIGNMENT");
+    expect(softGuard.downgradedEdge?.cycleGuardDowngraded).toBe(true);
+    expect(softGuard.downgradedEdge?.source).toBe("CYCLE_GUARD_DOWNGRADE");
+
+    // 2. Irreconcilable HARD_PREREQUISITE CORE cycle >= 0.85 -> ESCALATE_CYCLE_HITL
+    const hardGuard = evaluatePreCommitCycleGuard({
+      sourceId: "dec_b",
+      targetId: "dec_a",
+      relation: "DEPENDS_ON",
+      proposedEdgeStrength: "HARD_PREREQUISITE",
+      confidence: 0.92,
+      justification: "Hard core cycle",
+      isSourceCoreArchitectural: true,
+      masterLedger: { dec_a: nodeA, dec_b: nodeB },
+      pendingStructuralEdges: [],
+      nowIso: "2026-11-20T00:00:00.000Z",
+    });
+    expect(hardGuard.outcome).toBe("ESCALATE_CYCLE_HITL");
+    expect(hardGuard.cyclePath).toEqual(["dec_b", "dec_a", "dec_b"]);
+
+    // 3. Node 4 runtime: AMBIGUITY_GUARD ([0.45, 0.70) on heavy prior) + G04_EVIDENCE_GAP when unread file exists
+    const heavyPrior = createDecisionNode("dec_heavy", {
+      impactTier: "CORE_ARCHITECTURAL",
+      isLoadBearing: true,
+      conceptTags: ["security_architecture"],
+    });
+    mockEvaluateSharedContextPredicates.mockResolvedValueOnce({
+      results: [
+        {
+          pairOrDecisionId: "asmp_ambig:dec_heavy",
+          evaluatedByModelId: DEFAULT_ARABIC_PRIMARY_MODEL,
+          relationType: "REOPENS_OR_OVERRIDES",
+          relationConfidence: 0.58,
+          justification: "Ambiguous overlap in [0.45, 0.70)",
+        },
+      ],
+      failedChunks: [],
+      usage: [],
+    });
+
+    const ambigRes = await rawConflictAndWeightGateNode(
+      createInitialAgentGraphState({
+        assumptions: [
+          {
+            assumptionId: "asmp_ambig",
+            statement: "Adjust token expiration",
+            intentType: "INFERRED_COLLATERAL_ASSUMPTION",
+            conceptTags: ["security_architecture"],
+            affectedSections: [{ fileId: "doc-unread", headingSlug: "tokens" }],
+            dependsOn: [],
+          },
+        ],
+        master_ledger: { dec_heavy: heavyPrior },
+      }),
+      createRuntimeContext(),
+    );
+    expect(ambigRes.stateDelta.question_queue?.questions[0]?.questionId).toBe(
+      "antidomino_dec_heavy",
+    );
+    expect(ambigRes.stateDelta.governing_constraints?.map((g) => g.decisionId)).toContain(
+      "dec_heavy",
+    );
+
+    // 4. G04_EVIDENCE_GAP when no escalations and affectedSection fileId is missing from evidenceItems
+    mockEvaluateSharedContextPredicates.mockResolvedValueOnce({
+      results: [
+        {
+          pairOrDecisionId: "asmp_gap:dec_heavy",
+          evaluatedByModelId: DEFAULT_ARABIC_PRIMARY_MODEL,
+          relationType: "INDEPENDENT",
+          relationConfidence: 0.9,
+        },
+      ],
+      failedChunks: [],
+      usage: [],
+    });
+    const gapRes = await rawConflictAndWeightGateNode(
+      createInitialAgentGraphState({
+        search_loop_count: 1,
+        search_report: {
+          evidenceItems: [
+            {
+              fileId: "doc-read",
+              headingSlug: "intro",
+              breadcrumb: ["Intro"],
+              textExcerpt: "Read content",
+              evidenceKind: "section_body",
+            },
+          ],
+          inspectedPaths: ["doc-read#intro"],
+          summary: "Inspected doc-read",
+        },
+        assumptions: [
+          {
+            assumptionId: "asmp_gap",
+            statement: "Touch unread section",
+            intentType: "DIRECT_USER_INSTRUCTION",
+            conceptTags: ["security_architecture"],
+            affectedSections: [{ fileId: "doc-unread", headingSlug: "sec" }],
+            dependsOn: [],
+          },
+        ],
+        master_ledger: { dec_heavy: heavyPrior },
+      }),
+      createRuntimeContext(),
+    );
+    expect(gapRes.stateDelta.searchLoopOrigin).toBe("G04_EVIDENCE_GAP");
+
+    // 5. Metered conflictAndWeightGateNode wrapper enforces fail-closed MeteringServiceUnavailableError without Redis
+    await expect(
+      conflictAndWeightGateNode(
+        createInitialAgentGraphState({ assumptions: [] }),
+        createRuntimeContext(),
+      ),
+    ).rejects.toBeInstanceOf(MeteringServiceUnavailableError);
   });
 });
 
@@ -422,6 +850,8 @@ describe("Node 5: jev_conformal_scorer_node (jev-scoring-nodes.ts — BUG-01 & E
 
   beforeEach(() => {
     vi.clearAllMocks();
+    mockEvaluateDecisionsPass1.mockReset();
+    mockEvaluateComparativePass2.mockReset();
     delete process.env.JEV_API_KEY;
     calibrationStore.resetWindow();
   });
@@ -519,10 +949,10 @@ describe("Node 5: jev_conformal_scorer_node (jev-scoring-nodes.ts — BUG-01 & E
     });
   });
 
-  it("ADR-014 / SRS-01 §5.1 invariant: APPROVED_CONSERVATIVE decision must NOT be stamped with SYSTEM1_DIRECT_APS provenance", async () => {
-    // Use HTTP boundary stub returning calibrated probabilities that deterministically
-    // classify as APPROVED_CONSERVATIVE under typesafe/jev-1.13 priors (qHatCore05=0.08, qHatPeriph20=0.22):
-    // p1 = 0.80 / 0.99 = 0.808 -> s = 0.192 (> 0.08 so |C_core|=0, <= 0.22 so |C_periph|=1), margin = 0.616 >= 0.15
+  it("ADR-014 / SRS-01 §5.1 invariant: APPROVED_CONSERVATIVE decision is stamped SYSTEM1_CONSERVATIVE and NEVER SYSTEM1_PRIMARY_DIRECT / legacy SYSTEM1_DIRECT_APS", async () => {
+    // Use HTTP boundary stub returning calibrated SystemOneProvider Pass-1 marginals that
+    // deterministically classify as APPROVED_CONSERVATIVE under google/gemini-decision-1 RELAXED_20
+    // (tauOut = 0.86, tauIn = 0.88 in safe mode): opt_a = 0.87 (in C_out, below tauIn), margin = 0.37 >= 0.15
     process.env.JEV_API_KEY = "test-jev-key";
     vi.stubGlobal(
       "fetch",
@@ -532,17 +962,28 @@ describe("Node 5: jev_conformal_scorer_node (jev-scoring-nodes.ts — BUG-01 & E
             decisions: [
               {
                 decisionId: "asmp_peripheral_conservative",
-                evidenceGrounding: 0.9,
-                couplingLevel: 0.4,
-                rollbackCost: 0.3,
-                probabilities: {
-                  opt_a: 0.8,
-                  opt_b: 0.19,
-                  opt_c: 0.0,
-                  insufficient_evidence: 0.01,
+                optionViabilityNoul: {
+                  opt_a: 0.87,
+                  opt_b: 0.5,
+                  opt_c: 0.1,
                 },
+                comparativeChoice: {
+                  opt_a: 0.78,
+                  opt_b: 0.18,
+                  opt_c: 0.04,
+                },
+                pAbstain: 0.02,
+                requiresUserPreference: 0.05,
+                hasConflictingWorkspaceEvidence: 0.02,
+                couplingLevel: 0.4,
+                couplingConfidence: 0.9,
+                rollbackCost: 0.3,
+                rollbackConfidence: 0.9,
+                evidenceGrounding: 4,
+                evidenceGroundingConfidence: 0.9,
               },
             ],
+            usage: { inputTokens: 320, cachedInputTokens: 0 },
           }),
           { status: 200, headers: { "Content-Type": "application/json" } },
         ),
@@ -550,6 +991,19 @@ describe("Node 5: jev_conformal_scorer_node (jev-scoring-nodes.ts — BUG-01 & E
     );
 
     const state = createInitialAgentGraphState({
+      search_report: {
+        evidenceItems: [
+          {
+            fileId: "doc-fmt",
+            headingSlug: "style",
+            breadcrumb: ["Docs", "Style"],
+            textExcerpt: "Standard markdown style conventions.",
+            evidenceKind: "lexical_match",
+          },
+        ],
+        inspectedPaths: ["doc-fmt#style"],
+        summary: "Style section inspected",
+      },
       assumptions: [
         {
           assumptionId: "asmp_peripheral_conservative",
@@ -579,11 +1033,276 @@ describe("Node 5: jev_conformal_scorer_node (jev-scoring-nodes.ts — BUG-01 & E
       ],
     });
 
+    try {
+      const res = await rawJevConformalScorerNode(state, createRuntimeContext());
+      const scored = res.stateDelta.scored_decisions?.[0];
+      expect(scored?.status).toBe("APPROVED_CONSERVATIVE");
+      expect(scored?.provenance).toBe("SYSTEM1_CONSERVATIVE");
+      // Per ADR-014 §2.1 & SRS-01 §5.1, conservative approvals carry 0 provenance weight
+      // and MUST NOT be tagged SYSTEM1_PRIMARY_DIRECT or legacy SYSTEM1_DIRECT_APS.
+      expect(scored?.provenance).not.toBe("SYSTEM1_PRIMARY_DIRECT");
+      expect(scored?.provenance).not.toBe("SYSTEM1_DIRECT_APS");
+      expect(res.usage?.inputTokens).toBe(320);
+      expect(BigInt(res.actualTotalCostMicro ?? 0)).toBeGreaterThan(BigInt(0));
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("executes Dual-Space Conformal Triage: conditional Pass 2, ScopedSemanticNogood hard veto, REGENERATE_OPTION_SPACE, G05_VACUUM, RESCORE rationaleAndPremises stripping, and NODE5_BATCH_OUTCOME telemetry", async () => {
+    const telemetrySpy = vi.spyOn(calibrationStore, "recordAuxiliaryTelemetry");
+
+    let capturedPass1Items: readonly GroundedDecisionEvaluationRequestItem[] = [];
+    mockEvaluateDecisionsPass1.mockImplementationOnce(async (items) => {
+      capturedPass1Items = items;
+      const succeeded: SystemOnePass1RawItem[] = [
+          // 1. Nogood-vetoed decision (even with high probability on opt_forbidden)
+          {
+            decisionId: "asmp_nogood",
+            evaluatedByModelId: DEFAULT_ARABIC_PRIMARY_MODEL,
+            locale: "en",
+            optionViabilityNoul: { opt_forbidden: 0.96, opt_safe: 0.05, opt_alt: 0.02 },
+            comparativeChoice: { opt_forbidden: 0.96, opt_safe: 0.03, opt_alt: 0.01 },
+            pAbstain: 0.01,
+            requiresUserPreference: 0.02,
+            hasConflictingWorkspaceEvidence: 0.01,
+            couplingLevel: 0.4,
+            couplingConfidence: 0.9,
+            rollbackCost: 0.3,
+            rollbackConfidence: 0.9,
+            evidenceGrounding: 0.95,
+            evidenceGroundingConfidence: 0.95,
+          },
+          // 2. MODERATE_10 ambiguous -> triggers conditional Pass 2 comparative evaluation
+          {
+            decisionId: "asmp_pass2",
+            evaluatedByModelId: DEFAULT_ARABIC_PRIMARY_MODEL,
+            locale: "en",
+            optionViabilityNoul: { opt_1: 0.72, opt_2: 0.65, opt_3: 0.1 },
+            comparativeChoice: { opt_1: 0.55, opt_2: 0.4, opt_3: 0.05 },
+            pAbstain: 0.02,
+            requiresUserPreference: 0.05,
+            hasConflictingWorkspaceEvidence: 0.02,
+            couplingLevel: 1.2,
+            couplingConfidence: 0.9,
+            rollbackCost: 1.1,
+            rollbackConfidence: 0.9,
+            evidenceGrounding: 0.92,
+            evidenceGroundingConfidence: 0.92,
+          },
+          // 3. ATMS_STALE_RESCORE with vacuum -> triggers REGENERATE_OPTION_SPACE
+          {
+            decisionId: "dec_stale_rescore",
+            evaluatedByModelId: DEFAULT_ARABIC_PRIMARY_MODEL,
+            locale: "en",
+            optionViabilityNoul: { opt_a: 0.15, opt_b: 0.12, opt_c: 0.08 },
+            comparativeChoice: { opt_a: 0.4, opt_b: 0.35, opt_c: 0.25 },
+            pAbstain: 0.4,
+            requiresUserPreference: 0.1,
+            hasConflictingWorkspaceEvidence: 0.05,
+            couplingLevel: 0.5,
+            couplingConfidence: 0.9,
+            rollbackCost: 0.5,
+            rollbackConfidence: 0.9,
+            evidenceGrounding: 0.3,
+            evidenceGroundingConfidence: 0.85,
+          },
+          // 4. New assumption with vacuum -> triggers TRIGGER_SEARCH_LOOP (G05_VACUUM)
+          {
+            decisionId: "asmp_vacuum_new",
+            evaluatedByModelId: DEFAULT_ARABIC_PRIMARY_MODEL,
+            locale: "en",
+            optionViabilityNoul: { opt_x: 0.2, opt_y: 0.15, opt_z: 0.1 },
+            comparativeChoice: { opt_x: 0.4, opt_y: 0.35, opt_z: 0.25 },
+            pAbstain: 0.35,
+            requiresUserPreference: 0.1,
+            hasConflictingWorkspaceEvidence: 0.05,
+            couplingLevel: 0.6,
+            couplingConfidence: 0.9,
+            rollbackCost: 0.6,
+            rollbackConfidence: 0.9,
+            evidenceGrounding: 0.35,
+            evidenceGroundingConfidence: 0.85,
+          },
+        ];
+      return {
+        succeeded,
+        failedChunks: [],
+        usage: [
+          {
+            modelId: DEFAULT_ARABIC_PRIMARY_MODEL,
+            inputTokens: 1000,
+            cachedInputTokens: 200,
+            outputTokens: 0,
+            latencyMs: 15,
+            questionCount: 40,
+          },
+        ],
+      };
+    });
+
+    mockEvaluateComparativePass2.mockResolvedValueOnce({
+      succeeded: [
+        {
+          decisionId: "asmp_pass2",
+          evaluatedByModelId: DEFAULT_ARABIC_PRIMARY_MODEL,
+          rawChoiceProbabilities: {
+            opt_1: 0.9,
+            opt_2: 0.08,
+            equally_viable_user_preference: 0.02,
+          },
+        },
+      ],
+      failedChunks: [],
+      usage: [
+        {
+          modelId: DEFAULT_ARABIC_PRIMARY_MODEL,
+          inputTokens: 300,
+          cachedInputTokens: 0,
+          outputTokens: 0,
+          latencyMs: 10,
+          questionCount: 1,
+        },
+      ],
+    });
+
+    const staleParent = createDecisionNode("dec_prior_active", {
+      selectedOptionKey: "postgres_neon",
+      lifecycleStatus: "IN",
+    });
+    const staleChild = createDecisionNode("dec_stale_rescore", {
+      lifecycleStatus: "STALE",
+      evaluatedAlternatives: [
+        { optionKey: "opt_a", neutralSummary: "A", rationaleAndPremises: "OLD_PREMISE_MUST_BE_STRIPPED" },
+        { optionKey: "opt_b", neutralSummary: "B", rationaleAndPremises: "OLD_PREMISE_B" },
+        { optionKey: "opt_c", neutralSummary: "C", rationaleAndPremises: "OLD_PREMISE_C" },
+      ],
+    });
+
+    const state = createInitialAgentGraphState({
+      bypassRelationalLinkingForStaleChild: true,
+      search_loop_count: 1,
+      master_ledger: {
+        dec_prior_active: staleParent,
+        dec_stale_rescore: staleChild,
+      },
+      nogoods: [
+        {
+          nogoodId: "ng_veto_1",
+          conflictingAssignments: [
+            { decisionId: "asmp_nogood", optionKey: "opt_forbidden" },
+            { decisionId: "dec_prior_active", optionKey: "postgres_neon" },
+          ],
+          conflictPrinciple: "opt_forbidden incompatible with postgres_neon",
+          conceptTags: ["data_modeling"],
+          status: "ACTIVE",
+          source: "VERIFIED_RELATIONAL_CONFLICT",
+          confidence: 0.95,
+          rationale: "Incompatible",
+          createdAt: "2026-11-20T00:00:00.000Z",
+        },
+      ],
+      search_report: {
+        evidenceItems: [
+          {
+            fileId: "doc-db",
+            headingSlug: "storage",
+            breadcrumb: ["DB", "Storage"],
+            textExcerpt: "Database storage constraints",
+            evidenceKind: "section_body",
+          },
+        ],
+        inspectedPaths: ["doc-db#storage"],
+        summary: "Storage inspected",
+      },
+      assumptions: [
+        {
+          assumptionId: "asmp_nogood",
+          statement: "Pick storage adapter",
+          intentType: "DIRECT_USER_INSTRUCTION",
+          conceptTags: ["data_modeling"],
+          affectedSections: [{ fileId: "doc-db", headingSlug: "storage" }],
+          dependsOn: ["dec_prior_active"],
+          neutralOptions: [
+            { optionKey: "opt_forbidden", neutralSummary: "Forbidden", technicalConstraints: ["C1"] },
+            { optionKey: "opt_safe", neutralSummary: "Safe", technicalConstraints: ["C2"] },
+            { optionKey: "opt_alt", neutralSummary: "Alt", technicalConstraints: ["C3"] },
+          ],
+        },
+        {
+          assumptionId: "asmp_pass2",
+          statement: "Pick protocol framing",
+          intentType: "DIRECT_USER_INSTRUCTION",
+          conceptTags: ["system_architecture"],
+          affectedSections: [{ fileId: "doc-db", headingSlug: "storage" }],
+          dependsOn: [],
+          reopenedFromDecisionId: "dec_prior_active",
+          neutralOptions: [
+            { optionKey: "opt_1", neutralSummary: "Opt 1", technicalConstraints: ["C1"] },
+            { optionKey: "opt_2", neutralSummary: "Opt 2", technicalConstraints: ["C2"] },
+            { optionKey: "opt_3", neutralSummary: "Opt 3", technicalConstraints: ["C3"] },
+          ],
+        },
+        {
+          assumptionId: "dec_stale_rescore",
+          statement: "Rescore stale child",
+          intentType: "INFERRED_COLLATERAL_ASSUMPTION",
+          conceptTags: ["data_modeling"],
+          affectedSections: [{ fileId: "doc-db", headingSlug: "storage" }],
+          dependsOn: ["dec_prior_active"],
+          revalidationOrigin: "ATMS_STALE_RESCORE",
+        },
+        {
+          assumptionId: "asmp_vacuum_new",
+          statement: "Unresolved vacuum question",
+          intentType: "DIRECT_USER_INSTRUCTION",
+          conceptTags: ["data_modeling"],
+          affectedSections: [{ fileId: "doc-db", headingSlug: "storage" }],
+          dependsOn: [],
+          neutralOptions: [
+            { optionKey: "opt_x", neutralSummary: "X", technicalConstraints: ["C1"] },
+            { optionKey: "opt_y", neutralSummary: "Y", technicalConstraints: ["C2"] },
+            { optionKey: "opt_z", neutralSummary: "Z", technicalConstraints: ["C3"] },
+          ],
+        },
+      ],
+    });
+
     const res = await rawJevConformalScorerNode(state, createRuntimeContext());
-    const scored = res.stateDelta.scored_decisions?.[0];
-    expect(scored?.status).toBe("APPROVED_CONSERVATIVE");
-    // Per ADR-014 §2.1 & SRS-01 §5.1, conservative approvals carry 0 provenance weight
-    // and MUST NOT be tagged SYSTEM1_DIRECT_APS (which awards +10..15 provenance points).
-    expect(scored?.provenance).not.toBe("SYSTEM1_DIRECT_APS");
+    expect(res.status).toBe("COMPLETED");
+    expect(res.stateDelta.bypassRelationalLinkingForStaleChild).toBe(false);
+    expect(res.stateDelta.searchLoopOrigin).toBe("G05_VACUUM");
+    expect(res.stateDelta.stale_regeneration_queue).toEqual(["dec_stale_rescore"]);
+    expect(res.stateDelta.regenerated_decision_ids).toEqual(["dec_stale_rescore"]);
+
+    // RESCORE_EXISTING_OPTIONS stripped rationaleAndPremises pre-scoring
+    const rescoreReq = capturedPass1Items.find((i) => i.decisionId === "dec_stale_rescore");
+    expect(rescoreReq?.options).toHaveLength(3);
+    for (const opt of rescoreReq?.options ?? []) {
+      expect("rationaleAndPremises" in opt).toBe(false);
+    }
+
+    // Nogood hard veto blocked auto-approval and recorded vetoedByNogoodId
+    const vetoed = res.stateDelta.scored_decisions?.find((d) => d.decisionId === "asmp_nogood") as
+      | (NonNullable<typeof res.stateDelta.scored_decisions>[number] & { vetoedByNogoodId?: string })
+      | undefined;
+    expect(vetoed?.status).toBe("UNRESOLVED");
+    expect(vetoed?.vetoedByNogoodId).toBe("ng_veto_1");
+
+    // Pass 2 executed for asmp_pass2 and preserved reopenedFromDecisionId
+    const pass2Scored = res.stateDelta.scored_decisions?.find((d) => d.decisionId === "asmp_pass2");
+    expect(pass2Scored?.reopenedFromDecisionId).toBe("dec_prior_active");
+    expect(mockEvaluateComparativePass2).toHaveBeenCalledTimes(1);
+
+    // Summed multi-pass usage & cost + NODE5_BATCH_OUTCOME silent telemetry
+    expect(res.usage?.inputTokens).toBe(1300);
+    expect(res.usage?.cachedInputTokens).toBe(200);
+    expect(BigInt(res.actualTotalCostMicro ?? 0)).toBeGreaterThan(BigInt(0));
+    expect(telemetrySpy).toHaveBeenCalledWith(
+      expect.objectContaining({
+        kind: "NODE5_BATCH_OUTCOME",
+        evaluatedCount: 4,
+      }),
+    );
   });
 });
