@@ -21,6 +21,10 @@ import {
   type DecisionGraphNode,
   type DirectedDecisionEdge,
   type DecisionEdgeRelation,
+  type DecisionLifecycleStatus,
+  type ScopedSemanticNogood,
+  isDecisionNodeActive,
+  isActiveStructuralEdge,
   traverseDecisionDependencies,
   getDecisionNodeDetails,
 } from "@/core/agent/atms/dag";
@@ -30,6 +34,7 @@ export interface DecisionGraphExplorerProps {
   readonly onClose: () => void;
   readonly workspaceId?: string;
   readonly ledgerDocument?: DecisionLedgerDocument | null;
+  readonly initialIncludeInactive?: boolean;
   readonly onJumpToSection?: (fileId: string, headingSlug: string) => void;
 }
 
@@ -183,7 +188,9 @@ function computeTopologicalLayers(
   for (const layer of layerKeys) {
     const colNodes = columns.get(layer) ?? [];
     colNodes.sort((a, b) => {
-      const weightDiff = (b.changeWeight?.total ?? 0) - (a.changeWeight?.total ?? 0);
+      const aWeight = a.changeWeight?.effectiveTotal ?? a.changeWeight?.total ?? 0;
+      const bWeight = b.changeWeight?.effectiveTotal ?? b.changeWeight?.total ?? 0;
+      const weightDiff = bWeight - aWeight;
       return weightDiff !== 0 ? weightDiff : a.decisionId.localeCompare(b.decisionId);
     });
     if (colNodes.length > maxRows) maxRows = colNodes.length;
@@ -235,6 +242,40 @@ function getWeightBadgeClasses(totalWeight: number | undefined): string {
   return "bg-emerald-500/20 text-emerald-300 border-emerald-500/40";
 }
 
+function getLifecycleSvgStyle(status: DecisionLifecycleStatus | undefined): {
+  readonly label: DecisionLifecycleStatus;
+  readonly badgeFill: string;
+  readonly borderStroke: string;
+} {
+  const normalized: DecisionLifecycleStatus = status ?? "IN";
+  switch (normalized) {
+    case "STALE":
+      return { label: "STALE", badgeFill: "#78350f", borderStroke: "#f59e0b" };
+    case "SUPERSEDED":
+      return { label: "SUPERSEDED", badgeFill: "#3b0764", borderStroke: "#a855f7" };
+    case "OUT":
+      return { label: "OUT", badgeFill: "#881337", borderStroke: "#f43f5e" };
+    case "IN":
+    default:
+      return { label: "IN", badgeFill: "#064e3b", borderStroke: "#3f3f46" };
+  }
+}
+
+function getLifecycleBadgeClasses(status: DecisionLifecycleStatus | undefined): string {
+  const normalized: DecisionLifecycleStatus = status ?? "IN";
+  switch (normalized) {
+    case "STALE":
+      return "bg-amber-500/20 text-amber-300 border-amber-500/40";
+    case "SUPERSEDED":
+      return "bg-purple-500/20 text-purple-300 border-purple-500/40";
+    case "OUT":
+      return "bg-rose-500/20 text-rose-300 border-rose-500/40";
+    case "IN":
+    default:
+      return "bg-emerald-500/20 text-emerald-300 border-emerald-500/40";
+  }
+}
+
 function triggerLedgerDownload(doc: DecisionLedgerDocument): void {
   const json = JSON.stringify(doc, null, 2);
   const blob = new Blob([json], { type: "application/json;charset=utf-8" });
@@ -253,6 +294,7 @@ export function DecisionGraphExplorer({
   onClose,
   workspaceId,
   ledgerDocument,
+  initialIncludeInactive,
   onJumpToSection,
 }: DecisionGraphExplorerProps): React.JSX.Element | null {
   const workspaceTabs = useOptionalWorkspaceTabs();
@@ -266,6 +308,13 @@ export function DecisionGraphExplorer({
   const [selectedNodeId, setSelectedNodeId] = useState<string | null>(null);
   const [selectedEdgeId, setSelectedEdgeId] = useState<string | null>(null);
   const [depthFilter, setDepthFilter] = useState<DepthFilter>("all");
+  const [includeInactive, setIncludeInactive] = useState<boolean>(initialIncludeInactive ?? false);
+
+  useEffect(() => {
+    if (isOpen) {
+      setIncludeInactive(initialIncludeInactive ?? false);
+    }
+  }, [isOpen, initialIncludeInactive]);
 
   const activeLedger = ledgerDocument ?? loadedLedger;
 
@@ -357,13 +406,20 @@ export function DecisionGraphExplorer({
 
   const nodes = useMemo<DecisionGraphNode[]>(() => {
     if (!activeLedger?.nodes) return [];
-    return Object.values(activeLedger.nodes).filter(Boolean);
-  }, [activeLedger]);
+    const allNodes = Object.values(activeLedger.nodes).filter(Boolean);
+    return includeInactive ? allNodes : allNodes.filter((n) => isDecisionNodeActive(n));
+  }, [activeLedger, includeInactive]);
 
   const edges = useMemo<DirectedDecisionEdge[]>(() => {
     if (!activeLedger?.edges) return [];
-    return activeLedger.edges;
-  }, [activeLedger]);
+    const visibleNodeIds = new Set(nodes.map((n) => n.decisionId));
+    return activeLedger.edges.filter((edge) => {
+      if (!visibleNodeIds.has(edge.sourceDecisionId) || !visibleNodeIds.has(edge.targetDecisionId)) {
+        return false;
+      }
+      return includeInactive || isActiveStructuralEdge(edge);
+    });
+  }, [activeLedger, nodes, includeInactive]);
 
   const layout = useMemo(() => computeTopologicalLayers(nodes, edges), [nodes, edges]);
 
@@ -373,8 +429,9 @@ export function DecisionGraphExplorer({
       decisionId: selectedNodeId,
       direction: "both",
       maxDepth: depthFilter,
+      includeInactive,
     });
-  }, [activeLedger, selectedNodeId, depthFilter]);
+  }, [activeLedger, selectedNodeId, depthFilter, includeInactive]);
 
   const highlightedNodeIds = useMemo(() => {
     if (!traversalResult) return null;
@@ -388,8 +445,21 @@ export function DecisionGraphExplorer({
 
   const selectedNodeDetails = useMemo(() => {
     if (!activeLedger || !selectedNodeId) return null;
-    return getDecisionNodeDetails(activeLedger, { decisionId: selectedNodeId });
-  }, [activeLedger, selectedNodeId]);
+    return getDecisionNodeDetails(activeLedger, {
+      decisionId: selectedNodeId,
+      includeInactive,
+    });
+  }, [activeLedger, selectedNodeId, includeInactive]);
+
+  const activeNogoods = useMemo<readonly ScopedSemanticNogood[]>(() => {
+    const targetId = selectedNodeDetails?.node?.decisionId;
+    if (!targetId) return [];
+    return (activeLedger?.nogoods ?? []).filter(
+      (n) =>
+        n.status === "ACTIVE" &&
+        n.conflictingAssignments.some((p) => p.decisionId === targetId),
+    );
+  }, [activeLedger, selectedNodeDetails]);
 
   const selectedEdge = useMemo(() => {
     if (!selectedEdgeId) return null;
@@ -465,6 +535,21 @@ export function DecisionGraphExplorer({
                 </button>
               ))}
             </div>
+
+            <button
+              type="button"
+              data-testid="decision-graph-include-inactive-toggle"
+              aria-pressed={includeInactive}
+              onClick={() => setIncludeInactive((prev) => !prev)}
+              className={cn(
+                "px-2.5 py-1 text-xs rounded-md border transition-colors",
+                includeInactive
+                  ? "bg-amber-500/20 text-amber-200 border-amber-500/50"
+                  : "bg-zinc-900 text-zinc-400 border-zinc-800 hover:text-zinc-200 hover:bg-zinc-800",
+              )}
+            >
+              Show History / Inactive
+            </button>
 
             {activeLedger && (
               <Button
@@ -546,6 +631,19 @@ export function DecisionGraphExplorer({
                   const isHighlighted =
                     !highlightedEdgeIds || highlightedEdgeIds.has(edge.edgeId);
                   const stroke = EDGE_COLORS[edge.relation] ?? "#6366f1";
+                  const isSoftDowngraded =
+                    edge.cycleGuardDowngraded === true ||
+                    edge.source === "CYCLE_GUARD_DOWNGRADE";
+                  const edgeLabel = isSoftDowngraded
+                    ? `${edge.relation} (SOFT)`
+                    : edge.relation;
+                  const labelWidth = Math.max(72, edgeLabel.length * 6 + 14);
+                  const strokeDasharray =
+                    edge.relation === "OVERRIDES"
+                      ? "5 4"
+                      : isSoftDowngraded
+                        ? "2 3"
+                        : undefined;
 
                   return (
                     <g
@@ -564,13 +662,13 @@ export function DecisionGraphExplorer({
                         fill="none"
                         stroke={stroke}
                         strokeWidth={isSelected ? 3 : 2}
-                        strokeDasharray={edge.relation === "OVERRIDES" ? "5 4" : undefined}
+                        strokeDasharray={strokeDasharray}
                         markerEnd={`url(#arrow-${edge.relation})`}
                       />
                       <rect
-                        x={midX - 36}
+                        x={midX - labelWidth / 2}
                         y={midY - 9}
-                        width={72}
+                        width={labelWidth}
                         height={18}
                         rx={4}
                         fill="#09090b"
@@ -583,7 +681,7 @@ export function DecisionGraphExplorer({
                         textAnchor="middle"
                         className="text-[9px] font-mono fill-zinc-200 pointer-events-none"
                       >
-                        {edge.relation}
+                        {edgeLabel}
                       </text>
                     </g>
                   );
@@ -594,8 +692,20 @@ export function DecisionGraphExplorer({
                   const isSelected = selectedNodeId === node.decisionId;
                   const isHighlighted =
                     !highlightedNodeIds || highlightedNodeIds.has(node.decisionId);
-                  const weightTotal = node.changeWeight?.total ?? 0;
+                  const effectiveWeight =
+                    node.changeWeight?.effectiveTotal ?? node.changeWeight?.total ?? 0;
+                  const baseWeight = node.changeWeight?.baseTotal;
+                  const hasAdjustedWeight =
+                    baseWeight !== undefined && baseWeight !== effectiveWeight;
                   const isConservative = node.status === "APPROVED_CONSERVATIVE";
+                  const lifecycleStyle = getLifecycleSvgStyle(node.lifecycleStatus);
+                  const strokeColor = isSelected
+                    ? "#818cf8"
+                    : lifecycleStyle.label !== "IN"
+                      ? lifecycleStyle.borderStroke
+                      : isConservative
+                        ? "#f59e0b"
+                        : "#3f3f46";
 
                   return (
                     <g
@@ -613,13 +723,7 @@ export function DecisionGraphExplorer({
                         height={NODE_HEIGHT}
                         rx={10}
                         fill={isSelected ? "#1e1b4b" : "#18181b"}
-                        stroke={
-                          isSelected
-                            ? "#818cf8"
-                            : isConservative
-                              ? "#f59e0b"
-                              : "#3f3f46"
-                        }
+                        stroke={strokeColor}
                         strokeWidth={isSelected ? 2 : 1.25}
                       />
                       <text
@@ -640,39 +744,41 @@ export function DecisionGraphExplorer({
                           ? `${node.selectedOptionKey.slice(0, 26)}…`
                           : node.selectedOptionKey}
                       </text>
-                      {/* Status & Weight Badges */}
+                      {/* Lifecycle Status & Effective/Base Weight Badges */}
                       <rect
                         x={12}
                         y={49}
-                        width={84}
+                        width={76}
                         height={18}
                         rx={4}
-                        fill={isConservative ? "#78350f" : "#064e3b"}
+                        fill={lifecycleStyle.badgeFill}
                       />
                       <text
-                        x={54}
+                        x={50}
                         y={61}
                         textAnchor="middle"
                         className="text-[9px] font-medium fill-zinc-100"
                       >
-                        {isConservative ? "CONSERVATIVE" : "DIRECT"}
+                        {lifecycleStyle.label}
                       </text>
 
                       <rect
-                        x={104}
+                        x={94}
                         y={49}
-                        width={54}
+                        width={110}
                         height={18}
                         rx={4}
                         fill="#27272a"
                       />
                       <text
-                        x={131}
+                        x={149}
                         y={61}
                         textAnchor="middle"
                         className="text-[9px] font-mono fill-zinc-200"
                       >
-                        W:{weightTotal}
+                        {hasAdjustedWeight
+                          ? `W_eff:${effectiveWeight} (B:${baseWeight})`
+                          : `W_eff:${effectiveWeight}`}
                       </text>
                     </g>
                   );
@@ -709,6 +815,22 @@ export function DecisionGraphExplorer({
                     <div className="text-zinc-400">
                       Target: <span className="text-zinc-200 font-mono">{selectedEdge.targetDecisionId}</span>
                     </div>
+                    {selectedEdge.edgeStrength && (
+                      <div className="text-zinc-400">
+                        Edge Strength:{" "}
+                        <span className="text-zinc-200 font-mono">{selectedEdge.edgeStrength}</span>
+                      </div>
+                    )}
+                    {selectedEdge.source && (
+                      <div className="text-zinc-400">
+                        Origin: <span className="text-zinc-200 font-mono">{selectedEdge.source}</span>
+                      </div>
+                    )}
+                    {selectedEdge.cycleGuardDowngraded && (
+                      <div className="text-amber-300 font-mono text-[11px]">
+                        Cycle-Guard Downgraded (Soft Edge)
+                      </div>
+                    )}
                     {selectedEdge.confidence !== undefined && (
                       <div className="text-zinc-400">
                         Confidence: <span className="text-zinc-200">{Math.round(selectedEdge.confidence * 100)}%</span>
@@ -744,6 +866,57 @@ export function DecisionGraphExplorer({
                     </button>
                   </div>
 
+                  {/* Lifecycle, Impact Tier, Load-Bearing & Drift Badges */}
+                  <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+                    <span
+                      className={cn(
+                        "px-2 py-0.5 rounded border font-mono font-medium",
+                        getLifecycleBadgeClasses(selectedNodeDetails.node.lifecycleStatus),
+                      )}
+                    >
+                      {selectedNodeDetails.node.lifecycleStatus ?? "IN"}
+                    </span>
+                    <span className="px-2 py-0.5 rounded border bg-zinc-950 border-zinc-700 text-zinc-300 font-mono">
+                      {selectedNodeDetails.node.impactTier}
+                    </span>
+                    {selectedNodeDetails.node.isLoadBearing && (
+                      <span className="px-2 py-0.5 rounded border bg-indigo-500/20 border-indigo-500/40 text-indigo-300 font-medium">
+                        Load-Bearing
+                      </span>
+                    )}
+                    {selectedNodeDetails.node.semanticDrift && (
+                      <span className="px-2 py-0.5 rounded border bg-rose-500/20 border-rose-500/40 text-rose-300 font-medium">
+                        Semantic Drift
+                      </span>
+                    )}
+                  </div>
+
+                  {selectedNodeDetails.node.lifecycleStatus === "SUPERSEDED" &&
+                    selectedNodeDetails.node.supersededByDecisionId && (
+                      <div className="p-2 rounded-lg bg-purple-950/30 border border-purple-500/40 text-xs flex items-center justify-between gap-2">
+                        <span className="text-purple-200">Superseded by:</span>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setSelectedNodeId(selectedNodeDetails.node!.supersededByDecisionId!)
+                          }
+                          className="font-mono text-purple-300 hover:text-purple-100 underline flex items-center gap-1"
+                        >
+                          {selectedNodeDetails.node.supersededByDecisionId}
+                          <ChevronRight className="w-3 h-3" />
+                        </button>
+                      </div>
+                    )}
+
+                  {selectedNodeDetails.node.evaluatedByModelId && (
+                    <div className="text-[11px] text-zinc-400">
+                      Evaluated by:{" "}
+                      <span className="font-mono text-zinc-200">
+                        {selectedNodeDetails.node.evaluatedByModelId}
+                      </span>
+                    </div>
+                  )}
+
                   <p className="text-xs text-zinc-300 leading-relaxed">
                     {selectedNodeDetails.node.questionPrompt}
                   </p>
@@ -758,16 +931,30 @@ export function DecisionGraphExplorer({
 
                   {/* ChangeWeight Breakdown */}
                   <div className="space-y-1.5">
-                    <div className="flex items-center justify-between">
+                    <div className="flex items-center justify-between gap-2">
                       <h4 className="text-xs font-semibold text-zinc-200">Change Weight Breakdown</h4>
-                      <span
-                        className={cn(
-                          "text-[11px] font-mono px-2 py-0.5 rounded border",
-                          getWeightBadgeClasses(selectedNodeDetails.node.changeWeight?.total),
-                        )}
-                      >
-                        Total: {selectedNodeDetails.node.changeWeight?.total ?? 0}
-                      </span>
+                      <div className="flex items-center gap-1.5">
+                        <span
+                          className={cn(
+                            "text-[11px] font-mono px-2 py-0.5 rounded border",
+                            getWeightBadgeClasses(
+                              selectedNodeDetails.node.changeWeight?.effectiveTotal ??
+                                selectedNodeDetails.node.changeWeight?.total,
+                            ),
+                          )}
+                        >
+                          W_eff:{" "}
+                          {selectedNodeDetails.node.changeWeight?.effectiveTotal ??
+                            selectedNodeDetails.node.changeWeight?.total ??
+                            0}
+                        </span>
+                        <span className="text-[11px] font-mono px-2 py-0.5 rounded border bg-zinc-950 border-zinc-700 text-zinc-300">
+                          W_base:{" "}
+                          {selectedNodeDetails.node.changeWeight?.baseTotal ??
+                            selectedNodeDetails.node.changeWeight?.total ??
+                            0}
+                        </span>
+                      </div>
                     </div>
                     {selectedNodeDetails.node.changeWeight ? (
                       <div className="grid grid-cols-2 gap-2 text-xs">
@@ -777,7 +964,13 @@ export function DecisionGraphExplorer({
                             ["Provenance", selectedNodeDetails.node.changeWeight.provenance],
                             ["Topology", selectedNodeDetails.node.changeWeight.topology],
                             ["Surface", selectedNodeDetails.node.changeWeight.surface],
-                          ] as const
+                            ...(typeof selectedNodeDetails.node.changeWeight.grounding === "number"
+                              ? ([["Grounding", selectedNodeDetails.node.changeWeight.grounding]] as const)
+                              : []),
+                            ...(typeof selectedNodeDetails.node.changeWeight.empirical === "number"
+                              ? ([["Empirical", selectedNodeDetails.node.changeWeight.empirical]] as const)
+                              : []),
+                          ] as ReadonlyArray<readonly [string, number]>
                         ).map(([label, val]) => (
                           <div
                             key={label}
@@ -876,6 +1069,47 @@ export function DecisionGraphExplorer({
                       })}
                     </div>
                   </div>
+
+                  {/* Active Nogoods */}
+                  {activeNogoods.length > 0 && (
+                    <div className="space-y-2">
+                      <h4 className="text-xs font-semibold text-rose-300">
+                        Active Nogoods ({activeNogoods.length})
+                      </h4>
+                      <div className="space-y-2">
+                        {activeNogoods.map((nogood) => (
+                          <div
+                            key={nogood.nogoodId}
+                            className="p-2.5 rounded-lg bg-rose-950/25 border border-rose-500/40 text-xs space-y-1.5"
+                          >
+                            <div className="flex items-center justify-between gap-2">
+                              <span className="font-semibold text-rose-200">
+                                {nogood.conflictPrinciple}
+                              </span>
+                              <span className="text-[10px] font-mono text-rose-300">
+                                {Math.round(nogood.confidence * 100)}%
+                              </span>
+                            </div>
+                            <p className="text-zinc-300 text-[11px] leading-relaxed">
+                              {nogood.rationale}
+                            </p>
+                            <div className="flex flex-wrap gap-1 pt-0.5">
+                              {nogood.conflictingAssignments.map((participant) => (
+                                <button
+                                  key={`${nogood.nogoodId}-${participant.decisionId}-${participant.optionKey}`}
+                                  type="button"
+                                  onClick={() => setSelectedNodeId(participant.decisionId)}
+                                  className="px-1.5 py-0.5 rounded bg-zinc-900 hover:bg-rose-900/40 border border-rose-500/30 font-mono text-[10px] text-rose-200"
+                                >
+                                  {participant.decisionId}: {participant.optionKey}
+                                </button>
+                              ))}
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  )}
 
                   {/* Affected Sections */}
                   <div className="space-y-2">

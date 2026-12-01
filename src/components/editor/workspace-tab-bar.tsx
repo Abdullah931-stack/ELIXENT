@@ -51,6 +51,10 @@ export interface WorkspaceTabsContextValue {
     readonly discardAllDirtyAndPending: () => Promise<void>;
     readonly registerSaveFlushHandler: (fn: (() => Promise<void>) | null) => void;
     readonly registerDiscardFlushHandler?: (fn: (() => void | Promise<void>) | null) => void;
+    readonly isDecisionGraphOpen: boolean;
+    readonly decisionGraphInitialIncludeInactive: boolean;
+    readonly openDecisionGraph: (options?: { readonly includeInactive?: boolean }) => void;
+    readonly closeDecisionGraph: () => void;
 }
 
 const WorkspaceTabsContext = createContext<WorkspaceTabsContextValue | null>(null);
@@ -112,6 +116,8 @@ export function WorkspaceTabsProvider({ children }: { children: React.ReactNode 
     const [activeFileId, setActiveFileId] = useState<string | null>(null);
     const [ghostHunksByFileId, setGhostHunksByFileId] = useState<Record<string, readonly GhostHunk[]>>({});
     const [turnIdByHunkId, setTurnIdByHunkId] = useState<Record<string, string>>({});
+    const [isDecisionGraphOpen, setIsDecisionGraphOpen] = useState(false);
+    const [decisionGraphInitialIncludeInactive, setDecisionGraphInitialIncludeInactive] = useState(false);
 
     const saveFlushHandlerRef = useRef<(() => Promise<void>) | null>(null);
     const discardFlushHandlerRef = useRef<(() => void | Promise<void>) | null>(null);
@@ -558,6 +564,15 @@ export function WorkspaceTabsProvider({ children }: { children: React.ReactNode 
         []
     );
 
+    const openDecisionGraph = useCallback((options?: { readonly includeInactive?: boolean }) => {
+        setDecisionGraphInitialIncludeInactive(Boolean(options?.includeInactive));
+        setIsDecisionGraphOpen(true);
+    }, []);
+
+    const closeDecisionGraph = useCallback(() => {
+        setIsDecisionGraphOpen(false);
+    }, []);
+
     const totalPendingGhostCount = useMemo(
         () => Object.values(ghostHunksByFileId).reduce((sum, hunks) => sum + hunks.length, 0),
         [ghostHunksByFileId]
@@ -593,6 +608,10 @@ export function WorkspaceTabsProvider({ children }: { children: React.ReactNode 
             discardAllDirtyAndPending,
             registerSaveFlushHandler,
             registerDiscardFlushHandler,
+            isDecisionGraphOpen,
+            decisionGraphInitialIncludeInactive,
+            openDecisionGraph,
+            closeDecisionGraph,
         }),
         [
             workspaces,
@@ -617,6 +636,10 @@ export function WorkspaceTabsProvider({ children }: { children: React.ReactNode 
             discardAllDirtyAndPending,
             registerSaveFlushHandler,
             registerDiscardFlushHandler,
+            isDecisionGraphOpen,
+            decisionGraphInitialIncludeInactive,
+            openDecisionGraph,
+            closeDecisionGraph,
         ]
     );
 

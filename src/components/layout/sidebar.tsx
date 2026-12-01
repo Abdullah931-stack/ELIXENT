@@ -52,7 +52,7 @@ import {
     exportWorkspaceAsZip,
     WorkspaceZipExportError,
 } from "@/lib/export/workspace-zip-exporter";
-import type { DecisionLedgerDocument } from "@/core/agent/atms/dag";
+import { isDecisionNodeActive, type DecisionLedgerDocument } from "@/core/agent/atms/dag";
 import type { FileRecord, WireTimestamp } from "@/types/rpc-contracts";
 
 interface FileItem {
@@ -107,6 +107,23 @@ export function Sidebar({ userId }: SidebarProps = {}) {
     const [isExportingZip, setIsExportingZip] = useState(false);
     const workspaceTabs = useOptionalWorkspaceTabs();
     const activeWorkspaceId = workspaceTabs?.activeWorkspaceId;
+    const isDecisionGraphOpen = workspaceTabs
+        ? workspaceTabs.isDecisionGraphOpen
+        : showDecisionGraph;
+    const openDecisionGraphModal = useCallback(() => {
+        if (workspaceTabs) {
+            workspaceTabs.openDecisionGraph({ includeInactive: false });
+        } else {
+            setShowDecisionGraph(true);
+        }
+    }, [workspaceTabs]);
+    const closeDecisionGraphModal = useCallback(() => {
+        if (workspaceTabs) {
+            workspaceTabs.closeDecisionGraph();
+        } else {
+            setShowDecisionGraph(false);
+        }
+    }, [workspaceTabs]);
     const { toast } = useToast();
 
     const resolveEffectiveUserId = useCallback(async (): Promise<string> => {
@@ -169,28 +186,73 @@ export function Sidebar({ userId }: SidebarProps = {}) {
         }
     }
 
-    async function loadDecisionLedgerMetadata(ledgerRecord: FileRecord) {
-        try {
-            const fileRes = await getFile(ledgerRecord.id);
-            if (!fileRes.success || !fileRes.data) return;
-            let content = fileRes.data.content ?? "";
-            if (fileRes.data.isEncrypted) {
-                const decrypted = await SyncCryptoGateway.decryptInbound({
-                    fileId: fileRes.data.id,
-                    content,
-                    isEncrypted: true,
-                    encryptionMetadata: fileRes.data.encryptionMetadata ?? null,
-                    userId: fileRes.data.userId,
-                });
-                if (decrypted.isVaultLocked) return;
-                if (decrypted.status === "error") {
-                    console.warn("[Sidebar] Failed to decrypt decision ledger:", decrypted.error ?? "Failed to decrypt decision ledger.");
+    const fetchAndDecryptLedger = useCallback(async (ledgerRecord: FileRecord): Promise<DecisionLedgerDocument | null> => {
+        const fileRes = await getFile(ledgerRecord.id);
+        if (!fileRes.success || !fileRes.data) return null;
+        let content = fileRes.data.content ?? "";
+        if (fileRes.data.isEncrypted) {
+            const decrypted = await SyncCryptoGateway.decryptInbound({
+                fileId: fileRes.data.id,
+                content,
+                isEncrypted: true,
+                encryptionMetadata: fileRes.data.encryptionMetadata ?? null,
+                userId: fileRes.data.userId,
+            });
+            if (decrypted.isVaultLocked) return null;
+            if (decrypted.status === "error") {
+                console.warn("[Sidebar] Failed to decrypt decision ledger:", decrypted.error ?? "Failed to decrypt decision ledger.");
+                return null;
+            }
+            content = decrypted.content;
+        }
+        if (!content.trim()) return null;
+        return JSON.parse(content) as DecisionLedgerDocument;
+    }, []);
+
+    useEffect(() => {
+        if (!isDecisionGraphOpen) return;
+        let cancelled = false;
+        const targetWorkspaceId = activeWorkspaceId;
+
+        async function refreshLedgerOnOpen() {
+            try {
+                const result = await getUserFiles();
+                if (cancelled || !result.success || !result.data) return;
+
+                const workspaceScoped = targetWorkspaceId
+                    ? result.data.filter((f) => f.workspaceId === targetWorkspaceId)
+                    : result.data;
+                const ledgerRecord = workspaceScoped.find(
+                    (f) => f.artifactRole === "decision_ledger" && f.deletedAt == null
+                );
+                if (!ledgerRecord) {
+                    if (!cancelled) setDecisionLedgerDoc(null);
                     return;
                 }
-                content = decrypted.content;
+
+                const doc = await fetchAndDecryptLedger(ledgerRecord);
+                if (!cancelled && doc) {
+                    setDecisionLedgerDoc(doc);
+                }
+            } catch (err) {
+                if (!cancelled) {
+                    console.warn("[Sidebar] Failed to refresh decision ledger on open:", err);
+                }
             }
-            if (!content.trim()) return;
-            setDecisionLedgerDoc(JSON.parse(content) as DecisionLedgerDocument);
+        }
+
+        void refreshLedgerOnOpen();
+        return () => {
+            cancelled = true;
+        };
+    }, [isDecisionGraphOpen, activeWorkspaceId, fetchAndDecryptLedger]);
+
+    async function loadDecisionLedgerMetadata(ledgerRecord: FileRecord) {
+        try {
+            const doc = await fetchAndDecryptLedger(ledgerRecord);
+            if (doc) {
+                setDecisionLedgerDoc(doc);
+            }
         } catch (err) {
             console.warn("[Sidebar] Failed to preload decision ledger metadata:", err);
         }
@@ -227,7 +289,7 @@ export function Sidebar({ userId }: SidebarProps = {}) {
 
     function handleDownloadLedgerJson() {
         if (!decisionLedgerDoc) {
-            setShowDecisionGraph(true);
+            openDecisionGraphModal();
             return;
         }
         const json = JSON.stringify(decisionLedgerDoc, null, 2);
@@ -789,14 +851,14 @@ export function Sidebar({ userId }: SidebarProps = {}) {
                             variant="outline"
                             size="sm"
                             className="flex-1 justify-between gap-1.5 text-xs border-zinc-800 bg-zinc-950/60 hover:border-indigo-500/60 hover:text-indigo-300"
-                            onClick={() => setShowDecisionGraph(true)}
+                            onClick={openDecisionGraphModal}
                         >
                             <span className="flex items-center gap-1.5">
                                 <GitBranch className="w-3.5 h-3.5 text-indigo-400" />
                                 <span>Decision Graph</span>
                             </span>
                             <span className="px-1.5 py-0.5 rounded-full bg-zinc-800 text-[10px] font-mono text-zinc-300">
-                                {Object.keys(decisionLedgerDoc?.nodes ?? {}).length}
+                                {Object.values(decisionLedgerDoc?.nodes ?? {}).filter((node) => isDecisionNodeActive(node)).length}
                             </span>
                         </Button>
                         <Button
@@ -1029,10 +1091,11 @@ export function Sidebar({ userId }: SidebarProps = {}) {
             )}
 
             <DecisionGraphExplorer
-                isOpen={showDecisionGraph}
-                onClose={() => setShowDecisionGraph(false)}
+                isOpen={isDecisionGraphOpen}
+                onClose={closeDecisionGraphModal}
                 workspaceId={activeWorkspaceId}
                 ledgerDocument={decisionLedgerDoc}
+                initialIncludeInactive={workspaceTabs?.decisionGraphInitialIncludeInactive ?? false}
             />
 
             {/* Unlock Vault Modal if needed during encrypted import */}
