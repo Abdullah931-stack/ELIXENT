@@ -4,7 +4,7 @@
 | :--- | :--- |
 | **ADR Identifier** | `ADR-020` (`ELIXENT-ADR-020`) |
 | **Classification** | `STANDALONE ARCHITECTURAL DECISION RECORD (ADR)` |
-| **Status** | `Accepted — Phase 4 Core Implemented (v0.33.0: SystemOneProvider, Locale Routing, Chunker, Lazy Consumption Packers & Multi-Model Cost in src/lib/jev/client.ts; calibrationPriors Retired in models.config.json); Node 4/5/PSVG Wiring & Facade Removal Planned (Phase 5)` |
+| **Status** | `Accepted — Phase 4 Core Implemented (v0.33.0: SystemOneProvider, Locale Routing, Chunker, Lazy Consumption Packers & Multi-Model Cost in src/lib/jev/client.ts; calibrationPriors Retired in models.config.json); Phase 5 Node 2/4/5/PSVG Wiring & Clean-Cut Removal of @deprecated Facades Implemented (v0.34.0)` |
 | **Supersedes / Amends** | Amends [`ADR-002`](../01_architecture_vision_and_adrs.md) (§3.2 Two-Tier Cascade), [`ADR-004`](../01_architecture_vision_and_adrs.md) (§3.4 single-model node metering), [`ADR-010`](./adr_010_replay_safe_node_boundary_topology.md), [`ADR-013`](./adr_013_epistemic_framing_decoupling_system2_system1.md), and [`SRS-04`](../../specs/srs_04_multi_provider_ai_gateway_and_wallet_metering.md) (`System 1` registry & `derivation.ts`) |
 | **Companion ADRs** | [`ADR-014`](./adr_014_deterministic_change_weight_and_anti_domino_gate.md) · [`ADR-017`](./adr_017_elixent_htms_paradigm_lifecycle_and_atomic_projection.md) · [`ADR-019`](./adr_019_post_discovery_lazy_semantic_drift_guard.md) · [`ADR-021`](./adr_021_dual_space_conformal_triage_and_hitl_pruning.md) · [`ADR-022`](./adr_022_offline_conformal_calibration_and_dual_layer_drift_monitoring.md) |
 | **Governing Execution Plan** | `ELIXENT-EXECUTION-PLAN` |

@@ -8,7 +8,7 @@
 | **Companion ADRs & SRS** | [`ADR-010`](../architecture/adrs/adr_010_replay_safe_node_boundary_topology.md), [`ADR-014`](../architecture/adrs/adr_014_deterministic_change_weight_and_anti_domino_gate.md), [`ADR-015`](../architecture/adrs/adr_015_two_tier_workspace_undo_and_turn_rollback.md), [`ADR-017`](../architecture/adrs/adr_017_elixent_htms_paradigm_lifecycle_and_atomic_projection.md), [`ADR-018`](../architecture/adrs/adr_018_scoped_semantic_nogood_registry_and_hard_veto.md), [`ADR-019`](../architecture/adrs/adr_019_post_discovery_lazy_semantic_drift_guard.md) · [`SRS-01`](./srs_01_agent_orchestration_decision_graph_and_weight_engine.md), [`SRS-03`](./srs_03_editor_tabs_multi_ghost_review_and_two_tier_undo.md), [`SRS-04`](./srs_04_multi_provider_ai_gateway_and_wallet_metering.md), [`SRS-05`](./srs_05_htms_truth_maintenance_nogoods_and_drift_guard.md) |
 | **Reference Baseline** | `Elixent v0.29.0` (`Vite 6 SPA + TanStack Router + Hono RPC`) |
 | **Target Repository Scope** | `../../src/lib/jev/client.ts`, `../../src/lib/jev/conformal-classifier.ts`, `../../src/lib/jev/calibration-store.ts`, `../../src/core/agent/nodes/jev-scoring-nodes.ts`, `../../src/core/agent/nodes/hitl-nodes.ts`, `../../src/core/agent/schemas/decision-schemas.ts`, `../../src/config/models.config.json`, `../../src/components/agent/hitl-question-card.tsx` |
-| **Status** | `Phase 4 Core Implemented (v0.33.0 — SystemOneProvider, Dual-Space Conformal Triage & CalibrationStore v2 in src/lib/jev/{client,conformal-classifier,calibration-store}.ts; calibrationPriors Retired from models.config.json & derivation.ts); Node 4/5/6/PSVG, UI Wiring & Facade Removal Planned (Phases 5–6)` |
+| **Status** | `Phase 4 Core Implemented (v0.33.0 — SystemOneProvider, Dual-Space Conformal Triage & CalibrationStore v2 in src/lib/jev/{client,conformal-classifier,calibration-store}.ts; calibrationPriors Retired from models.config.json & derivation.ts); Phase 5 Node 2/4/5/6/6b Wiring & Clean-Cut Purge of @deprecated Facades Implemented (v0.34.0); Guarded HITL UI & Popperian Verification Harness Planned (Phases 6–7)` |
 
 ---
 
@@ -49,9 +49,9 @@ flowchart TD
     NORM --> GATE["withMeteredNodeGate (SRS-04)<br/>Record actualTotalCostMicro ($0 output classification)"]
 ```
 
-### 2.1. `SystemOneProvider` Interfaces & Provider Registry Alignment (`REQ-SYS1-01`) *(Planned / New)*
+### 2.1. `SystemOneProvider` Interfaces & Provider Registry Alignment (`REQ-SYS1-01`)
 
-File: `../../src/lib/jev/client.ts` (supersedes hardcoded `TIER1_DEFAULT_MODEL = "typesafe/jev-1.13"` + mandatory `TIER2_THINKING_MODEL = "fastino/glide"` coupling while preserving `evaluateDecisionBatch` and `evaluateRelationalLinksBatch` as facade entry points delegating to `SystemOneProvider`).
+File: `../../src/lib/jev/client.ts` (supersedes legacy `TIER1_DEFAULT_MODEL`, `TIER2_THINKING_MODEL`, `evaluateDecisionBatch`, `evaluateRelationalLinksBatch`, `queryJevDecisionsApi`, and `generateMockEvaluation`, all of which were permanently purged in `v0.34.0`).
 
 ```typescript
 export type SystemOneLocale = "ar" | "en" | "mixed";
@@ -217,7 +217,7 @@ File: `../../src/lib/jev/client.ts`
    - Before serializing a chunk payload, `trimEvidenceToProviderBudget(evidence, providerContextTokens, reservedPromptTokens)` deterministically truncates `workspaceEvidence` excerpts to stay within the active provider's context ceiling (`32K` for `typesafe/jev-*`, `40K` for `fastino/glide`, `262K` for `google/gemini-decision-1`).
    - Trimming sorts evidence items by `evidenceKind` priority (`section_body(3) > lexical_match(2) > heading_stub(1)`, [`SRS-05`](./srs_05_htms_truth_maintenance_nogoods_and_drift_guard.md)) and trims lowest-priority / longest excerpts first, never dropping `governingPriorDecisions` or candidate `NeutralDecisionOptionInput` descriptors.
 2. **Strict `NODE_ENV === "test"` Mock Isolation:**
-   - `generateMockEvaluation` (`../../src/lib/jev/client.ts:231`) and the offline heuristic fallback inside `evaluateRelationalLinksBatch` (`../../src/lib/jev/client.ts:603–648`) MUST be guarded strictly by `process.env.NODE_ENV === "test"`.
+   - Deterministic offline mock/fallback paths inside `SystemOneProvider` (and retired legacy helpers `generateMockEvaluation` / `evaluateRelationalLinksBatch`, purged in `v0.34.0`) MUST NEVER run outside `process.env.NODE_ENV === "test"`.
    - When provider credentials (`JEV_API_KEY` / provider-specific API key) are missing in any non-test environment (`NODE_ENV !== "test"`), `SystemOneProvider` MUST NOT synthesize mock probabilities or `0.95` relational links; instead, every affected chunk returns `reason: "SYSTEM1_CREDENTIALS_UNCONFIGURED"` and fails closed to `HITL`.
 3. **Zero Optimistic Defaults Invariant:**
    - The legacy default fallbacks in `queryJevDecisionsApi` (`../../src/lib/jev/client.ts:202–205`: `evidenceGrounding ?? 0.8`, `couplingLevel ?? 0.5`, `rollbackCost ?? 0.5`) are permanently removed.
@@ -241,7 +241,7 @@ Files: `../../src/core/agent/schemas/decision-schemas.ts` & `../../src/lib/jev/c
      - **`Node 4` Relational Batching:** `RelationalLinkPairInputSchema` pairs (bounded by `maxCandidatesPerAssumption = 6` per [`ADR-014`](../architecture/adrs/adr_014_deterministic_change_weight_and_anti_domino_gate.md)) pack up to `5` relational/gate predicates per pair and are chunked under the identical `<= 80` nominal / `<= 25` degraded question budget.
 3. **Bounded `Promise.allSettled` Concurrency & Chunk-Level Fault Isolation:**
    - Chunks execute via a bounded worker pool wrapping **`Promise.allSettled`** with **`maxConcurrency = Math.min(3, config.maxConcurrency ?? 3)`**.
-   - If chunk $j$ rejects (timeout, HTTP `5xx`, abort, or malformed schema), ONLY the decisions/pairs belonging to chunk $j$ are recorded in `failedChunks` and fail closed to `HITL` (`status: "UNRESOLVED"`, `reason: "SYSTEM1_CHUNK_TRANSPORT_FAILURE"`). All fulfilled chunks retain their evaluated results in original deterministic order.
+   - If chunk $j$ rejects (timeout, HTTP `5xx`, abort, or malformed schema), ONLY the decisions/pairs belonging to chunk $j$ are recorded in `failedChunks` and fail closed to `HITL` (`status: "UNRESOLVED"`, `reason: "SYSTEM1_CHUNK_TRANSPORT_FAILURE"`). All fulfilled chunks retain their evaluated results in original deterministic order. In `Node 4` (`linkAssumptionsToPriorDecisionsWithUsage` in `../../src/core/agent/atms/relational-linker.ts`), any non-empty `failedChunks` array throws `JevApiError` fail-closed so partial relational-chunk failures cannot omit dependency or cycle-guard edges.
 
 ### 2.5. Single-Pass `$0`-Output `Lazy Consumption` Predicate Contracts (`REQ-SYS1-05`) *(Planned / New)*
 
@@ -795,14 +795,14 @@ export interface PurifiedDriftObservation {
 }
 ```
 
-- **Strict Ingestion & Exclusion Rules in `hitlClarificationNode` (`../../src/core/agent/nodes/hitl-nodes.ts:273–300`):**
-  - `hitlClarificationNode` MUST **replace** the legacy `calibrationStore.recordFeedbackScore(modelId, nonconformityScore)` call with `calibrationStore.recordDriftObservation(...)` and `calibrationStore.recordAuxiliaryTelemetry(...)`.
+- **Strict Ingestion & Exclusion Rules in `hitlClarificationNode` (`../../src/core/agent/nodes/hitl-nodes.ts:474–514`):**
+  - `hitlClarificationNode` replaces the retired `calibrationStore.recordFeedbackScore` call with `calibrationStore.recordDriftObservation(...)` and `calibrationStore.recordAuxiliaryTelemetry(...)`.
   1. For each answered `scored_decisions` item (using `modelId = decision.evaluatedByModelId ?? primaryModelId` and `userId = ctx.userId`):
-     - Compute `isOutsideCout = Array.isArray(decision.predictionSetOut) && decision.predictionSetOut.length > 0 && !decision.predictionSetOut.includes(answer.selectedOptionKey)`. This check runs server-side against persisted `predictionSetOut`, capturing selections made after expanding `"Show all options"` on $|\mathcal{C}_{\text{out}}| \ge 2$ cards as well as unpruned $|\mathcal{C}_{\text{out}}| \le 1$ cards.
+     - Compute `isOutsideCout = isCollapsedPick || (coutKeys !== null && coutKeys.length > 0 && !coutKeys.includes(answer.selectedOptionKey))`. This check runs server-side against persisted `predictionSetOut` (or queue pruning keys), capturing selections made after expanding `"Show all options"` on $|\mathcal{C}_{\text{out}}| \ge 2$ cards as well as unpruned $|\mathcal{C}_{\text{out}}| \le 1$ cards.
      - Always invoke `calibrationStore.recordAuxiliaryTelemetry({ modelId, kind: "HITL_RESOLUTION", isOutsideCout, timestampMs })` (`§4.4`).
-     - If `isOutsideCout`: invoke `calibrationStore.recordDriftObservation({ modelId, userId, decisionId, eventKind: "COUT_COVERAGE_MISS", isError: true, timestampMs })`.
+     - If `isOutsideCout` (evaluated with top precedence, even on reopened decisions): invoke `calibrationStore.recordDriftObservation({ modelId, userId, decisionId, eventKind: "COUT_COVERAGE_MISS", isError: true, timestampMs })`.
      - Else if `answer.overrideReason === "MODEL_ASSESSMENT_ERROR"`: invoke `calibrationStore.recordDriftObservation({ modelId, userId, decisionId, eventKind: "MODEL_ASSESSMENT_ERROR", isError: true, timestampMs })`.
-     - Else if normal in-$\mathcal{C}_{\text{out}}$ `HITL` clarification (not an override): invoke `calibrationStore.recordDriftObservation({ modelId, userId, decisionId, eventKind: "CLEAN_IN_COUT_HITL", isError: false, timestampMs })` to advance the sliding windows for `Anti-Ratchet` decay.
+     - Else if raw `extractExplicitOverrideReasons` shows `explicitOverrideReason !== "REQUIREMENT_PIVOT" && explicitOverrideReason !== "DELETE_FILE"` (preserving `CLEAN_IN_COUT_HITL` when `overrideReason` was omitted on a normal in-$\mathcal{C}_{\text{out}}$ `HITL` answer rather than explicitly tagged as a pivot): invoke `calibrationStore.recordDriftObservation({ modelId, userId, decisionId, eventKind: "CLEAN_IN_COUT_HITL", isError: false, timestampMs })` to advance the sliding windows for `Anti-Ratchet` decay.
   2. For `antidomino_<priorId>` override prompts (resolving `modelId = state.master_ledger[priorId]?.evaluatedByModelId ?? primaryModelId`, where `Node 7` persists `evaluatedByModelId` propagated from `Node 5` per `§3.3`):
      - If `answer.selectedOptionKey === "confirm_override"` AND `answer.overrideReason === "MODEL_ASSESSMENT_ERROR"`: invoke `calibrationStore.recordDriftObservation({ modelId, userId: ctx.userId, decisionId: priorId, eventKind: "MODEL_ASSESSMENT_ERROR", isError: true, timestampMs })`.
      - If `answer.overrideReason === "REQUIREMENT_PIVOT"` (or omitted, defaulting to `"REQUIREMENT_PIVOT"`): **strictly excluded** from purified drift tightening (zero write to $\delta_{\text{global}}$ or $\delta_{\text{user}}$; logged only to Silent Auxiliary Telemetry if applicable).
@@ -935,7 +935,7 @@ All verification suites reside in `../../src/test/jev/` and `../../src/test/agen
 2. **`evidence_grounding` Normalization & Zero Optimistic Defaults (`REQ-SYS1-03`, `REQ-SYS1-05`):**
    - Verify `normalizeScoreToUnitInterval(raw, 5)` maps `[0, 1, 2, 3, 4]` to `[0, 0.25, 0.5, 0.75, 1.0]`, clamps boundary noise cleanly, and returns `NaN` on invalid `K < 2` or non-finite input.
    - Verify missing `evidenceGrounding`, `couplingLevel`, `rollbackCost`, or `pAbstain` fails closed to `HITL` (`SYSTEM1_MALFORMED_RESPONSE`) rather than substituting legacy `0.8` / `0.5` defaults.
-   - Verify `NODE_ENV !== "test"` with unset API credentials fails closed (`SYSTEM1_CREDENTIALS_UNCONFIGURED`) without invoking `generateMockEvaluation` or `evaluateRelationalLinksBatch` mocks.
+   - Verify `NODE_ENV !== "test"` with unset API credentials fails closed (`SYSTEM1_CREDENTIALS_UNCONFIGURED`) without synthesizing mock evaluations or heuristic relational links.
    - Verify `JevApiError.responseBody` redacts bearer tokens and active ephemeral vault plaintexts (`redactVaultPlaintextsForState`) and truncates to `<= 1,024` chars.
 3. **Arabic / RTL Routing & Multi-Model Metering (`REQ-SYS1-02`, `REQ-SYS1-06`):**
    - Verify any workspace excerpt or prompt matching `/[\u0600-\u06FF]/` defaults `primaryModelId` to `"google/gemini-decision-1"`.

@@ -4,7 +4,7 @@
 | :--- | :--- |
 | **ADR Identifier** | `ADR-018` (`ELIXENT-ADR-018`) |
 | **Classification** | `STANDALONE ARCHITECTURAL DECISION RECORD (ADR)` |
-| **Status** | `Accepted — Schema, Subsumption/500-Cap, Hard Veto Lookup & Vault Redaction Implemented in Phase 2 (v0.31.0); nogoods / pending_nogood_mutations State Channels & v: 2 Gzip Checkpoints Implemented in Phase 3 (v0.32.0); Node 5/6/7 Wiring Planned (Phases 4–5)` |
+| **Status** | `Accepted — Schema, Subsumption/500-Cap, Hard Veto Lookup & Vault Redaction Implemented in Phase 2 (v0.31.0); State Channels & v: 2 Gzip Checkpoints Implemented in Phase 3 (v0.32.0); Hard Veto Implemented in Phase 4 (v0.33.0); Node 1/3/4/5/6/7 Cycle-Scoping, Admission, Veto & Full-Ledger Merge Implemented in Phase 5 (v0.34.0)` |
 | **Supersedes / Amends** | Extends [`ADR-012`](./adr_012_json_decision_ledger_and_graph_traversal.md) (`decisions.ledger.json` `v2.1.0`), [`ADR-009`](./adr_009_native_graph_orchestration_engine.md) (updated checkpoint redaction), [`ADR-017`](./adr_017_elixent_htms_paradigm_lifecycle_and_atomic_projection.md) (`Elixent HTMS`), and [`ADR-021`](./adr_021_dual_space_conformal_triage_and_hitl_pruning.md) (`triageIndependentNoul` safety gates) |
 | **Governing Execution Plan** | `ELIXENT-EXECUTION-PLAN` |
 | **Companion ADRs** | [`ADR-010`](./adr_010_replay_safe_node_boundary_topology.md) · [`ADR-014`](./adr_014_deterministic_change_weight_and_anti_domino_gate.md) · [`ADR-016`](./adr_016_zk_encryption_granularity_and_ephemeral_ai_bridge.md) · [`ADR-020`](./adr_020_unified_system_one_provider_batching_and_locale_routing.md) |

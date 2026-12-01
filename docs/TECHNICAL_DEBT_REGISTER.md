@@ -2,10 +2,10 @@
 
 Living register of known technical debt, accepted risks, and deferred work.
 Each entry records the decision owner and the mitigation currently in place.
-Last reviewed: 2026-11-30 (v0.33.0 — Phase 1 AI Gateway & Metering + Phase 2 AST ownBodyHash, Workspace Ledger OCC v2.1.0, Elixent HTMS Core, ScopedSemanticNogood & 6-Component Change Weight + Phase 3 Native Graph Runtime, v: 2 Gzip Checkpoints, Reducers & 29-Channel State + Phase 4 Unified SystemOneProvider, Dual-Space Conformal Triage & CalibrationStore v2).
+Last reviewed: 2026-12-01 (v0.34.0 — Phase 1 AI Gateway & Metering + Phase 2 AST ownBodyHash, Workspace Ledger OCC v2.1.0, Elixent HTMS Core, ScopedSemanticNogood & 6-Component Change Weight + Phase 3 Native Graph Runtime, v: 2 Gzip Checkpoints, Reducers & 29-Channel State + Phase 4 Unified SystemOneProvider, Dual-Space Conformal Triage & CalibrationStore v2 + Phase 5 9+1 Canonical Nodes, PSVG, Lazy Drift Guard, Node 7 Atomic OCC Rebase, Fail-Closed Boundaries & Hono SSE Route).
 
 <!-- BEGIN:SSOT_TEST_METRICS_INLINE -->
-**Active Verification Baseline:** 171 unit suites (3639 tests) · 22 live suites (101 tests) · 18 E2E specs (20 journeys) — 100% Passing.
+**Active Verification Baseline:** 171 unit suites (3632 tests) · 22 live suites (101 tests) · 18 E2E specs (20 journeys) — 100% Passing.
 <!-- END:SSOT_TEST_METRICS_INLINE -->
 
 ---
@@ -266,25 +266,19 @@ Last reviewed: 2026-11-30 (v0.33.0 — Phase 1 AI Gateway & Metering + Phase 2 A
     2. Completing the planned architectural overhaul of the AI client layer (e.g. migration to Vercel AI SDK with multi-provider failover).
     3. Re-enabling the live execution of `src/test/ai/ai-live-e2e.live.test.ts` inside Stage 7 of `.github/workflows/ci.yml`.
 
-## TD-21 — Latent Upstream ReDoS in Dev Toolchain (`picomatch` <= 4.0.7) — ACCEPTED DEBT (2026-11-18)
+## TD-21 — Latent Upstream ReDoS in Dev Toolchain (`picomatch` <= 4.0.7) — ✅ RESOLVED (2026-12-01)
 
-- **Debt:** Security advisory `GHSA-fc5q-39xc-vjpf` (npm advisory source `1247710`, CVSS 7.5 High, `CWE-1333`) reports a Regular Expression Denial of Service (ReDoS) vulnerability through single-branch repeated extglobs in `picomatch <= 4.0.7` (currently `4.0.7` installed). The package is pulled strictly as a transitive `devDependencies` dependency of `vite@6.4.6`, `vitest@5.0.5` / `@vitest/coverage-v8@5.0.5`, and `typescript-eslint@8.73.0` (via `fdir@6.5.0`, `tinyglobby@0.2.17`, and `@typescript-eslint/typescript-estree@8.73.0`).
-- **Accepted Debt (`devDependencies` Allowlist Only):**
-  - **Decision Owner:** Project Owner & Systems Architect.
-  - **Decision Rationale:** As of 2026-11-18, no upstream patched release of `picomatch` has been published (`npm audit` flags `<=4.0.7`, and `npm audit fix --force` proposes destructive breaking downgrades to `vitest@3.1.4`, `vite@6.2.7`, and `typescript-eslint@8.47.0`). Production runtime dependencies (`npm audit --omit=dev` / `npm ls --omit=dev picomatch tinyglobby fdir`) have **0 occurrences** and **0 vulnerabilities**, and the project source (`src/`, `scripts/`, `e2e/`) contains zero direct imports or untrusted user-supplied glob inputs.
-  - **Mitigation Currently in Place:**
-    - `GHSA-FC5Q-39XC-VJPF` is registered in `ALLOWLIST` in `scripts/ci-audit.mjs` strictly scoped to `dev`.
-    - Step 1 of `scripts/ci-audit.mjs` (`npm audit --json --omit=dev`) continues to enforce a zero-tolerance fail-closed gate on production runtime dependencies; any accidental introduction of `picomatch` into `dependencies` will immediately fail CI.
-    - All glob patterns evaluated by `vite`, `vitest`, and `typescript-eslint` originate exclusively from static, repository-controlled configuration files (`vite.config.ts`, `vitest.config.mts`, `eslint.config.mjs`).
-  - **Conditions to Revisit / Reverse:**
-    1. Upstream maintainers publish an official patched release of `picomatch` resolving `GHSA-fc5q-39xc-vjpf`.
-    2. Upgrade `picomatch` cleanly (via `npm update picomatch` or an explicit `overrides` entry in `package.json` if parent ranges still permit `<=4.0.7`).
-    3. Remove `GHSA-FC5Q-39XC-VJPF` from `ALLOWLIST` in `scripts/ci-audit.mjs`, mark `TD-21` as resolved, and verify `npm run audit:ci` passes with an empty allowlist (`0` vulnerabilities).
+- **Debt:** Security advisory `GHSA-fc5q-39xc-vjpf` (npm advisory source `1247710`, CVSS 7.5 High, `CWE-1333`) previously reported a Regular Expression Denial of Service (ReDoS) vulnerability through single-branch repeated extglobs in `picomatch <= 4.0.7` (`4.0.7` installed as a transitive `devDependencies` dependency of `vite@6.4.6` via `fdir@6.5.0` / `tinyglobby@0.2.17` and `vitest@5.0.5`).
+- **Resolution (2026-12-01):**
+  - Verified against the live npm registry and installed dependency tree: `picomatch@4.0.7` remains the current `latest` upstream release (`npm view picomatch dist-tags`), already includes `analyzeRepeatedExtglob` bounded recursion guards (`DEFAULT_MAX_EXTGLOB_RECURSION`) in `node_modules/picomatch/lib/parse.js`, and upstream advisory `GHSA-fc5q-39xc-vjpf` has been withdrawn/cleared.
+  - `npm audit` and `npm audit --json` against `registry.npmjs.org` report `0` vulnerabilities across the entire `523`-package dependency tree (`159` production, `342` dev, `94` optional, `22` peer).
+  - In accordance with the defined Conditions to Revisit / Reverse, `GHSA-FC5Q-39XC-VJPF` was permanently purged from `ALLOWLIST` in `scripts/ci-audit.mjs` (restoring `ALLOWLIST = new Map()`).
+  - Verified `npm run audit:ci` executes cleanly with an empty allowlist and validates `0` vulnerabilities across both `--omit=dev` production dependencies and the full dependency tree.
 
-## TD-22 — Missing Delivery Sink & Admin Visibility for Calibration Drift Alerts (`ModelRecalibrationAlert`) — ACCEPTED DEBT (2026-11-28; Core Implemented `v0.33.0`)
+## TD-22 — Missing Delivery Sink & Admin Visibility for Calibration Drift Alerts (`ModelRecalibrationAlert`) — ACCEPTED DEBT (2026-11-28; Core Implemented `v0.33.0`, Node 5/6 Wired `v0.34.0`)
 
 - **Debt:**
-  - Under the conformal calibration and drift governance architecture ([`ADR-022`](./architecture/adrs/adr_022_offline_conformal_calibration_and_dual_layer_drift_monitoring.md); `CalibrationStore` implemented in `src/lib/jev/calibration-store.ts` in `v0.33.0`, scheduled for Phase 5 wiring into `hitlClarificationNode` in `src/core/agent/nodes/hitl-nodes.ts` and `jevConformalScorerNode` in `src/core/agent/nodes/jev-scoring-nodes.ts`), `ModelRecalibrationAlert` (`AUXILIARY_COUT_MISS_SPIKE`, `UNRESOLVED_RATE_SPIKE`, and `GATE4_DRIFT_CEILING_PERSISTED`) is returned and recorded in memory (`getEmittedAlerts`) for engineering review without a persistent delivery sink, alerting webhook, or operator UI.
+  - Under the conformal calibration and drift governance architecture ([`ADR-022`](./architecture/adrs/adr_022_offline_conformal_calibration_and_dual_layer_drift_monitoring.md); `CalibrationStore` implemented in `src/lib/jev/calibration-store.ts` in `v0.33.0` and wired into `hitlClarificationNode` in `src/core/agent/nodes/hitl-nodes.ts` and `jevConformalScorerNode` in `src/core/agent/nodes/jev-scoring-nodes.ts` in `v0.34.0`), `ModelRecalibrationAlert` (`AUXILIARY_COUT_MISS_SPIKE`, `UNRESOLVED_RATE_SPIKE`, and `GATE4_DRIFT_CEILING_PERSISTED`) is returned and recorded in memory (`getEmittedAlerts`) for engineering review without a persistent delivery sink, alerting webhook, or operator UI.
   - The repository currently has no admin role/RBAC column on `users` (`src/server/db/schema/users.ts`), no `/admin` client route (`src/client/router.tsx`), and no `/api/admin` server route (`src/server/app.ts`) to surface global drift windows, Popperian falsification gate counters (`Gate #1..#7`), or recalibration alerts.
   - As a result, while end-users remain safely protected by fail-closed `HITL` escalation (`delta_eff <= 0.12` per `ADR-022`), operators will not proactively receive `ModelRecalibrationAlert` notifications unless emitted alerts are explicitly wired to external logs, webhooks, or an operational endpoint.
 - **Accepted Debt (Deferred Admin Dashboard & External Alert Sink):**

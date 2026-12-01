@@ -5,7 +5,7 @@
  * Deterministic Dependency Security Audit Gate for CI.
  * Enforces zero-tolerance fail-closed policy on production dependencies while
  * supporting a developer-managed allowlist for unpatched latent advisories
- * strictly isolated within the development toolchain (e.g. TD-15).
+ * strictly isolated within the development toolchain (e.g. TD-15, TD-21).
  *
  * Usage:
  *   node scripts/ci-audit.mjs
@@ -20,20 +20,7 @@ import { execSync } from "node:child_process";
  * Known, audited, latent upstream advisories permitted exclusively in devDependencies.
  * Each entry must be documented in docs/TECHNICAL_DEBT_REGISTER.md.
  */
-const ALLOWLIST = new Map([
-  [
-    "GHSA-FC5Q-39XC-VJPF",
-    {
-      advisorySource: "1247710",
-      package: "picomatch",
-      severity: "high",
-      scope: "dev", // Strictly prohibited from production runtime (--omit=dev fails closed)
-      debtId: "TD-21",
-      reason:
-        "ReDoS (CWE-1333) via single-branch repeated extglobs in dev toolchain (vite/vitest/typescript-eslint); no patched picomatch release published yet (<=4.0.7); zero production attack surface.",
-    },
-  ],
-]);
+const ALLOWLIST = new Map();
 
 // =============================================================================
 // Helper Functions
