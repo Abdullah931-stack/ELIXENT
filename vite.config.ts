@@ -21,15 +21,71 @@ const rootDir = typeof import.meta.dirname !== "undefined"
   ? import.meta.dirname
   : path.resolve(".");
 
+const requestAbortCleanupMap = new WeakMap<Request, () => void>();
+
+function detachEventListener(
+  emitter: unknown,
+  event: string,
+  listener: (...args: unknown[]) => void
+): void {
+  if (!emitter || typeof emitter !== "object") return;
+  const target = emitter as {
+    off?: (ev: string, fn: (...args: unknown[]) => void) => void;
+    removeListener?: (ev: string, fn: (...args: unknown[]) => void) => void;
+  };
+  if (typeof target.off === "function") {
+    target.off(event, listener);
+  } else if (typeof target.removeListener === "function") {
+    target.removeListener(event, listener);
+  }
+}
+
 /**
- * Converts a Node.js IncomingMessage into a Web standard Request.
+ * Converts a Node.js IncomingMessage into a Web standard Request with a
+ * request-scoped AbortController bound to client disconnect events.
  */
 async function nodeRequestToWebRequest(
   req: IncomingMessage,
-  fullUrl: string
+  fullUrl: string,
+  res?: ServerResponse
 ): Promise<Request> {
   const method = req.method || "GET";
   const hasBody = method !== "GET" && method !== "HEAD";
+
+  const abortController = new AbortController();
+  const onReqAborted = () => {
+    abortController.abort();
+  };
+  const onReqClose = () => {
+    if (!req.complete) {
+      abortController.abort();
+    }
+  };
+  const onResClose = () => {
+    if (res && !res.writableEnded) {
+      abortController.abort();
+    }
+  };
+
+  if (typeof req.on === "function") {
+    req.on("aborted", onReqAborted);
+    req.on("close", onReqClose);
+  }
+  if (res && typeof res.on === "function") {
+    res.on("close", onResClose);
+  }
+
+  const cleanup = () => {
+    detachEventListener(req, "aborted", onReqAborted);
+    detachEventListener(req, "close", onReqClose);
+    if (res) {
+      detachEventListener(res, "close", onResClose);
+    }
+  };
+
+  if ((req.destroyed && !req.complete) || (res && res.destroyed && !res.writableEnded)) {
+    abortController.abort();
+  }
 
   const headers = new Headers();
   for (const [key, value] of Object.entries(req.headers)) {
@@ -45,19 +101,76 @@ async function nodeRequestToWebRequest(
 
   let bodyBuffer: Buffer | undefined;
   if (hasBody) {
-    bodyBuffer = await new Promise<Buffer>((resolve, reject) => {
-      const chunks: Buffer[] = [];
-      req.on("data", (chunk) => {
-        chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+    try {
+      if (abortController.signal.aborted) {
+        throw new DOMException("The operation was aborted.", "AbortError");
+      }
+      bodyBuffer = await new Promise<Buffer>((resolve, reject) => {
+        if (typeof req.on !== "function") {
+          resolve(Buffer.alloc(0));
+          return;
+        }
+        const chunks: Buffer[] = [];
+        let settled = false;
+
+        const onData = (chunk: Buffer | Uint8Array | string) => {
+          chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+        };
+        const onEnd = () => {
+          finish(() => resolve(Buffer.concat(chunks)));
+        };
+        const onError = (err: unknown) => {
+          finish(() => reject(err));
+        };
+        const onBodyAborted = () => {
+          finish(() =>
+            reject(new DOMException("The operation was aborted.", "AbortError"))
+          );
+        };
+        const onBodyClose = () => {
+          if (!req.complete) {
+            finish(() =>
+              reject(new DOMException("The operation was aborted.", "AbortError"))
+            );
+          }
+        };
+        const onSignalAbort = () => {
+          finish(() =>
+            reject(new DOMException("The operation was aborted.", "AbortError"))
+          );
+        };
+
+        const finish = (cb: () => void) => {
+          if (settled) return;
+          settled = true;
+          detachEventListener(req, "data", onData as (...args: unknown[]) => void);
+          detachEventListener(req, "end", onEnd);
+          detachEventListener(req, "error", onError as (...args: unknown[]) => void);
+          detachEventListener(req, "aborted", onBodyAborted);
+          detachEventListener(req, "close", onBodyClose);
+          abortController.signal.removeEventListener("abort", onSignalAbort);
+          cb();
+        };
+
+        req.on("data", onData);
+        req.on("end", onEnd);
+        req.on("error", onError);
+        req.on("aborted", onBodyAborted);
+        req.on("close", onBodyClose);
+        abortController.signal.addEventListener("abort", onSignalAbort, {
+          once: true,
+        });
       });
-      req.on("end", () => resolve(Buffer.concat(chunks)));
-      req.on("error", reject);
-    });
+    } catch (error) {
+      cleanup();
+      throw error;
+    }
   }
 
-  return new Request(fullUrl, {
+  const webRequest = new Request(fullUrl, {
     method,
     headers,
+    signal: abortController.signal,
     body:
       hasBody && bodyBuffer && bodyBuffer.length > 0
         ? (bodyBuffer as unknown as BodyInit)
@@ -66,6 +179,9 @@ async function nodeRequestToWebRequest(
       ? { duplex: "half" }
       : {}) as Record<string, unknown>),
   });
+
+  requestAbortCleanupMap.set(webRequest, cleanup);
+  return webRequest;
 }
 
 /**
@@ -76,6 +192,14 @@ async function pipeWebResponseToNodeResponse(
   webRes: Response,
   res: ServerResponse
 ): Promise<void> {
+  if (res.writableEnded || res.destroyed) {
+    if (webRes.body) {
+      const reader = webRes.body.getReader();
+      await reader.cancel("CLIENT_DISCONNECTED").catch(() => {});
+    }
+    return;
+  }
+
   res.statusCode = webRes.status;
   if (webRes.statusText) {
     res.statusMessage = webRes.statusText;
@@ -113,8 +237,16 @@ async function pipeWebResponseToNodeResponse(
   const reader = webRes.body.getReader();
   try {
     while (true) {
+      if (res.writableEnded || res.destroyed) {
+        await reader.cancel("CLIENT_DISCONNECTED").catch(() => {});
+        break;
+      }
       const { done, value } = await reader.read();
       if (done) break;
+      if (res.writableEnded || res.destroyed) {
+        await reader.cancel("CLIENT_DISCONNECTED").catch(() => {});
+        break;
+      }
       if (value) {
         res.write(value);
         if (typeof (res as unknown as { flush?: () => void }).flush === "function") {
@@ -122,8 +254,16 @@ async function pipeWebResponseToNodeResponse(
         }
       }
     }
+  } catch (error) {
+    if (res.writableEnded || res.destroyed) {
+      await reader.cancel("CLIENT_DISCONNECTED").catch(() => {});
+      return;
+    }
+    throw error;
   } finally {
-    res.end();
+    if (!res.writableEnded && !res.destroyed) {
+      res.end();
+    }
   }
 }
 
@@ -153,9 +293,14 @@ function elixentHonoDevServerPlugin(): Plugin {
           // 2. Route API and OAuth callback requests directly to Hono app
           if (pathname.startsWith("/api/") || pathname.startsWith("/auth/callback")) {
             const { app } = await server.ssrLoadModule("/src/server/app.ts");
-            const webRequest = await nodeRequestToWebRequest(req, fullUrl);
-            const response = await app.fetch(webRequest);
-            await pipeWebResponseToNodeResponse(response, res);
+            const webRequest = await nodeRequestToWebRequest(req, fullUrl, res);
+            try {
+              const response = await app.fetch(webRequest);
+              await pipeWebResponseToNodeResponse(response, res);
+            } finally {
+              requestAbortCleanupMap.get(webRequest)?.();
+              requestAbortCleanupMap.delete(webRequest);
+            }
             return;
           }
 
@@ -171,30 +316,35 @@ function elixentHonoDevServerPlugin(): Plugin {
             const { handleSessionProxy } = await server.ssrLoadModule(
               "/src/server/middleware/session-middleware.ts"
             );
-            const webRequest = await nodeRequestToWebRequest(req, fullUrl);
-            const proxyRes = await handleSessionProxy(webRequest);
+            const webRequest = await nodeRequestToWebRequest(req, fullUrl, res);
+            try {
+              const proxyRes = await handleSessionProxy(webRequest);
 
-            if (
-              (proxyRes.status >= 300 && proxyRes.status < 400) ||
-              proxyRes.status === 401
-            ) {
-              await pipeWebResponseToNodeResponse(proxyRes, res);
-              return;
+              if (
+                (proxyRes.status >= 300 && proxyRes.status < 400) ||
+                proxyRes.status === 401
+              ) {
+                await pipeWebResponseToNodeResponse(proxyRes, res);
+                return;
+              }
+
+              // Apply any Set-Cookie headers produced during proxy evaluation (e.g. token refresh)
+              const setCookies =
+                typeof proxyRes.headers.getSetCookie === "function"
+                  ? proxyRes.headers.getSetCookie()
+                  : [];
+              if (setCookies.length > 0) {
+                res.setHeader("Set-Cookie", setCookies);
+              } else {
+                const sc = proxyRes.headers.get("set-cookie");
+                if (sc) res.setHeader("Set-Cookie", sc);
+              }
+
+              return next();
+            } finally {
+              requestAbortCleanupMap.get(webRequest)?.();
+              requestAbortCleanupMap.delete(webRequest);
             }
-
-            // Apply any Set-Cookie headers produced during proxy evaluation (e.g. token refresh)
-            const setCookies =
-              typeof proxyRes.headers.getSetCookie === "function"
-                ? proxyRes.headers.getSetCookie()
-                : [];
-            if (setCookies.length > 0) {
-              res.setHeader("Set-Cookie", setCookies);
-            } else {
-              const sc = proxyRes.headers.get("set-cookie");
-              if (sc) res.setHeader("Set-Cookie", sc);
-            }
-
-            return next();
           }
 
           return next();
@@ -203,7 +353,7 @@ function elixentHonoDevServerPlugin(): Plugin {
           if (!res.headersSent) {
             res.statusCode = 500;
             res.end("Internal Server Error");
-          } else {
+          } else if (!res.writableEnded && !res.destroyed) {
             res.end();
           }
         }

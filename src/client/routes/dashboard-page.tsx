@@ -4,7 +4,7 @@ import { AppLink as Link } from "@/components/ui/app-link";
 import { navigateTo } from "@/client/navigation";
 import { getUserProfile, signOut, getCreditBalanceResult } from "@/client/rpc-client";
 import { TIER_LIMITS, type TierName, getTierDisplayName } from "@/config/tiers.config";
-import { MICRO_PER_CREDIT } from "@/lib/metering/constants";
+import { formatMicroCredits, microCreditsToDecimal } from "@/lib/metering/constants";
 import { Button } from "@/components/ui/button";
 import { Card, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { FileText, Settings, LogOut, Plus, Sparkles, Coins } from "lucide-react";
@@ -99,11 +99,19 @@ export default function DashboardPage(props?: {
 
     const userTier: TierName = (profile?.tier as TierName) || "free";
     const limits = TIER_LIMITS[userTier] || TIER_LIMITS.free;
-    const currentCredits = balanceMicro !== null ? Number(balanceMicro / MICRO_PER_CREDIT) : 0;
+    const formattedCredits = formatMicroCredits(balanceMicro ?? BigInt(0), {
+        minFractionDigits: 2,
+        maxFractionDigits: 4,
+    });
+    const exactCreditsTooltip = formatMicroCredits(balanceMicro ?? BigInt(0), {
+        minFractionDigits: 6,
+        maxFractionDigits: 6,
+    });
+    const decimalCredits = balanceMicro !== null ? microCreditsToDecimal(balanceMicro) : 0;
     const tierCredits = limits.creditsDisplay;
     const percentageRemaining =
         tierCredits > 0 && balanceMicro !== null
-            ? Math.min(Math.max(0, Math.round((currentCredits / tierCredits) * 100)), 100)
+            ? Math.min(Math.max(0, Math.round((decimalCredits / tierCredits) * 100)), 100)
             : 0;
 
 
@@ -239,8 +247,8 @@ export default function DashboardPage(props?: {
                                         </Button>
                                     </div>
                                 ) : (
-                                    <span>
-                                        {currentCredits.toLocaleString()}
+                                    <span title={exactCreditsTooltip}>
+                                        {formattedCredits}
                                         <span className="text-zinc-500 text-sm font-normal">
                                             {" / "}
                                             {tierCredits.toLocaleString()} Credits
