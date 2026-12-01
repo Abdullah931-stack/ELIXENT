@@ -22,12 +22,14 @@ import { AIStreamStatus } from "@/components/editor/ai-stream-status";
 import { AgentChatPanel } from "@/components/agent/chat-panel";
 import { ConflictDialog } from "@/components/sync/conflict-dialog";
 import { useEditorOrchestrator } from "@/hooks/use-editor-orchestrator";
+import { useOptionalWorkspaceTabs } from "@/components/editor/workspace-tab-bar";
 import { VaultUnlockModal } from "@/components/vault";
 import { ExportWarningModal } from "@/components/export/export-warning-modal";
 
 export default function EditorPage() {
     const params = useAppParams();
     const navigate = useAppNavigate();
+    const workspaceTabs = useOptionalWorkspaceTabs();
     const fileId = (params?.fileId as string) || "";
 
     const [userId, setUserId] = useState<string | null>(() => resolveInitialClientUserIdSync());
@@ -103,6 +105,9 @@ export default function EditorPage() {
         aiStatus,
         aiError,
         agentGraphStage,
+        agentMessages,
+        executedNodeIds,
+        deferredStaleDecisionIds,
         activeQuestionQueue,
         masterDecisionLedger,
         activeGhostHunks,
@@ -521,6 +526,10 @@ export default function EditorPage() {
                     onClose={() => setIsAgentPanelOpen(false)}
                     status={aiStatus}
                     currentStage={agentGraphStage}
+                    messages={agentMessages}
+                    executedNodeIds={executedNodeIds}
+                    deferredStaleDecisionIds={deferredStaleDecisionIds}
+                    onOpenDecisionGraph={workspaceTabs?.openDecisionGraph}
                     activeQuestionQueue={activeQuestionQueue}
                     masterDecisionLedger={masterDecisionLedger}
                     activeGhostHunksCount={activeGhostHunksCount}

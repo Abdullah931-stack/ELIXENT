@@ -44,7 +44,7 @@ import {
 import type { AIStreamStatus } from "@/lib/ai/stream-session";
 import { SyncCryptoGateway } from "@/lib/sync/sync-crypto-gateway";
 import type { ClarificationResponse } from "@/core/agent/schemas/decision-schemas";
-import type { ClarifyingQuestionBatch } from "@/core/agent/reducers";
+import type { AgentConversationMessage, ClarifyingQuestionBatch } from "@/core/agent/reducers";
 import type { ATMSDecisionNode } from "@/core/agent/atms/dag";
 
 export type { RemoteUpdatePayload } from "@/hooks/use-editor-conflict";
@@ -81,6 +81,9 @@ export interface UseEditorOrchestratorReturn {
     aiStreamStatus: AIStreamStatus;
     aiError: string | null;
     agentGraphStage: string | null;
+    agentMessages: readonly AgentConversationMessage[];
+    executedNodeIds: readonly string[];
+    deferredStaleDecisionIds: readonly string[];
     activeQuestionQueue: ClarifyingQuestionBatch["questions"];
     masterDecisionLedger: Record<string, ATMSDecisionNode>;
     activeGhostHunks: GhostHunk[];
@@ -2036,6 +2039,9 @@ export function useEditorOrchestrator({
         aiStreamStatus: aiStream.status,
         aiError: aiStream.error,
         agentGraphStage: aiStream.agentGraphStage,
+        agentMessages: aiStream.messages,
+        executedNodeIds: aiStream.executedNodeIds,
+        deferredStaleDecisionIds: aiStream.deferredStaleDecisionIds,
         activeQuestionQueue: aiStream.activeQuestionQueue,
         masterDecisionLedger: aiStream.masterDecisionLedger,
         activeGhostHunks: aiStream.activeGhostHunks,

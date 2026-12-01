@@ -63,6 +63,8 @@ export interface AgentStreamVaultFileCommitRequiredEvent {
     fileId: string;
     relativePath: string;
     mergedContent: string;
+    expectedVersion?: number;
+    expectedEtag?: string;
 }
 
 export interface AgentStreamInterruptEvent {
@@ -383,6 +385,14 @@ function normalizeParsedFrame(
                 fileId: parsed.fileId,
                 relativePath: parsed.relativePath,
                 mergedContent: parsed.mergedContent,
+                ...(typeof parsed.expectedVersion === 'number' &&
+                Number.isFinite(parsed.expectedVersion)
+                    ? { expectedVersion: parsed.expectedVersion }
+                    : {}),
+                ...(typeof parsed.expectedEtag === 'string' &&
+                parsed.expectedEtag.trim().length > 0
+                    ? { expectedEtag: parsed.expectedEtag }
+                    : {}),
             };
         }
         return null;

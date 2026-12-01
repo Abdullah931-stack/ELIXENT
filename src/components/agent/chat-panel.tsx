@@ -1,20 +1,33 @@
 /**
  * Elixent Architectural Agent Chat Panel
  *
- * Interactive control surface for the 7-stage LangGraph architectural agent:
- * 1. 7-Stage Architectural Graph Progress Indicator
- * 2. Justification-Driven ATMS Architectural Decision Ledger (`master_ledger`)
- * 3. Human-in-the-Loop (HITL) Clarification Gate (`HITLQuestionCard`)
- * 4. Multi-Hunk Ghost Review Bar (batch & per-hunk accept/reject controls)
- * 5. Prompt Composer & Session Lifecycle Controls (Start, Stop, Reset, Vault/Offline Guards)
+ * Interactive control surface for the 9+1 native architectural agent graph:
+ * 1. BiDi XSS-Safe Agent Conversation Transcript (`agent-transcript`)
+ * 2. 9+1 Architectural Graph Progress Indicator
+ * 3. Justification-Driven ATMS Architectural Decision Ledger (`master_ledger`, `IN`-only)
+ * 4. Non-Blocking Deferred Stale Revalidation Advisory Banner
+ * 5. Human-in-the-Loop (HITL) Clarification Gate (`HITLQuestionCard`)
+ * 6. Multi-Hunk Ghost Review Bar (batch & per-hunk accept/reject controls)
+ * 7. Prompt Composer & Session Lifecycle Controls (Start, Stop, Reset, Vault/Offline Guards)
  */
 
-import React, { useState, useMemo, useCallback } from "react";
+import React, {
+  useState,
+  useMemo,
+  useCallback,
+  useRef,
+  useEffect,
+} from "react";
 import type { ClarificationResponse } from "@/core/agent/schemas/decision-schemas";
-import type { ClarifyingQuestionBatch } from "@/core/agent/reducers";
-import type {
-  ATMSDecisionNode,
-  EvaluatedAlternativeRecord,
+import {
+  MAX_REVALIDATION_WAVES,
+  type AgentConversationMessage,
+  type ClarifyingQuestionBatch,
+} from "@/core/agent/reducers";
+import {
+  isDecisionNodeActive,
+  type ATMSDecisionNode,
+  type EvaluatedAlternativeRecord,
 } from "@/core/agent/atms/dag";
 import { isSystemReservedDecisionId } from "@/core/agent/taxonomy/predefined-tags";
 import type { GhostHunk } from "@/components/editor/markdown/types";
@@ -22,7 +35,7 @@ import type { AgentMutatedTurn } from "@/hooks/use-ai-stream";
 import { HITLQuestionCard } from "@/components/agent/hitl-question-card";
 import { Button } from "@/components/ui/button";
 import modelsConfig from "@/config/models.config.json";
-import { cn } from "@/lib/utils";
+import { cn, detectTextDirection } from "@/lib/utils";
 import {
   AlertTriangle,
   Bot,
@@ -35,6 +48,7 @@ import {
   Layers,
   Loader2,
   Lock,
+  Minus,
   Play,
   RotateCcw,
   Shield,
@@ -63,6 +77,12 @@ export interface AgentChatPanelProps {
   onClose?: () => void;
   status: AgentSessionStatus;
   currentStage?: string | null;
+  messages: ReadonlyArray<AgentConversationMessage>;
+  executedNodeIds: ReadonlyArray<string>;
+  deferredStaleDecisionIds: ReadonlyArray<string>;
+  onOpenDecisionGraph?: (options?: {
+    readonly includeInactive?: boolean;
+  }) => void;
   activeQuestionQueue?: ClarifyingQuestionBatch["questions"];
   masterDecisionLedger?:
     | Record<string, ATMSDecisionNode>
@@ -138,15 +158,20 @@ const PERMISSION_MODE_OPTIONS: ReadonlyArray<{
   { id: "full_auto", label: "Full-Auto" },
 ];
 
+export type CanonicalAgentStageId =
+  | "intent_and_scope_router_node"
+  | "search_discovery_node"
+  | "assumption_extractor_node"
+  | "conflict_and_weight_gate_node"
+  | "jev_conformal_scorer_node"
+  | "hitl_clarification_node"
+  | "post_settlement_viability_gate_node"
+  | "ledger_commit_node"
+  | "workspace_mutator_node"
+  | "direct_response_node";
+
 export interface AgentGraphStageDefinition {
-  readonly id:
-    | "orchestrator"
-    | "search"
-    | "assumptions_jev"
-    | "classifier"
-    | "ledger"
-    | "hitl_interrupt"
-    | "writer";
+  readonly id: CanonicalAgentStageId;
   readonly stageNumber: number;
   readonly label: string;
   readonly nodeAliases: readonly string[];
@@ -154,15 +179,15 @@ export interface AgentGraphStageDefinition {
 
 export const AGENT_GRAPH_STAGES: readonly AgentGraphStageDefinition[] = [
   {
-    id: "orchestrator",
+    id: "intent_and_scope_router_node",
     stageNumber: 1,
-    label: "Stage 1: Orchestrator & Context",
+    label: "1. Intent & Scope Router",
     nodeAliases: ["orchestrator", "orchestrator_node", "stage_0", "stage_1", "1"],
   },
   {
-    id: "search",
+    id: "search_discovery_node",
     stageNumber: 2,
-    label: "Stage 2: Hybrid AST & BM25 Search",
+    label: "2. Search & Discovery",
     nodeAliases: [
       "search",
       "search_agent_node",
@@ -174,40 +199,42 @@ export const AGENT_GRAPH_STAGES: readonly AgentGraphStageDefinition[] = [
     ],
   },
   {
-    id: "assumptions_jev",
+    id: "assumption_extractor_node",
     stageNumber: 3,
-    label: "Stage 3: Assumption Extraction & JEv",
+    label: "3. Assumption Extraction",
     nodeAliases: [
       "assumptions_jev",
       "assumption_analyzer_node",
-      "atms_relational_linker_node",
-      "jev_structuring_node",
-      "decision_scorer_node",
       "stage_3",
       "3",
     ],
   },
   {
-    id: "classifier",
+    id: "conflict_and_weight_gate_node",
     stageNumber: 4,
-    label: "Stage 4: Conformal APS Classifier",
+    label: "4. Conflict & Weight Gate",
+    nodeAliases: [
+      "atms_relational_linker_node",
+      "conflict_and_weight_gate",
+      "stage_4",
+    ],
+  },
+  {
+    id: "jev_conformal_scorer_node",
+    stageNumber: 5,
+    label: "5. Conformal Risk Triage",
     nodeAliases: [
       "classifier",
       "confidence_classifier_node",
-      "stage_4",
+      "jev_structuring_node",
+      "decision_scorer_node",
       "4",
     ],
   },
   {
-    id: "ledger",
-    stageNumber: 5,
-    label: "Stage 5: ATMS Decision Ledger & Cascade",
-    nodeAliases: ["ledger", "ledger_commit_node", "stage_5", "5"],
-  },
-  {
-    id: "hitl_interrupt",
+    id: "hitl_clarification_node",
     stageNumber: 6,
-    label: "Stage 6: HITL Clarification Gate",
+    label: "6. HITL Clarification Gate",
     nodeAliases: [
       "hitl_interrupt",
       "question_organizer_node",
@@ -218,16 +245,47 @@ export const AGENT_GRAPH_STAGES: readonly AgentGraphStageDefinition[] = [
     ],
   },
   {
-    id: "writer",
+    id: "post_settlement_viability_gate_node",
     stageNumber: 7,
-    label: "Stage 7: Section Writer & Diff3 Merge",
-    nodeAliases: ["writer", "document_writer_node", "stage_7", "7"],
+    label: "6b. Post-Settlement Viability Gate",
+    nodeAliases: [
+      "post_settlement_viability_gate",
+      "psvg",
+      "stage_6b",
+      "6b",
+    ],
+  },
+  {
+    id: "ledger_commit_node",
+    stageNumber: 8,
+    label: "7. Decision Ledger Commit",
+    nodeAliases: ["ledger", "stage_5", "5"],
+  },
+  {
+    id: "workspace_mutator_node",
+    stageNumber: 9,
+    label: "8. Workspace Mutator & Diff3",
+    nodeAliases: [
+      "writer",
+      "document_writer_node",
+      "stage_7",
+      "7",
+      "stage_8",
+      "8",
+    ],
+  },
+  {
+    id: "direct_response_node",
+    stageNumber: 10,
+    label: "9. Direct Response",
+    nodeAliases: ["direct_response", "stage_9", "9"],
   },
 ] as const;
 
 export type StageVisualState =
   | "completed"
   | "active"
+  | "skipped"
   | "upcoming"
   | "failed"
   | "aborted";
@@ -253,46 +311,51 @@ function resolveStageIndex(currentStage?: string | null): number | null {
   return null;
 }
 
+function buildExecutedStageIdSet(
+  executedNodeIds: ReadonlyArray<string>
+): Set<CanonicalAgentStageId> {
+  const executedSet = new Set<CanonicalAgentStageId>();
+  for (const nodeId of executedNodeIds) {
+    const idx = resolveStageIndex(nodeId);
+    if (idx !== null) {
+      executedSet.add(AGENT_GRAPH_STAGES[idx].id);
+    }
+  }
+  return executedSet;
+}
+
 function computeStageStates(
   status: AgentSessionStatus,
-  currentStage?: string | null
+  currentStage: string | null | undefined,
+  executedNodeIds: ReadonlyArray<string>
 ): StageVisualState[] {
   const explicitIndex = resolveStageIndex(currentStage);
+  const executedSet = buildExecutedStageIdSet(executedNodeIds);
 
   if (status === "completed" || status === "preview_ready") {
-    return AGENT_GRAPH_STAGES.map(() => "completed");
-  }
-
-  if (status === "streaming_hunks") {
-    const writerIndex = AGENT_GRAPH_STAGES.length - 1;
-    return AGENT_GRAPH_STAGES.map((_, idx) =>
-      idx < writerIndex ? "completed" : "active"
+    return AGENT_GRAPH_STAGES.map((stage) =>
+      executedSet.has(stage.id) ? "completed" : "skipped"
     );
   }
 
-  if (status === "awaiting_hitl") {
-    const hitlIndex = 5;
-    return AGENT_GRAPH_STAGES.map((_, idx) => {
-      if (idx < hitlIndex) return "completed";
-      if (idx === hitlIndex) return "active";
-      return "upcoming";
-    });
-  }
+  if (
+    status === "running_graph" ||
+    status === "streaming_hunks" ||
+    status === "awaiting_hitl" ||
+    status === "paused_insufficient_credits"
+  ) {
+    const activeIdx =
+      explicitIndex ??
+      (status === "awaiting_hitl"
+        ? (resolveStageIndex("hitl_clarification_node") ?? 5)
+        : status === "streaming_hunks"
+          ? (resolveStageIndex("workspace_mutator_node") ?? 8)
+          : 0);
 
-  if (status === "running_graph") {
-    const activeIdx = explicitIndex ?? 0;
-    return AGENT_GRAPH_STAGES.map((_, idx) => {
-      if (idx < activeIdx) return "completed";
+    return AGENT_GRAPH_STAGES.map((stage, idx) => {
       if (idx === activeIdx) return "active";
-      return "upcoming";
-    });
-  }
-
-  if (status === "paused_insufficient_credits") {
-    const pauseIdx = explicitIndex ?? 0;
-    return AGENT_GRAPH_STAGES.map((_, idx) => {
-      if (idx < pauseIdx) return "completed";
-      if (idx === pauseIdx) return "active";
+      if (executedSet.has(stage.id)) return "completed";
+      if (idx < activeIdx) return "skipped";
       return "upcoming";
     });
   }
@@ -300,27 +363,46 @@ function computeStageStates(
   if (status === "failed" || status === "aborted") {
     const terminalState: StageVisualState =
       status === "failed" ? "failed" : "aborted";
-    const stopIdx = explicitIndex ?? 0;
-    return AGENT_GRAPH_STAGES.map((_, idx) => {
-      if (idx < stopIdx) return "completed";
-      if (idx === stopIdx) return terminalState;
+    let stopIdx = explicitIndex;
+    if (stopIdx === null) {
+      for (let i = executedNodeIds.length - 1; i >= 0; i--) {
+        const resolved = resolveStageIndex(executedNodeIds[i]);
+        if (resolved !== null) {
+          stopIdx = resolved;
+          break;
+        }
+      }
+    }
+    const resolvedStopIdx = stopIdx ?? 0;
+
+    return AGENT_GRAPH_STAGES.map((stage, idx) => {
+      if (idx === resolvedStopIdx) return terminalState;
+      if (executedSet.has(stage.id)) return "completed";
+      if (idx < resolvedStopIdx) return "skipped";
       return "upcoming";
     });
   }
 
   // status === "idle"
   if (explicitIndex !== null) {
-    return AGENT_GRAPH_STAGES.map((_, idx) => {
-      if (idx < explicitIndex) return "completed";
+    return AGENT_GRAPH_STAGES.map((stage, idx) => {
       if (idx === explicitIndex) return "active";
+      if (executedSet.has(stage.id)) return "completed";
+      if (idx < explicitIndex) return "skipped";
       return "upcoming";
     });
+  }
+
+  if (executedSet.size > 0) {
+    return AGENT_GRAPH_STAGES.map((stage) =>
+      executedSet.has(stage.id) ? "completed" : "upcoming"
+    );
   }
 
   return AGENT_GRAPH_STAGES.map(() => "upcoming");
 }
 
-function normalizeDecisionLedger(
+function extractRawLedgerNodes(
   ledger?:
     | Record<string, ATMSDecisionNode>
     | ReadonlyArray<ATMSDecisionNode>
@@ -340,6 +422,244 @@ function normalizeDecisionLedger(
       typeof node === "object" &&
       typeof node.decisionId === "string" &&
       !isSystemReservedDecisionId(node.decisionId)
+  );
+}
+
+function normalizeDecisionLedger(
+  ledger?:
+    | Record<string, ATMSDecisionNode>
+    | ReadonlyArray<ATMSDecisionNode>
+): ATMSDecisionNode[] {
+  return extractRawLedgerNodes(ledger).filter((node) =>
+    isDecisionNodeActive(node)
+  );
+}
+
+function resolveDecisionTopicSlugMap(
+  ledger?:
+    | Record<string, ATMSDecisionNode>
+    | ReadonlyArray<ATMSDecisionNode>
+): ReadonlyMap<string, string> {
+  const map = new Map<string, string>();
+  for (const node of extractRawLedgerNodes(ledger)) {
+    if (typeof node.topicSlug === "string" && node.topicSlug.trim().length > 0) {
+      map.set(node.decisionId, node.topicSlug);
+    }
+  }
+  return map;
+}
+
+function renderInlineMarkdown(text: string): React.ReactNode[] {
+  const tokens: React.ReactNode[] = [];
+  const pattern = /(`[^`]+`|\*\*[^*]+\*\*|\*[^*]+\*)/g;
+  let lastIndex = 0;
+  let match: RegExpExecArray | null;
+  let keyIdx = 0;
+
+  while ((match = pattern.exec(text)) !== null) {
+    if (match.index > lastIndex) {
+      tokens.push(text.slice(lastIndex, match.index));
+    }
+    const token = match[0];
+    if (token.startsWith("`") && token.endsWith("`")) {
+      tokens.push(
+        <code
+          key={`ic-${keyIdx++}`}
+          className="rounded bg-zinc-900/90 border border-zinc-700/70 px-1 py-0.5 font-mono text-[11px] text-indigo-200"
+        >
+          {token.slice(1, -1)}
+        </code>
+      );
+    } else if (token.startsWith("**") && token.endsWith("**")) {
+      tokens.push(
+        <strong key={`b-${keyIdx++}`} className="font-semibold text-zinc-50">
+          {token.slice(2, -2)}
+        </strong>
+      );
+    } else if (token.startsWith("*") && token.endsWith("*")) {
+      tokens.push(
+        <em key={`em-${keyIdx++}`} className="italic">
+          {token.slice(1, -1)}
+        </em>
+      );
+    }
+    lastIndex = pattern.lastIndex;
+  }
+
+  if (lastIndex < text.length) {
+    tokens.push(text.slice(lastIndex));
+  }
+
+  return tokens.length > 0 ? tokens : [text];
+}
+
+function SafeMarkdownContent({
+  content,
+  showStreamingCursor = false,
+}: {
+  content: string;
+  showStreamingCursor?: boolean;
+}) {
+  const blocks = useMemo(() => {
+    const lines = content.split(/\r?\n/);
+    const result: Array<
+      | { type: "code"; lang: string; code: string }
+      | { type: "heading"; level: number; text: string }
+      | { type: "list"; ordered: boolean; items: string[] }
+      | { type: "paragraph"; text: string }
+    > = [];
+
+    let i = 0;
+    while (i < lines.length) {
+      const line = lines[i];
+
+      if (line.trimStart().startsWith("```")) {
+        const lang = line.trimStart().slice(3).trim();
+        const codeLines: string[] = [];
+        i++;
+        while (i < lines.length && !lines[i].trimStart().startsWith("```")) {
+          codeLines.push(lines[i]);
+          i++;
+        }
+        if (i < lines.length) {
+          i++;
+        }
+        result.push({ type: "code", lang, code: codeLines.join("\n") });
+        continue;
+      }
+
+      if (line.trim() === "") {
+        i++;
+        continue;
+      }
+
+      const headingMatch = /^(#{1,4})\s+(.+)$/.exec(line.trim());
+      if (headingMatch) {
+        result.push({
+          type: "heading",
+          level: headingMatch[1].length,
+          text: headingMatch[2],
+        });
+        i++;
+        continue;
+      }
+
+      const unorderedMatch = /^[-*]\s+(.+)$/.exec(line.trim());
+      const orderedMatch = /^\d+\.\s+(.+)$/.exec(line.trim());
+      if (unorderedMatch || orderedMatch) {
+        const ordered = Boolean(orderedMatch);
+        const items: string[] = [];
+        while (i < lines.length) {
+          const trimmed = lines[i].trim();
+          const m = ordered
+            ? /^\d+\.\s+(.+)$/.exec(trimmed)
+            : /^[-*]\s+(.+)$/.exec(trimmed);
+          if (!m) break;
+          items.push(m[1]);
+          i++;
+        }
+        result.push({ type: "list", ordered, items });
+        continue;
+      }
+
+      const paraLines: string[] = [];
+      while (
+        i < lines.length &&
+        lines[i].trim() !== "" &&
+        !lines[i].trimStart().startsWith("```") &&
+        !/^(#{1,4})\s+/.test(lines[i].trim()) &&
+        !/^[-*]\s+/.test(lines[i].trim()) &&
+        !/^\d+\.\s+/.test(lines[i].trim())
+      ) {
+        paraLines.push(lines[i]);
+        i++;
+      }
+      if (paraLines.length > 0) {
+        result.push({ type: "paragraph", text: paraLines.join("\n") });
+      }
+    }
+
+    return result;
+  }, [content]);
+
+  const cursorNode = showStreamingCursor ? (
+    <span
+      data-testid="agent-streaming-cursor"
+      aria-label="Streaming response"
+      className="inline-block w-1.5 h-3.5 ml-1 align-middle bg-indigo-400 animate-pulse"
+    />
+  ) : null;
+
+  if (blocks.length === 0) {
+    return (
+      <p className="text-xs leading-relaxed whitespace-pre-wrap break-words">
+        {content}
+        {cursorNode}
+      </p>
+    );
+  }
+
+  return (
+    <div className="space-y-1.5 text-xs leading-relaxed break-words">
+      {blocks.map((block, idx) => {
+        const isLast = idx === blocks.length - 1;
+        if (block.type === "code") {
+          return (
+            <pre
+              key={`code-${idx}`}
+              dir="ltr"
+              className="overflow-x-auto rounded-md border border-zinc-800 bg-zinc-950/90 p-2 font-mono text-[11px] text-zinc-200"
+            >
+              <code>
+                {block.code}
+                {isLast ? cursorNode : null}
+              </code>
+            </pre>
+          );
+        }
+        if (block.type === "heading") {
+          return (
+            <h4
+              key={`h-${idx}`}
+              className={cn(
+                "font-semibold text-zinc-100",
+                block.level === 1 ? "text-sm" : "text-xs"
+              )}
+            >
+              {renderInlineMarkdown(block.text)}
+              {isLast ? cursorNode : null}
+            </h4>
+          );
+        }
+        if (block.type === "list") {
+          const ListTag = block.ordered ? "ol" : "ul";
+          return (
+            <ListTag
+              key={`list-${idx}`}
+              className={cn(
+                "ps-4 space-y-0.5",
+                block.ordered ? "list-decimal" : "list-disc"
+              )}
+            >
+              {block.items.map((item, itemIdx) => (
+                <li key={`li-${itemIdx}`}>
+                  {renderInlineMarkdown(item)}
+                  {isLast && itemIdx === block.items.length - 1
+                    ? cursorNode
+                    : null}
+                </li>
+              ))}
+            </ListTag>
+          );
+        }
+        return (
+          <p key={`p-${idx}`} className="whitespace-pre-wrap">
+            {renderInlineMarkdown(block.text)}
+            {isLast ? cursorNode : null}
+          </p>
+        );
+      })}
+    </div>
   );
 }
 
@@ -616,6 +936,10 @@ export function AgentChatPanel({
   onClose,
   status,
   currentStage = null,
+  messages,
+  executedNodeIds,
+  deferredStaleDecisionIds,
+  onOpenDecisionGraph,
   activeQuestionQueue,
   masterDecisionLedger,
   activeGhostHunksCount,
@@ -651,10 +975,12 @@ export function AgentChatPanel({
   const [isStarting, setIsStarting] = useState(false);
   const [isResuming, setIsResuming] = useState(false);
   const [isResumingCredits, setIsResumingCredits] = useState(false);
+  const scrollContainerRef = useRef<HTMLDivElement | null>(null);
+  const isUserScrolledUpRef = useRef(false);
 
   const stageStates = useMemo(
-    () => computeStageStates(status, currentStage),
-    [status, currentStage]
+    () => computeStageStates(status, currentStage, executedNodeIds),
+    [status, currentStage, executedNodeIds]
   );
 
   const ledgerNodes = useMemo(
@@ -662,13 +988,45 @@ export function AgentChatPanel({
     [masterDecisionLedger]
   );
 
-  const effectiveHunkCount = Math.max(
-    activeGhostHunksCount ?? 0,
-    activeGhostHunks?.length ?? 0
+  const decisionTopicSlugMap = useMemo(
+    () => resolveDecisionTopicSlugMap(masterDecisionLedger),
+    [masterDecisionLedger]
+  );
+
+  const transcriptMessages = useMemo(
+    () =>
+      messages.filter(
+        (msg) => msg.role === "user" || msg.role === "assistant"
+      ),
+    [messages]
   );
 
   const isRunning =
     status === "running_graph" || status === "streaming_hunks";
+
+  const activeAssistantMessageId = useMemo(() => {
+    if (!isRunning || transcriptMessages.length === 0) return null;
+    const lastMessage = transcriptMessages[transcriptMessages.length - 1];
+    return lastMessage.role === "assistant" ? lastMessage.id : null;
+  }, [isRunning, transcriptMessages]);
+
+  const handleTranscriptScroll = useCallback(() => {
+    const el = scrollContainerRef.current;
+    if (!el) return;
+    const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
+    isUserScrolledUpRef.current = distanceFromBottom > 32;
+  }, []);
+
+  useEffect(() => {
+    const el = scrollContainerRef.current;
+    if (!el || isUserScrolledUpRef.current) return;
+    el.scrollTop = el.scrollHeight;
+  }, [transcriptMessages, isRunning]);
+
+  const effectiveHunkCount = Math.max(
+    activeGhostHunksCount ?? 0,
+    activeGhostHunks?.length ?? 0
+  );
   const isPausedInsufficientCredits = status === "paused_insufficient_credits";
   const isResettable =
     status === "completed" ||
@@ -814,7 +1172,47 @@ export function AgentChatPanel({
         </div>
       </div>
 
-      <div className="flex-1 overflow-y-auto p-4 space-y-5 custom-scrollbar">
+      <div
+        ref={scrollContainerRef}
+        onScroll={handleTranscriptScroll}
+        className="flex-1 overflow-y-auto p-4 space-y-5 custom-scrollbar"
+      >
+        <section
+          aria-label="Agent Conversation Transcript"
+          data-testid="agent-transcript"
+          className="space-y-3"
+        >
+          {transcriptMessages.map((msg) => {
+            const isUser = msg.role === "user";
+            const isStreamingTurn =
+              !isUser && msg.id === activeAssistantMessageId;
+            return (
+              <div
+                key={msg.id}
+                data-testid={`agent-message-${msg.id}`}
+                data-message-role={msg.role}
+                dir={detectTextDirection(msg.content)}
+                className={cn(
+                  "rounded-xl border px-3 py-2.5 space-y-1",
+                  isUser
+                    ? "ml-6 border-indigo-500/35 bg-indigo-950/25 text-indigo-100"
+                    : "mr-3 border-zinc-800 bg-zinc-900/60 text-zinc-200"
+                )}
+              >
+                <div className="flex items-center justify-between gap-2 text-[10px] uppercase tracking-wider text-zinc-400">
+                  <span className="font-semibold">
+                    {isUser ? "You" : "Agent"}
+                  </span>
+                </div>
+                <SafeMarkdownContent
+                  content={msg.content}
+                  showStreamingCursor={isStreamingTurn}
+                />
+              </div>
+            );
+          })}
+        </section>
+
         {zkAiNotice && (
           <div
             role="status"
@@ -923,14 +1321,67 @@ export function AgentChatPanel({
           </div>
         )}
 
+        {deferredStaleDecisionIds.length > 0 && (
+          <div
+            role="status"
+            data-testid="agent-deferred-stale-disclosure"
+            className="rounded-xl border border-amber-500/35 bg-amber-950/25 p-3.5 text-xs text-amber-100 space-y-2.5"
+          >
+            <div className="flex items-start gap-2">
+              <AlertTriangle className="h-4 w-4 text-amber-400 shrink-0 mt-0.5" />
+              <div className="flex-1 min-w-0 space-y-1">
+                <p className="font-semibold text-amber-200">
+                  Deferred Stale Revalidation ({deferredStaleDecisionIds.length}{" "}
+                  remaining STALE)
+                </p>
+                <p className="text-amber-200/80 leading-relaxed">
+                  Revalidation wave budget reached (MAX_REVALIDATION_WAVES ={" "}
+                  {MAX_REVALIDATION_WAVES}). The following STALE decisions were
+                  deferred for manual inspection:
+                </p>
+                <ul className="space-y-1 pt-1">
+                  {deferredStaleDecisionIds.map((decisionId) => {
+                    const topicSlug = decisionTopicSlugMap.get(decisionId);
+                    return (
+                      <li
+                        key={decisionId}
+                        className="flex items-center gap-1.5 font-mono text-[11px] text-amber-100"
+                      >
+                        <span>{decisionId}</span>
+                        {topicSlug && (
+                          <span className="rounded bg-amber-500/15 border border-amber-500/30 px-1.5 py-0.5 text-[10px] text-amber-200">
+                            {topicSlug}
+                          </span>
+                        )}
+                      </li>
+                    );
+                  })}
+                </ul>
+              </div>
+            </div>
+            <div className="flex items-center justify-end">
+              <Button
+                type="button"
+                size="sm"
+                variant="ghost"
+                onClick={() => onOpenDecisionGraph?.({ includeInactive: true })}
+                data-testid="agent-inspect-deferred-stale-button"
+                className="h-7 px-2.5 text-xs text-amber-200 hover:text-amber-100 hover:bg-amber-900/40 border border-amber-500/30"
+              >
+                Inspect in Decision Graph
+              </Button>
+            </div>
+          </div>
+        )}
+
         <section
-          aria-label="7-Stage Architectural Graph Progress"
+          aria-label="Architectural Graph Pipeline"
           data-testid="agent-stage-progress"
           className="rounded-xl border border-zinc-800/90 bg-zinc-900/40 p-3.5 space-y-2.5"
         >
           <div className="flex items-center justify-between">
             <h3 className="text-xs font-semibold uppercase tracking-wider text-zinc-400">
-              7-Stage Graph Pipeline
+              Architectural Graph Pipeline (9+1)
             </h3>
             {currentStage && (
               <span
@@ -956,6 +1407,8 @@ export function AgentChatPanel({
                       "border-emerald-500/25 bg-emerald-950/15 text-emerald-200",
                     visualState === "active" &&
                       "border-indigo-500/50 bg-indigo-500/15 text-indigo-100 font-medium shadow-[0_0_10px_rgba(99,102,241,0.15)]",
+                    visualState === "skipped" &&
+                      "border-dashed border-zinc-800/70 bg-zinc-950/30 text-zinc-500 opacity-65",
                     visualState === "failed" &&
                       "border-rose-500/40 bg-rose-950/20 text-rose-200",
                     visualState === "aborted" &&
@@ -969,6 +1422,8 @@ export function AgentChatPanel({
                       <CheckCircle2 className="h-3.5 w-3.5 text-emerald-400 shrink-0" />
                     ) : visualState === "active" ? (
                       <Loader2 className="h-3.5 w-3.5 text-indigo-400 animate-spin shrink-0" />
+                    ) : visualState === "skipped" ? (
+                      <Minus className="h-3.5 w-3.5 text-zinc-600 shrink-0" />
                     ) : visualState === "failed" || visualState === "aborted" ? (
                       <AlertTriangle className="h-3.5 w-3.5 text-rose-400 shrink-0" />
                     ) : (

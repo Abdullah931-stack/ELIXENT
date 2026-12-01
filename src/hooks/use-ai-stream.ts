@@ -22,6 +22,8 @@ import {
 import {
     reduceMasterLedger,
     reduceInvalidationMap,
+    reduceMessages,
+    type AgentConversationMessage,
     type ClarifyingQuestionBatch,
 } from '@/core/agent/reducers';
 import type { ATMSDecisionNode } from '@/core/agent/atms/dag';
@@ -104,6 +106,7 @@ export interface StartAgentSessionParams {
 }
 
 const KNOWN_STATE_CHANNELS = new Set([
+    'state',
     'messages',
     'user_request',
     'search_report',
@@ -130,6 +133,9 @@ const KNOWN_STATE_CHANNELS = new Set([
 ]);
 
 function inferStageFromUpdateChunk(chunk: Record<string, unknown>): string | null {
+    if (typeof chunk.nodeId === 'string' && chunk.nodeId.trim()) {
+        return chunk.nodeId.trim();
+    }
     if (typeof chunk.stage === 'string' && chunk.stage.trim()) {
         return chunk.stage.trim();
     }
@@ -143,21 +149,19 @@ function inferStageFromUpdateChunk(chunk: Record<string, unknown>): string | nul
         }
     }
 
-    for (const [key, val] of Object.entries(chunk)) {
-        if (
-            !KNOWN_STATE_CHANNELS.has(key) &&
-            val !== null &&
-            typeof val === 'object' &&
-            !Array.isArray(val)
-        ) {
-            return key;
-        }
-    }
-
     return null;
 }
 
 function collectCandidatePayloads(chunk: Record<string, unknown>): Record<string, unknown>[] {
+    if (
+        chunk.stateDelta !== null &&
+        chunk.stateDelta !== undefined &&
+        typeof chunk.stateDelta === 'object' &&
+        !Array.isArray(chunk.stateDelta)
+    ) {
+        return [chunk.stateDelta as Record<string, unknown>];
+    }
+
     const payloads: Record<string, unknown>[] = [chunk];
     for (const [key, value] of Object.entries(chunk)) {
         if (
@@ -172,6 +176,13 @@ function collectCandidatePayloads(chunk: Record<string, unknown>): Record<string
     return payloads;
 }
 
+function extractStringArray(value: unknown): string[] | undefined {
+    if (!Array.isArray(value)) {
+        return undefined;
+    }
+    return value.filter((item): item is string => typeof item === 'string');
+}
+
 function normalizeQuestionsList(
     rawQuestions: unknown
 ): ClarifyingQuestionBatch['questions'] {
@@ -179,17 +190,7 @@ function normalizeQuestionsList(
         return [];
     }
 
-    const normalized: Array<{
-        questionId: string;
-        topicSlug: string;
-        questionPrompt: string;
-        options: Array<{
-            optionKey: string;
-            neutralSummary: string;
-            rationaleAndPremises: string;
-        }>;
-        contextExplanation?: string;
-    }> = [];
+    const normalized: Array<ClarifyingQuestionBatch['questions'][number]> = [];
 
     for (const item of rawQuestions) {
         if (!item || typeof item !== 'object') continue;
@@ -211,11 +212,20 @@ function normalizeQuestionsList(
         const rawOptions = Array.isArray(rec.options) ? rec.options : [];
         const options = rawOptions
             .filter((opt): opt is Record<string, unknown> => Boolean(opt && typeof opt === 'object'))
-            .map((opt) => ({
-                optionKey: String(opt.optionKey ?? opt.key ?? ''),
-                neutralSummary: String(opt.neutralSummary ?? opt.summary ?? opt.label ?? ''),
-                rationaleAndPremises: String(opt.rationaleAndPremises ?? opt.rationale ?? ''),
-            }));
+            .map((opt) => {
+                const technicalConstraints = extractStringArray(opt.technicalConstraints);
+                return {
+                    optionKey: String(opt.optionKey ?? opt.key ?? ''),
+                    neutralSummary: String(opt.neutralSummary ?? opt.summary ?? opt.label ?? ''),
+                    rationaleAndPremises: String(opt.rationaleAndPremises ?? opt.rationale ?? ''),
+                    ...(technicalConstraints !== undefined ? { technicalConstraints } : {}),
+                };
+            });
+
+        const primaryOptionKeys = extractStringArray(rec.primaryOptionKeys);
+        const collapsedOptionKeys = extractStringArray(rec.collapsedOptionKeys);
+        const candidateBadgeOptionKeys = extractStringArray(rec.candidateBadgeOptionKeys);
+        const conflictingAssumptionIds = extractStringArray(rec.conflictingAssumptionIds);
 
         normalized.push({
             questionId: questionId || `q_${normalized.length + 1}`,
@@ -225,10 +235,73 @@ function normalizeQuestionsList(
             ...(typeof rec.contextExplanation === 'string'
                 ? { contextExplanation: rec.contextExplanation }
                 : {}),
+            ...(primaryOptionKeys !== undefined ? { primaryOptionKeys } : {}),
+            ...(collapsedOptionKeys !== undefined ? { collapsedOptionKeys } : {}),
+            ...(candidateBadgeOptionKeys !== undefined ? { candidateBadgeOptionKeys } : {}),
+            ...(conflictingAssumptionIds !== undefined ? { conflictingAssumptionIds } : {}),
+            ...(typeof rec.isOverridePrompt === 'boolean'
+                ? { isOverridePrompt: rec.isOverridePrompt }
+                : {}),
         });
     }
 
     return normalized;
+}
+
+const VALID_MESSAGE_ROLES = new Set(['user', 'assistant', 'system', 'tool']);
+
+function extractMessagesFromPayloads(
+    payloads: readonly Record<string, unknown>[]
+): AgentConversationMessage[] {
+    const messages: AgentConversationMessage[] = [];
+    for (const payload of payloads) {
+        if (!Array.isArray(payload.messages)) continue;
+        for (const item of payload.messages) {
+            if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
+            const rec = item as Record<string, unknown>;
+            if (
+                typeof rec.id !== 'string' ||
+                rec.id.trim().length === 0 ||
+                typeof rec.role !== 'string' ||
+                !VALID_MESSAGE_ROLES.has(rec.role) ||
+                typeof rec.content !== 'string'
+            ) {
+                continue;
+            }
+            const createdAt =
+                typeof rec.createdAt === 'string' && rec.createdAt.trim().length > 0
+                    ? rec.createdAt
+                    : new Date().toISOString();
+            messages.push({
+                id: rec.id,
+                role: rec.role as AgentConversationMessage['role'],
+                content: rec.content,
+                createdAt,
+                ...(typeof rec.toolCallId === 'string' ? { toolCallId: rec.toolCallId } : {}),
+                ...(typeof rec.toolName === 'string' ? { toolName: rec.toolName } : {}),
+            });
+        }
+    }
+    return messages;
+}
+
+function extractDeferredStaleDecisionIdsFromPayloads(
+    payloads: readonly Record<string, unknown>[]
+): string[] | null {
+    for (const payload of payloads) {
+        const rawDeferred =
+            payload.deferredStaleDecisionIds ?? payload.deferred_stale_decision_ids;
+        if (Array.isArray(rawDeferred)) {
+            return Array.from(
+                new Set(
+                    rawDeferred.filter(
+                        (id): id is string => typeof id === 'string' && id.trim().length > 0
+                    )
+                )
+            );
+        }
+    }
+    return null;
 }
 
 function extractQuestionsFromPayloads(
@@ -331,6 +404,9 @@ export function useAIStream(options: UseAIStreamOptions = {}) {
     const [ghostHunksByFileId, setGhostHunksByFileId] = useState<Record<string, GhostHunk[]>>({});
     const [mutatedTurns, setMutatedTurns] = useState<AgentMutatedTurn[]>([]);
     const [zkAiNotice, setZkAiNotice] = useState<string | null>(null);
+    const [messages, setMessages] = useState<AgentConversationMessage[]>([]);
+    const [executedNodeIds, setExecutedNodeIds] = useState<string[]>([]);
+    const [deferredStaleDecisionIds, setDeferredStaleDecisionIds] = useState<string[]>([]);
 
     const workspaceTabs = useOptionalWorkspaceTabs();
     const workspaceTabsRef = useRef(workspaceTabs);
@@ -368,6 +444,8 @@ export function useAIStream(options: UseAIStreamOptions = {}) {
     const activeGhostHunksRef = useRef<GhostHunk[]>([]);
     const ghostHunksByFileIdRef = useRef<Record<string, GhostHunk[]>>({});
     const turnIdByHunkIdRef = useRef<Record<string, string>>({});
+    const messagesRef = useRef<AgentConversationMessage[]>([]);
+    const executedNodeIdsRef = useRef<string[]>([]);
     const currentTurnIdRef = useRef<string | null>(null);
     const currentTurnPromptRef = useRef<string | undefined>(undefined);
     const preTurnSnapshotsRef = useRef<Record<string, NonNullable<IDBOperation['snapshot']>>>({});
@@ -1054,6 +1132,11 @@ export function useAIStream(options: UseAIStreamOptions = {}) {
         setActiveGhostHunks([]);
         setActiveQuestionQueue([]);
         setAgentGraphStage(null);
+        messagesRef.current = [];
+        setMessages([]);
+        executedNodeIdsRef.current = [];
+        setExecutedNodeIds([]);
+        setDeferredStaleDecisionIds([]);
         setError(null);
         setIsConflict(false);
         setPreviewText('');
@@ -1333,6 +1416,7 @@ export function useAIStream(options: UseAIStreamOptions = {}) {
             optsRef.current.onStreamStart?.();
 
             let hitlInterrupted = false;
+            let streamErrored = false;
 
             await consumeAgentStream({
                 payload: requestPayload,
@@ -1353,11 +1437,32 @@ export function useAIStream(options: UseAIStreamOptions = {}) {
                     const stage = inferStageFromUpdateChunk(chunk);
                     if (stage) {
                         setAgentGraphStage(stage);
+                        if (!executedNodeIdsRef.current.includes(stage)) {
+                            const nextNodeIds = [...executedNodeIdsRef.current, stage];
+                            executedNodeIdsRef.current = nextNodeIds;
+                            setExecutedNodeIds(nextNodeIds);
+                        }
                     }
 
                     const candidatePayloads = collectCandidatePayloads(chunk);
 
-                    // 1. Merge master_ledger updates
+                    // 1. Merge messages, master_ledger, invalidation_map, and deferredStaleDecisionIds
+                    const incomingMessages = extractMessagesFromPayloads(candidatePayloads);
+                    if (incomingMessages.length > 0) {
+                        const mergedMessages = reduceMessages(
+                            messagesRef.current,
+                            incomingMessages
+                        );
+                        messagesRef.current = mergedMessages;
+                        setMessages(mergedMessages);
+                    }
+
+                    const nextDeferredIds =
+                        extractDeferredStaleDecisionIdsFromPayloads(candidatePayloads);
+                    if (nextDeferredIds !== null) {
+                        setDeferredStaleDecisionIds(nextDeferredIds);
+                    }
+
                     for (const payload of candidatePayloads) {
                         const ledgerUpdate = payload.master_ledger ?? payload.masterLedger;
                         if (
@@ -1608,7 +1713,7 @@ export function useAIStream(options: UseAIStreamOptions = {}) {
                         threadId: session.threadId,
                         turnId,
                         fileId: commitEvt.fileId,
-                        baseVersion: existingFile?.version ?? 1,
+                        baseVersion: commitEvt.expectedVersion ?? existingFile?.version ?? 1,
                         localRevision: (existingFile?.localRevision ?? 0) + 1,
                         sentRevision: existingFile?.localRevision ?? 0,
                         status: 'queued',
@@ -1646,19 +1751,70 @@ export function useAIStream(options: UseAIStreamOptions = {}) {
                             commitEvt.mergedContent,
                             effectiveUid
                         );
+                        const hasServerTokens =
+                            commitEvt.expectedVersion !== undefined ||
+                            commitEvt.expectedEtag !== undefined;
+                        const expectedVersion = hasServerTokens
+                            ? commitEvt.expectedVersion ??
+                              (commitEvt.expectedEtag !== undefined &&
+                              existingFile?.etag === commitEvt.expectedEtag
+                                  ? existingFile?.version
+                                  : undefined)
+                            : existingFile?.version;
+                        const expectedETag = hasServerTokens
+                            ? commitEvt.expectedEtag ??
+                              (commitEvt.expectedVersion !== undefined &&
+                              existingFile?.version === commitEvt.expectedVersion
+                                  ? existingFile?.etag
+                                  : undefined)
+                            : existingFile?.etag;
                         const rpcRes = await toggleFileEncryption(
                             commitEvt.fileId,
                             true,
                             enc.ciphertextBase64,
                             enc.encryptionMetadata,
-                            { expectedVersion: existingFile?.version }
+                            {
+                                ...(expectedVersion !== undefined ? { expectedVersion } : {}),
+                                ...(expectedETag ? { expectedETag } : {}),
+                            }
                         );
+                        if (!rpcRes || !rpcRes.success) {
+                            const isConflictFailure = rpcRes?.status === 'conflict';
+                            const errorMessage =
+                                rpcRes?.error ||
+                                (isConflictFailure
+                                    ? 'Conflict: this file was modified by another session. Please reload and try again.'
+                                    : 'Failed to commit encrypted vault file');
+                            if (isConflictFailure) {
+                                setIsConflict(true);
+                            }
+                            setError(errorMessage);
+                            await indexedDBManager
+                                .saveOperation({
+                                    ...baseOp,
+                                    status: 'failed',
+                                    synced: false,
+                                    lastError: errorMessage,
+                                })
+                                .catch(() => {});
+                            optsRef.current.onError?.(
+                                new AgentStreamError({
+                                    code: isConflictFailure ? 'CONFLICT' : 'VAULT_COMMIT_FAILED',
+                                    status:
+                                        rpcRes?.statusCode ??
+                                        (isConflictFailure ? 409 : undefined),
+                                    message: errorMessage,
+                                })
+                            );
+                            return;
+                        }
+
                         const postTurnEtag =
-                            rpcRes?.etag ?? rpcRes?.data?.etag ?? existingFile?.etag;
+                            rpcRes.etag ?? rpcRes.data?.etag ?? existingFile?.etag;
                         const nextVersion =
-                            rpcRes?.version ??
-                            rpcRes?.data?.version ??
-                            (existingFile?.version ?? 1) + 1;
+                            rpcRes.version ??
+                            rpcRes.data?.version ??
+                            (existingFile?.version ?? commitEvt.expectedVersion ?? 1) + 1;
 
                         const updatedIdbFile: IDBFile = {
                             id: commitEvt.fileId,
@@ -1711,6 +1867,17 @@ export function useAIStream(options: UseAIStreamOptions = {}) {
                                 ? commitErr.message
                                 : 'Failed to commit encrypted vault file';
                         setError(message);
+                        await indexedDBManager
+                            .saveOperation({
+                                ...baseOp,
+                                status: 'failed',
+                                synced: false,
+                                lastError: message,
+                            })
+                            .catch(() => {});
+                        optsRef.current.onError?.(
+                            commitErr instanceof Error ? commitErr : new Error(message)
+                        );
                     }
                 },
                 onInterrupt: (interruptEvt: AgentStreamInterruptEvent) => {
@@ -1773,7 +1940,20 @@ export function useAIStream(options: UseAIStreamOptions = {}) {
                     }
 
                     hitlInterrupted = true;
-                    setAgentGraphStage('pure_interrupt_node');
+                    const interruptNodeId =
+                        interruptEvt.nodeId?.trim() || 'hitl_clarification_node';
+                    setAgentGraphStage(interruptNodeId);
+                    if (
+                        interruptEvt.interruptReason !== 'INSUFFICIENT_CREDITS' &&
+                        !executedNodeIdsRef.current.includes('hitl_clarification_node')
+                    ) {
+                        const nextNodeIds = [
+                            ...executedNodeIdsRef.current,
+                            'hitl_clarification_node',
+                        ];
+                        executedNodeIdsRef.current = nextNodeIds;
+                        setExecutedNodeIds(nextNodeIds);
+                    }
                     transitionSession(session, 'awaiting_hitl');
                     setStatus('awaiting_hitl');
                 },
@@ -1784,8 +1964,11 @@ export function useAIStream(options: UseAIStreamOptions = {}) {
 
                     if (
                         hitlInterrupted ||
+                        streamErrored ||
                         session.status === 'awaiting_hitl' ||
-                        session.status === 'paused_insufficient_credits'
+                        session.status === 'paused_insufficient_credits' ||
+                        session.status === 'failed' ||
+                        session.status === 'aborted'
                     ) {
                         return;
                     }
@@ -1816,6 +1999,7 @@ export function useAIStream(options: UseAIStreamOptions = {}) {
                         return;
                     }
 
+                    streamErrored = true;
                     clearEditorGhostDecorations(editor);
                     activeGhostHunksRef.current = [];
                     setActiveGhostHunks([]);
@@ -1913,6 +2097,9 @@ export function useAIStream(options: UseAIStreamOptions = {}) {
             setPreviewText('');
             setActiveQuestionQueue([]);
             setAgentGraphStage(null);
+            executedNodeIdsRef.current = [];
+            setExecutedNodeIds([]);
+            setDeferredStaleDecisionIds([]);
             acceptedHunkCountRef.current = 0;
             sessionInvalidationMapRef.current = {};
 
@@ -1940,6 +2127,16 @@ export function useAIStream(options: UseAIStreamOptions = {}) {
             const turnId = `turn_${crypto.randomUUID()}`;
             currentTurnIdRef.current = turnId;
             currentTurnPromptRef.current = prompt;
+            const nextMessages = reduceMessages(messagesRef.current, [
+                {
+                    id: `user_${turnId}`,
+                    role: 'user',
+                    content: prompt,
+                    createdAt: new Date().toISOString(),
+                },
+            ]);
+            messagesRef.current = nextMessages;
+            setMessages(nextMessages);
             const wireWorkspaceId = explicitWorkspaceIdRef.current;
 
             const hydratedVaultPayloads = await hydrateWorkspaceVaultPayloads(
@@ -2187,6 +2384,9 @@ export function useAIStream(options: UseAIStreamOptions = {}) {
         agentGraphStage,
         activeQuestionQueue,
         masterDecisionLedger,
+        messages,
+        executedNodeIds,
+        deferredStaleDecisionIds,
         activeGhostHunks,
         activeGhostHunksCount,
         ghostHunksByFileId,
