@@ -29,15 +29,21 @@ import {
   normalizeProviderLedgerToV2,
   type ATMSDecisionNode,
   type DirectedDecisionEdge,
+  type ScopedSemanticNogood,
 } from "@/core/agent/atms/dag";
+import { selectCycleScopedNogoods } from "@/core/agent/atms/invalidation";
 import {
   isSystemReservedDecisionId,
+  resolveProjectConceptTags,
   type ProjectTaxonomyState,
 } from "@/core/agent/taxonomy/predefined-tags";
 import type { WorkspaceTreeEntry } from "@/core/workspace/provider";
 import { executeStructuredGeneration } from "@/lib/ai/client";
 import { getApiKeys } from "@/lib/ai/key-rotation";
-import { resolveVaultRefJustInTime } from "@/lib/vault/ephemeral-memory-map";
+import {
+  redactVaultPlaintextsForState,
+  resolveVaultRefJustInTime,
+} from "@/lib/vault/ephemeral-memory-map";
 
 const INPUT_INTENT_CATEGORIES: readonly InputIntentCategory[] = [
   "CHAT_ONLY",
@@ -134,8 +140,19 @@ function classifyIntentHeuristically(
   return "CHAT_ONLY";
 }
 
+interface IntentClassificationResult {
+  readonly intent: InputIntentCategory;
+  readonly usage?: {
+    readonly inputTokens: number;
+    readonly outputTokens: number;
+    readonly executedModelId?: string;
+  };
+}
+
 /**
  * Classifies the user request into one of the 9 canonical `InputIntentCategory` values.
+ * Fail-closed outside `NODE_ENV === "test"`: operational or malformed classification
+ * errors propagate rather than falling back to heuristic classification.
  */
 async function classifyUserIntent(
   prompt: string,
@@ -143,12 +160,13 @@ async function classifyUserIntent(
   workspaceTree: readonly WorkspaceTreeEntry[],
   ledgerNodeCount: number,
   ctx: AgentRuntimeContext,
-): Promise<InputIntentCategory> {
+): Promise<IntentClassificationResult> {
   const trimmed = prompt.trim();
   if (!trimmed) {
-    return "CHAT_ONLY";
+    return { intent: "CHAT_ONLY" };
   }
 
+  const isTestEnv = process.env.NODE_ENV === "test";
   const heuristicIntent = classifyIntentHeuristically(
     trimmed,
     targetFileIds,
@@ -158,7 +176,10 @@ async function classifyUserIntent(
   const hasApiKeys =
     getApiKeys().length > 0 || Boolean(process.env.GEMINI_API_KEY);
   if (!hasApiKeys) {
-    return heuristicIntent;
+    if (isTestEnv) {
+      return { intent: heuristicIntent };
+    }
+    throw new Error("No AI API keys configured for intent classification.");
   }
 
   try {
@@ -168,7 +189,7 @@ async function classifyUserIntent(
       .map((entry) => `${entry.fileId}:${entry.relativePath}${entry.isFolder ? "/" : ""}`)
       .join(", ");
 
-    const { object } = await executeStructuredGeneration({
+    const { object, usage, executedModelId } = await executeStructuredGeneration({
       modelId: ctx.selectedSystem2ModelId,
       schema: IntentClassificationSchema,
       abortSignal: ctx.abortSignal,
@@ -194,18 +215,29 @@ async function classifyUserIntent(
       ].join("\n"),
     });
 
-    return object.intent;
+    return {
+      intent: object.intent,
+      usage: {
+        inputTokens: usage.inputTokens,
+        outputTokens: usage.outputTokens,
+        executedModelId,
+      },
+    };
   } catch (error) {
     if (error instanceof Error && error.name === "AbortError") {
       throw error;
     }
-    return heuristicIntent;
+    if (isTestEnv) {
+      return { intent: heuristicIntent };
+    }
+    throw error;
   }
 }
 
 /**
  * Node 1 (`intent_and_scope_router_node`):
  * Loads workspace tree & normalized ATMS decision ledger, classifies request intent,
+ * hydrates cycle-scoped nogoods, resets turn-scoped channels (preserving `pendingHashRefreshes`),
  * seeds inspection paths, resets `search_loop_count`, and records the user message.
  */
 export const intentAndScopeRouterNode: AgentGraphNodeFn = async (
@@ -218,12 +250,16 @@ export const intentAndScopeRouterNode: AgentGraphNodeFn = async (
   let workspaceTree: WorkspaceTreeEntry[] = [];
   try {
     workspaceTree = await ctx.workspaceProvider.listWorkspaceTree();
-  } catch {
+  } catch (error) {
+    if (process.env.NODE_ENV !== "test") {
+      throw error;
+    }
     workspaceTree = [];
   }
 
   let normalizedNodes: Record<string, ATMSDecisionNode> = {};
   let normalizedEdges: DirectedDecisionEdge[] = [];
+  let normalizedNogoods: ScopedSemanticNogood[] = [];
   let loadedTaxonomy: ProjectTaxonomyState | null = null;
 
   try {
@@ -231,36 +267,44 @@ export const intentAndScopeRouterNode: AgentGraphNodeFn = async (
     const normalized = normalizeProviderLedgerToV2(rawLedger, ctx.workspaceId);
     normalizedNodes = normalized.nodes;
     normalizedEdges = normalized.edges;
+    normalizedNogoods = normalized.nogoods ?? [];
     loadedTaxonomy = normalized.taxonomy ?? null;
-  } catch {
+  } catch (error) {
+    if (process.env.NODE_ENV !== "test") {
+      throw error;
+    }
     normalizedNodes = {};
     normalizedEdges = [];
+    normalizedNogoods = [];
     loadedTaxonomy = null;
   }
 
-  // Merge loaded ledger with any existing state ledger, filtering system-reserved IDs
-  const mergedLedger: Record<string, ATMSDecisionNode> = {};
+  // Replace master_ledger cleanly from normalized provider ledger, filtering system-reserved IDs
+  const freshLedger: Record<string, ATMSDecisionNode> = {};
   for (const [key, node] of Object.entries(normalizedNodes)) {
     if (!isSystemReservedDecisionId(key) && !isSystemReservedDecisionId(node.decisionId)) {
-      mergedLedger[key] = node;
-    }
-  }
-  if (state.master_ledger && typeof state.master_ledger === "object") {
-    for (const [key, node] of Object.entries(state.master_ledger)) {
-      if (!isSystemReservedDecisionId(key) && !isSystemReservedDecisionId(node.decisionId)) {
-        mergedLedger[key] = node;
-      }
+      freshLedger[key] = node;
     }
   }
 
-  const mergedEdges: DirectedDecisionEdge[] =
-    normalizedEdges.length > 0 ? normalizedEdges : [...(state.ledger_edges ?? [])];
+  const effectiveTaxonomy = loadedTaxonomy ?? state.project_taxonomy ?? null;
+  const activeDecisionIds = new Set(Object.keys(freshLedger));
+  const activeConceptTags = new Set(resolveProjectConceptTags(effectiveTaxonomy));
+  const cycleScopedNogoods = selectCycleScopedNogoods(
+    normalizedNogoods,
+    activeDecisionIds,
+    activeConceptTags,
+  ).map((nogood) => ({
+    ...nogood,
+    conflictPrinciple: redactVaultPlaintextsForState(nogood.conflictPrinciple),
+    rationale: redactVaultPlaintextsForState(nogood.rationale),
+  }));
 
-  const classifiedIntent = await classifyUserIntent(
+  const classification = await classifyUserIntent(
     prompt,
     targetFileIds,
     workspaceTree,
-    Object.keys(mergedLedger).length,
+    Object.keys(freshLedger).length,
     ctx,
   );
 
@@ -268,34 +312,46 @@ export const intentAndScopeRouterNode: AgentGraphNodeFn = async (
     new Set([...(state.local_inspection_state ?? []), ...targetFileIds]),
   );
 
+  const sanitizedPrompt = redactVaultPlaintextsForState(prompt);
   const messagesToAppend: AgentConversationMessage[] = [];
-  if (prompt.length > 0) {
+  if (sanitizedPrompt.length > 0) {
     const hasPromptMessage = (state.messages ?? []).some(
-      (m) => m.role === "user" && m.content.includes(prompt),
+      (m) => m.role === "user" && m.content.includes(sanitizedPrompt),
     );
     if (!hasPromptMessage) {
       messagesToAppend.push({
         id: `user_${ctx.turnId || Date.now()}`,
         role: "user",
-        content: prompt,
+        content: sanitizedPrompt,
         createdAt: new Date().toISOString(),
       });
     }
   }
 
+  // Note: `pendingHashRefreshes` is intentionally preserved across turns until flushed by Node 7.
   return {
     status: "COMPLETED",
     stateDelta: {
-      master_ledger: mergedLedger,
-      ledger_edges: mergedEdges,
-      project_taxonomy: loadedTaxonomy ?? state.project_taxonomy ?? null,
-      classified_intent: classifiedIntent,
+      replaceMasterLedger: true,
+      resetSearchLoopCount: true,
+      master_ledger: freshLedger,
+      ledger_edges: [...normalizedEdges],
+      project_taxonomy: effectiveTaxonomy,
+      classified_intent: classification.intent,
       local_inspection_state: initialInspectionPaths,
       search_loop_count: 0,
+      nogoods: cycleScopedNogoods,
+      revalidation_wave_depth: 0,
+      cutoff_surviving_ids: [],
+      stale_regeneration_queue: [],
+      regenerated_decision_ids: [],
+      deferredStaleDecisionIds: [],
+      prose_ref_sync_targets: [],
+      pending_nogood_mutations: [],
+      searchLoopOrigin: null,
+      bypassRelationalLinkingForStaleChild: false,
       ...(messagesToAppend.length > 0 ? { messages: messagesToAppend } : {}),
     },
+    ...(classification.usage ? { usage: classification.usage } : {}),
   };
 };
-
-/** Transitional alias for backward compatibility during Wave 3.3 wiring. */
-export const orchestratorNode = intentAndScopeRouterNode;

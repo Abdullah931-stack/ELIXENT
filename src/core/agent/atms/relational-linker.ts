@@ -31,7 +31,15 @@ import type {
   RelationalLinkPairInput,
   RelationalAdjudicationItem,
 } from "@/core/agent/schemas/decision-schemas";
-import { evaluateRelationalLinksBatch } from "@/lib/jev/client";
+import {
+  createSystemOneProvider,
+  computeSystemOneMultiModelCostMicro,
+  DEFAULT_ARABIC_PRIMARY_MODEL,
+  JevApiError,
+  type SystemOneModelUsage,
+  type SystemOnePredicateEvaluationResult,
+  type SystemOneRelationType,
+} from "@/lib/jev/client";
 
 // ============================================================================
 // 1. Exported Types & Constants
@@ -47,6 +55,7 @@ export interface LinkedAssumptionRelation {
   justification: string;
   edgeStrength?: DecisionEdgeStrength;
   isExplicitUserOverrideRequest?: boolean;
+  isIrreconcilableContradiction?: number;
 }
 
 export interface LinkedAssumptionGroup<
@@ -61,6 +70,16 @@ export interface RelationalLinkerOptions {
   includeInactive?: boolean;
   breadcrumbLookup?: ReadonlyMap<string, readonly string[]>;
   abortSignal?: AbortSignal;
+  primaryModelId?: string;
+  tier2ModelId?: string | null;
+}
+
+export interface LinkedAssumptionsWithUsageResult<
+  TAssumption extends CandidateRetrievalInput = CandidateRetrievalInput,
+> {
+  readonly groups: Array<LinkedAssumptionGroup<TAssumption>>;
+  readonly usage: readonly SystemOneModelUsage[];
+  readonly actualTotalCostMicro: bigint;
 }
 
 // ============================================================================
@@ -186,8 +205,12 @@ function normalizeRelationByConfidence(
   return relationType;
 }
 
+interface EnrichedRelationalAdjudicationItem extends RelationalAdjudicationItem {
+  isIrreconcilableContradiction?: number;
+}
+
 function indexAdjudications(
-  adjudications: readonly RelationalAdjudicationItem[]
+  adjudications: readonly EnrichedRelationalAdjudicationItem[]
 ): Map<string, LinkedAssumptionRelation> {
   const lookup = new Map<string, LinkedAssumptionRelation>();
   for (const item of adjudications) {
@@ -201,10 +224,60 @@ function indexAdjudications(
       ...(item.is_explicit_user_override_request !== undefined
         ? { isExplicitUserOverrideRequest: item.is_explicit_user_override_request }
         : {}),
+      ...(item.isIrreconcilableContradiction !== undefined
+        ? { isIrreconcilableContradiction: item.isIrreconcilableContradiction }
+        : {}),
     };
     lookup.set(key, relation);
   }
   return lookup;
+}
+
+function mapPredicateResultsToAdjudications(
+  results: readonly SystemOnePredicateEvaluationResult[],
+  pairKeyLookup: ReadonlyMap<string, { readonly assumptionId: string; readonly targetDecisionId: string }>
+): EnrichedRelationalAdjudicationItem[] {
+  const items: EnrichedRelationalAdjudicationItem[] = [];
+  for (const res of results) {
+    const mappedPair = pairKeyLookup.get(res.pairOrDecisionId);
+    if (!mappedPair) continue;
+
+    const relationType: SystemOneRelationType = res.relationType ?? "INDEPENDENT";
+    const confidence =
+      typeof res.relationConfidence === "number" && Number.isFinite(res.relationConfidence)
+        ? res.relationConfidence
+        : 0;
+    const edgeStrength: DecisionEdgeStrength | undefined =
+      relationType === "DEPENDS_ON" || relationType === "REFINES"
+        ? typeof res.isHardPrerequisite === "number" && res.isHardPrerequisite >= 0.7
+          ? "HARD_PREREQUISITE"
+          : "SOFT_ALIGNMENT"
+        : undefined;
+    const isExplicitUserOverrideRequest =
+      typeof res.isExplicitUserOverrideRequest === "number"
+        ? res.isExplicitUserOverrideRequest >= 0.7
+        : undefined;
+
+    items.push({
+      assumptionId: mappedPair.assumptionId,
+      targetDecisionId: mappedPair.targetDecisionId,
+      relationType,
+      confidence,
+      justification:
+        res.justification && res.justification.trim().length > 0
+          ? res.justification
+          : `Evaluated ${relationType} via SystemOneProvider NODE4_RELATIONAL.`,
+      ...(edgeStrength !== undefined ? { edgeStrength } : {}),
+      ...(isExplicitUserOverrideRequest !== undefined
+        ? { is_explicit_user_override_request: isExplicitUserOverrideRequest }
+        : {}),
+      ...(typeof res.isIrreconcilableContradiction === "number" &&
+      Number.isFinite(res.isIrreconcilableContradiction)
+        ? { isIrreconcilableContradiction: res.isIrreconcilableContradiction }
+        : {}),
+    });
+  }
+  return items;
 }
 
 function assembleLinkedGroups<TAssumption extends CandidateRetrievalInput>(
@@ -239,15 +312,23 @@ function assembleLinkedGroups<TAssumption extends CandidateRetrievalInput>(
  *   for downstream `Node 4` Ambiguity/Anti-Domino routing.
  * - Restores deterministic grouping preserving input assumption and candidate ranking order.
  */
-export async function linkAssumptionsToPriorDecisions<
+/**
+ * Metered variant of `linkAssumptionsToPriorDecisions` returning both grouped
+ * relations and exact `SystemOneProvider` multi-model usage + micro-credit cost.
+ */
+export async function linkAssumptionsToPriorDecisionsWithUsage<
   TAssumption extends CandidateRetrievalInput = CandidateRetrievalInput,
 >(
   assumptions: readonly TAssumption[],
   masterLedger: Record<string, ATMSDecisionNode>,
   options?: RelationalLinkerOptions
-): Promise<Array<LinkedAssumptionGroup<TAssumption>>> {
+): Promise<LinkedAssumptionsWithUsageResult<TAssumption>> {
   if (!assumptions || !Array.isArray(assumptions) || assumptions.length === 0) {
-    return [];
+    return {
+      groups: [],
+      usage: [],
+      actualTotalCostMicro: BigInt(0),
+    };
   }
 
   if (
@@ -255,10 +336,14 @@ export async function linkAssumptionsToPriorDecisions<
     typeof masterLedger !== "object" ||
     Object.keys(masterLedger).length === 0
   ) {
-    return assumptions.map((assumption) => ({
-      assumption,
-      relations: [],
-    }));
+    return {
+      groups: assumptions.map((assumption) => ({
+        assumption,
+        relations: [],
+      })),
+      usage: [],
+      actualTotalCostMicro: BigInt(0),
+    };
   }
 
   const maxCandidates = options?.maxCandidates ?? DEFAULT_MAX_CANDIDATE_DECISIONS;
@@ -274,27 +359,83 @@ export async function linkAssumptionsToPriorDecisions<
 
   const contexts: Array<AssumptionRetrievalContext<TAssumption>> = [];
   const allPairs: RelationalLinkPairInput[] = [];
+  const pairKeyLookup = new Map<
+    string,
+    { readonly assumptionId: string; readonly targetDecisionId: string }
+  >();
 
   for (const assumption of assumptions) {
     const candidates = candidatesByAssumption.get(assumption.assumptionId) ?? [];
     contexts.push({ assumption, candidates });
 
     for (const candidate of candidates) {
-      allPairs.push(buildComparisonPair(assumption, candidate));
+      const pair = buildComparisonPair(assumption, candidate);
+      allPairs.push(pair);
+      pairKeyLookup.set(`${pair.assumptionId}:${pair.candidateDecisionId}`, {
+        assumptionId: pair.assumptionId,
+        targetDecisionId: pair.candidateDecisionId,
+      });
     }
   }
 
   if (allPairs.length === 0) {
-    return assumptions.map((assumption) => ({
-      assumption,
-      relations: [],
-    }));
+    return {
+      groups: assumptions.map((assumption) => ({
+        assumption,
+        relations: [],
+      })),
+      usage: [],
+      actualTotalCostMicro: BigInt(0),
+    };
   }
 
-  const adjudications = await evaluateRelationalLinksBatch(allPairs, {
-    abortSignal: options?.abortSignal,
+  const provider = createSystemOneProvider({
+    primaryModelId: options?.primaryModelId ?? DEFAULT_ARABIC_PRIMARY_MODEL,
+    tier2ModelId: options?.tier2ModelId ?? "fastino/glide",
   });
 
+  const sharedResult = await provider.evaluateSharedContextPredicates(
+    {
+      mode: "NODE4_RELATIONAL",
+      pairs: allPairs,
+    },
+    { abortSignal: options?.abortSignal }
+  );
+
+  if (sharedResult.failedChunks.length > 0) {
+    const firstFailure = sharedResult.failedChunks[0]!;
+    throw new JevApiError(
+      `SystemOneProvider NODE4_RELATIONAL failed (${firstFailure.reason}): ${firstFailure.sanitizedMessage}`,
+      firstFailure.statusCode
+    );
+  }
+
+  const adjudications = mapPredicateResultsToAdjudications(
+    sharedResult.results,
+    pairKeyLookup
+  );
   const adjudicationLookup = indexAdjudications(adjudications);
-  return assembleLinkedGroups(contexts, adjudicationLookup);
+  const groups = assembleLinkedGroups(contexts, adjudicationLookup);
+  const actualTotalCostMicro = computeSystemOneMultiModelCostMicro(sharedResult.usage);
+
+  return {
+    groups,
+    usage: sharedResult.usage,
+    actualTotalCostMicro,
+  };
+}
+
+export async function linkAssumptionsToPriorDecisions<
+  TAssumption extends CandidateRetrievalInput = CandidateRetrievalInput,
+>(
+  assumptions: readonly TAssumption[],
+  masterLedger: Record<string, ATMSDecisionNode>,
+  options?: RelationalLinkerOptions
+): Promise<Array<LinkedAssumptionGroup<TAssumption>>> {
+  const result = await linkAssumptionsToPriorDecisionsWithUsage(
+    assumptions,
+    masterLedger,
+    options
+  );
+  return result.groups;
 }
