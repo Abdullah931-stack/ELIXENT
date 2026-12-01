@@ -4,7 +4,7 @@
 | :--- | :--- |
 | **ADR Identifier** | `ADR-006` (`ELIXENT-ADR-006`) |
 | **Classification** | `STANDALONE ARCHITECTURAL DECISION RECORD (ADR)` |
-| **Status** | `Accepted & Hardened (Phase 2.5 Boundary/RPC & Phase 3 Native SPA Routing Amendments)` |
+| **Status** | `Accepted & Hardened (Phase 2.5 Boundary/RPC, Phase 3 Native SPA Routing & Stabilization Phase 6 Vite Dev AbortSignal Propagation v0.35.0)` |
 | **Supersedes / Amends** | Amends Cloud Runtime Framework specification in [01_architecture_vision_and_adrs.md](../01_architecture_vision_and_adrs.md) (§1.1 & §2) |
 | **Governing Execution Plan** | [elixent-framework-migration-execution-plan.md](../../records/plans/elixent-framework-migration-execution-plan.md) (`ELIXENT-FRAMEWORK-MIGRATION-PLAN`) |
 | **Affected Repository Scope** | `src/server/**`, `src/client/**`, `src/hooks/**`, `src/components/**`, `vite.config.ts`, `playwright.config.ts`, `vitest*.config.mts` |
@@ -71,6 +71,7 @@ flowchart LR
    - Eliminate all `"use client"` directives (`30` files) and all `next/link`, `next/image`, and `next/navigation` imports.
    - In `Phase 3`, configure typed `validateSearch` schemas (`LoginSearch`, `DashboardSearch`), a root `notFoundComponent`, and `registerRouter(router)` inside `src/client/router.tsx` while keeping route views (`src/client/routes/**`) strictly decoupled from importing `router.tsx` (`DEF-13`), resolving query parameters via `useSearch({ strict: false })` (with `window.location.search` fallback), direct `<Button type="button" onClick>` triggers, and `<AppLink to="...">` navigation.
    - Unify the build bundler and test module resolver around `Vite 6` and `Vitest`, removing `src/server/empty.ts` and the `'server-only'` alias.
+   - In Stabilization `Phase 6` (`v0.35.0`), harden `elixentHonoDevServerPlugin` in `vite.config.ts` so `nodeRequestToWebRequest(req, fullUrl, res?)` binds a request-scoped `AbortController` to Node `req`/`res` disconnect events (`aborted`, `close` prior to `req.complete` / `res.writableEnded`), detaches listeners in `finally` via `requestAbortCleanupMap`, and cancels `ReadableStream` readers in `pipeWebResponseToNodeResponse` on closed sockets.
 2. **Unified Web-Standard Transport & End-to-End Typed RPC Layer (`Hono + hc<AppType>`):**
    - Migrate all 8 REST/SSE API routes (`src/app/api/**`) and `/auth/callback` into modular Hono routers under `src/server/routes/*.routes.ts` using standard Web `Request`, `Response`, and `ReadableStream` APIs without Next.js response compression buffering (`Chunk Buffering`).
    - Decouple all 7 modules in `src/server/actions/*.ts` from `"use server"`, `next/cache`, `next/headers`, and `next/navigation`, and mount them (alongside `/api/rpc/billing/credit-balance`) on `src/server/routes/rpc.routes.ts` validated via `@hono/zod-validator` and exported as `export type AppType = typeof app` from `src/server/app.ts`.

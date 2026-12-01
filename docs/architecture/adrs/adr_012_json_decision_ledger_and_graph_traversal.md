@@ -4,7 +4,7 @@
 | :--- | :--- |
 | **ADR Identifier** | `ADR-012` (`ELIXENT-ADR-012`) |
 | **Classification** | `STANDALONE ARCHITECTURAL DECISION RECORD (ADR)` |
-| **Status** | `Accepted — Wire Format v2.1.0, SQL OCC & IN-Only Tools Implemented in Phase 2 (v0.31.0); Node 7 Atomic Commit, 1-Shot OCC Rebase & Encrypted OCC Vault Events Implemented in Phase 5 (v0.34.0); DecisionGraphExplorer UI Filtering Planned (Phase 6)` |
+| **Status** | `Accepted — Wire Format v2.1.0, SQL OCC & IN-Only Tools Implemented in Phase 2 (v0.31.0); Node 7 Atomic Commit, 1-Shot OCC Rebase & Encrypted OCC Vault Events Implemented in Phase 5 (v0.34.0); DecisionGraphExplorer IN-Only Filtering & Shared Modal Context Implemented in Phase 6 (v0.35.0)` |
 | **Supersedes / Amends** | Supersedes the `project_decision_ledger` PostgreSQL table mandate in [`ADR-005`](../01_architecture_vision_and_adrs.md) (§3.5), [`02_agent_orchestration_and_decision_engine.md`](../02_agent_orchestration_and_decision_engine.md) (§5), and [`05_data_contracts_and_lugx_migration_plan.md`](../05_data_contracts_and_lugx_migration_plan.md) (§1.3) |
 | **Related ADRs** | [`ADR-014`](./adr_014_deterministic_change_weight_and_anti_domino_gate.md) (Change Weight & `Anti-Domino`) · [`ADR-015`](./adr_015_two_tier_workspace_undo_and_turn_rollback.md) (Turn Rollback) · [`ADR-016`](./adr_016_zk_encryption_granularity_and_ephemeral_ai_bridge.md) (ZK Encryption & `5 MB` Payload Ceiling) · [`ADR-017`](./adr_017_elixent_htms_paradigm_lifecycle_and_atomic_projection.md) (`Elixent HTMS` Lifecycle) · [`ADR-018`](./adr_018_scoped_semantic_nogood_registry_and_hard_veto.md) (`ScopedSemanticNogood` Registry) |
 | **Governing Execution Plan** | [`ELIXENT-EXECUTION-PLAN`](../../records/plans/elixent-architectural-evolution-execution-plan.md) |
