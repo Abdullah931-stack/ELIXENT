@@ -354,14 +354,21 @@ export async function handleAgentStreamPost(req: Request): Promise<Response> {
     );
   }
 
-  // 5. Schedule background settlement flush to PostgreSQL via scheduleAfterResponse() (ADR-007 ALS)
-  scheduleAfterResponse(async () => {
-    try {
-      await flushPendingSettlementsToPostgres(user.id);
-    } catch (settlementErr) {
-      console.error("[AgentStream] Settlement flush error:", settlementErr);
+  // 5. Single-flight background settlement flush helper (invoked strictly in stream finally/cancel)
+  let settlementFlushScheduled = false;
+  const scheduleSettlementFlushOnce = (): void => {
+    if (settlementFlushScheduled) {
+      return;
     }
-  });
+    settlementFlushScheduled = true;
+    scheduleAfterResponse(async () => {
+      try {
+        await flushPendingSettlementsToPostgres(user.id);
+      } catch (settlementErr) {
+        console.error("[AgentStream] Settlement flush error:", settlementErr);
+      }
+    });
+  };
 
   // 6. Build Resilient SSE Stream
   const encoder = new TextEncoder();
@@ -417,6 +424,8 @@ export async function handleAgentStreamPost(req: Request): Promise<Response> {
               liveDocumentSnapshots: payload.liveDocumentSnapshots,
             });
 
+            let didEmitDirectResponseChunk = false;
+
             const runtimeContext: AgentRuntimeContext = {
               userId: user.id,
               workspaceId: resolvedWorkspaceId,
@@ -439,6 +448,25 @@ export async function handleAgentStreamPost(req: Request): Promise<Response> {
                   (event.type === "update" &&
                     event.nodeId === "direct_response_node")
                 ) {
+                  if (
+                    event.type === "update" &&
+                    event.nodeId === "direct_response_node"
+                  ) {
+                    const messages = event.stateDelta?.messages;
+                    const hasNonEmptyAssistantMessage =
+                      Array.isArray(messages) &&
+                      messages.some(
+                        (m) =>
+                          m &&
+                          typeof m === "object" &&
+                          m.role === "assistant" &&
+                          typeof m.content === "string" &&
+                          m.content.trim().length > 0
+                      );
+                    if (hasNonEmptyAssistantMessage) {
+                      didEmitDirectResponseChunk = true;
+                    }
+                  }
                   controller.enqueue(
                     encoder.encode(formatSSE(event.type, event))
                   );
@@ -460,7 +488,7 @@ export async function handleAgentStreamPost(req: Request): Promise<Response> {
                 break;
               }
 
-              // Handle native GraphStreamYield interrupts & legacy __interrupt__ mocks
+              // Handle native GraphStreamYield interrupts
               if (
                 chunk &&
                 typeof chunk === "object" &&
@@ -509,26 +537,32 @@ export async function handleAgentStreamPost(req: Request): Promise<Response> {
                 continue;
               }
 
-              if (chunk && typeof chunk === "object" && "__interrupt__" in chunk) {
-                didInterrupt = true;
-                const interruptFrame = formatSSE("interrupt", {
-                  type: "interrupt",
-                  threadId: payload.threadId,
-                  operationId,
-                  interrupts: (chunk as Record<string, unknown>).__interrupt__,
-                });
-                controller.enqueue(encoder.encode(interruptFrame));
-                continue;
-              }
-
-              // Skip duplicate final update frame for direct_response_node (already streamed via emitSseEvent)
+              // Skip duplicate final update frame for direct_response_node only when
+              // a non-empty assistant chunk was already streamed and no extra metadata is present.
               if (
                 chunk &&
                 typeof chunk === "object" &&
                 "nodeId" in chunk &&
                 chunk.nodeId === "direct_response_node"
               ) {
-                continue;
+                const yieldChunk = chunk as Partial<GraphStreamYield>;
+                const stateDelta = yieldChunk.stateDelta as
+                  | Record<string, unknown>
+                  | undefined;
+                const hasExtraDeltaMetadata =
+                  stateDelta !== undefined &&
+                  Object.keys(stateDelta).some((key) => key !== "messages");
+                const hasDeferredStale =
+                  Array.isArray(yieldChunk.state?.deferredStaleDecisionIds) &&
+                  yieldChunk.state.deferredStaleDecisionIds.length > 0;
+
+                if (
+                  didEmitDirectResponseChunk &&
+                  !hasExtraDeltaMetadata &&
+                  !hasDeferredStale
+                ) {
+                  continue;
+                }
               }
 
               // Emit update frame
@@ -581,6 +615,7 @@ export async function handleAgentStreamPost(req: Request): Promise<Response> {
         }
       } finally {
         zeroOutEphemeralVaultMemory();
+        scheduleSettlementFlushOnce();
         try {
           controller.close();
         } catch {
@@ -591,6 +626,7 @@ export async function handleAgentStreamPost(req: Request): Promise<Response> {
     async cancel(reason) {
       abortController.abort(reason);
       zeroOutEphemeralVaultMemory();
+      scheduleSettlementFlushOnce();
     },
   });
 

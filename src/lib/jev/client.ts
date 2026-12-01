@@ -10,31 +10,18 @@
  * - `$0`-output `Lazy Consumption` packers for Node 5, Node 4, and `post_settlement_viability_gate_node`
  * - Multi-model micro-credit cost aggregation (`computeSystemOneMultiModelCostMicro`)
  * - Sanitized `JevApiError.responseBody` and vault-redacted `synthesizePostAdjudicationRationales`
- * - `@deprecated` Phase 4->5 compatibility facades (`TIER1_DEFAULT_MODEL`, `TIER2_THINKING_MODEL`,
- *   `evaluateDecisionBatch`, `evaluateRelationalLinksBatch`)
  */
 
 import {
   type CanonicalOption,
-  createCanonicalDecisionBatchSchema,
   type NeutralDecisionOptionInput,
   type RelationalLinkPairInput,
-  RelationalLinkPairInputSchema,
-  type RelationalAdjudicationItem,
-  RelationalAdjudicationBatchSchema,
-  type CanonicalDecisionBatch,
   type DecisionEvaluationItem,
 } from "@/core/agent/schemas/decision-schemas";
 import { getModelRegistryEntry, tokensToMicroCredits } from "@/lib/metering/derivation";
 import { redactVaultPlaintextsForState } from "@/lib/vault/ephemeral-memory-map";
 
-import { calibrationStore } from "./calibration-store";
-import {
-  classifyDecisionConformalAPS,
-  type ConformalClassificationResult,
-  type DecisionItemEvaluationInput,
-  type EvaluatedAlternativeRecord,
-} from "./conformal-classifier";
+import { type EvaluatedAlternativeRecord } from "./conformal-classifier";
 
 export interface GroundedWorkspaceEvidence {
   fileId: string;
@@ -77,16 +64,6 @@ export const DEGRADED_MAX_DECISIONS_PER_CHUNK = 2;
 export const HARD_MAX_CONCURRENCY = 3;
 export const GATE3_LATENCY_P95_THRESHOLD_MS = 500;
 export const ERROR_BODY_MAX_CHARS = 1024;
-
-/**
- * @deprecated Temporary Phase 4->5 compatibility facade (remove in Phase 5).
- */
-export const TIER1_DEFAULT_MODEL = "typesafe/jev-1.13";
-
-/**
- * @deprecated Temporary Phase 4->5 compatibility facade (remove in Phase 5).
- */
-export const TIER2_THINKING_MODEL = "fastino/glide";
 
 const ARABIC_UNICODE_REGEX = /[\u0600-\u06FF]/;
 const LATIN_TEXT_REGEX = /[A-Za-z]/;
@@ -1657,6 +1634,100 @@ class SystemOneProviderImpl implements SystemOneProvider {
   }
 
   // Test-only deterministic evaluators (strictly unreachable when NODE_ENV !== "test")
+  private buildTestOnlyPass1MockItem(
+    item: GroundedDecisionEvaluationRequestItem,
+    modelId: string,
+    locale: SystemOneLocale
+  ): SystemOnePass1RawItem {
+    const text = `${item.decisionId} ${item.questionPrompt} ${item.topicSlug}`.toLowerCase();
+    const opts = item.options;
+    const probabilities: Record<string, number> = {};
+    let evidenceGrounding = 0.96;
+    let couplingLevel = 0.6;
+    let rollbackCost = 0.4;
+
+    if (
+      text.includes("insufficient_evidence") ||
+      text.includes("abstain") ||
+      text.includes("low_grounding")
+    ) {
+      evidenceGrounding = 0.35;
+      couplingLevel = 0.8;
+      rollbackCost = 0.8;
+      probabilities.insufficient_evidence = 0.4;
+      if (opts[0]) probabilities[opts[0].optionKey] = 0.35;
+      if (opts[1]) probabilities[opts[1].optionKey] = 0.25;
+    } else {
+      const isCore =
+        text.includes("core") ||
+        text.includes("architectural") ||
+        text.includes("high_coupling") ||
+        item.conceptTags.some((t) => t.includes("architecture") || t.includes("module"));
+
+      if (
+        isCore &&
+        (text.includes("ambiguous") ||
+          text.includes("multi_option") ||
+          text.includes("cascade"))
+      ) {
+        couplingLevel = 1.8;
+        rollbackCost = 1.7;
+        evidenceGrounding = 0.95;
+        const p1 = 0.5;
+        const p2 = 0.48;
+        const p3 = Math.max(0, 1 - p1 - p2 - 0.01);
+        if (opts[0]) probabilities[opts[0].optionKey] = p1;
+        if (opts[1]) probabilities[opts[1].optionKey] = p2;
+        if (opts[2]) probabilities[opts[2].optionKey] = p3;
+        probabilities.insufficient_evidence = 0.01;
+      } else if (text.includes("peripheral") || text.includes("conservative")) {
+        evidenceGrounding = 0.85;
+        couplingLevel = 0.4;
+        rollbackCost = 0.3;
+        if (opts[0]) probabilities[opts[0].optionKey] = 0.65;
+        if (opts[1]) probabilities[opts[1].optionKey] = 0.28;
+        if (opts[2]) probabilities[opts[2].optionKey] = 0.05;
+        probabilities.insufficient_evidence = 0.02;
+      } else {
+        couplingLevel = isCore ? 1.6 : 0.6;
+        rollbackCost = isCore ? 1.6 : 0.4;
+        if (opts[0]) probabilities[opts[0].optionKey] = 0.94;
+        if (opts[1]) probabilities[opts[1].optionKey] = 0.04;
+        if (opts[2]) probabilities[opts[2].optionKey] = 0.01;
+        probabilities.insufficient_evidence = 0.01;
+      }
+    }
+
+    const optionViabilityNoul: Record<string, number> = {};
+    const comparativeChoice: Record<string, number> = {};
+    for (const opt of opts) {
+      const p = probabilities[opt.optionKey] ?? 0.05;
+      optionViabilityNoul[opt.optionKey] = Math.max(0.01, Math.min(0.99, p));
+      comparativeChoice[opt.optionKey] = p;
+    }
+    const pAbstain = Math.max(
+      0.01,
+      Math.min(0.99, probabilities.insufficient_evidence ?? 0.01)
+    );
+
+    return {
+      decisionId: item.decisionId,
+      evaluatedByModelId: modelId,
+      locale,
+      optionViabilityNoul,
+      comparativeChoice,
+      pAbstain,
+      requiresUserPreference: 0.05,
+      hasConflictingWorkspaceEvidence: 0.05,
+      couplingLevel,
+      couplingConfidence: 0.9,
+      rollbackCost,
+      rollbackConfidence: 0.9,
+      evidenceGrounding,
+      evidenceGroundingConfidence: 0.9,
+    };
+  }
+
   private runTestOnlyPass1Mock(
     chunk: readonly GroundedDecisionEvaluationRequestItem[],
     modelId: string,
@@ -1666,36 +1737,9 @@ class SystemOneProviderImpl implements SystemOneProvider {
     failedChunks: SystemOneChunkFailure[];
     usage: SystemOneModelUsage;
   } {
-    const succeeded: SystemOnePass1RawItem[] = chunk.map((item) => {
-      const legacy = generateMockEvaluation(item, modelId);
-      const optionViabilityNoul: Record<string, number> = {};
-      const comparativeChoice: Record<string, number> = {};
-      for (const opt of item.options) {
-        const p = legacy.probabilities[opt.optionKey] ?? 0.05;
-        optionViabilityNoul[opt.optionKey] = Math.max(0.01, Math.min(0.99, p));
-        comparativeChoice[opt.optionKey] = p;
-      }
-      const pAbstain = Math.max(
-        0.01,
-        Math.min(0.99, legacy.probabilities.insufficient_evidence ?? 0.01)
-      );
-      return {
-        decisionId: item.decisionId,
-        evaluatedByModelId: modelId,
-        locale,
-        optionViabilityNoul,
-        comparativeChoice,
-        pAbstain,
-        requiresUserPreference: 0.05,
-        hasConflictingWorkspaceEvidence: 0.05,
-        couplingLevel: legacy.couplingLevel,
-        couplingConfidence: 0.9,
-        rollbackCost: legacy.rollbackCost,
-        rollbackConfidence: 0.9,
-        evidenceGrounding: legacy.evidenceGrounding,
-        evidenceGroundingConfidence: 0.9,
-      };
-    });
+    const succeeded: SystemOnePass1RawItem[] = chunk.map((item) =>
+      this.buildTestOnlyPass1MockItem(item, modelId, locale)
+    );
 
     const questionCount = chunk.reduce((sum, item) => sum + item.options.length + 7, 0);
     return {
@@ -1852,16 +1896,28 @@ export function createSystemOneProvider(
 // Post-Adjudication Rationale Synthesis (Vault-Redacted)
 // ============================================================================
 
+export interface PostAdjudicationRationaleInput {
+  status: "APPROVED_DIRECT" | "APPROVED_CONSERVATIVE" | "UNRESOLVED";
+  selectedOptionKey: string | null;
+  selectionRationale: string;
+  evaluatedAlternatives: EvaluatedAlternativeRecord[];
+  dominanceMargin: number;
+  evidenceGrounding: number;
+  reason?: string;
+}
+
 /**
  * Synthesizes grounded `selectionRationale` and `evaluatedAlternatives` post-adjudication
  * (`ADR-013`, `SRS-01:400-403`), citing the winning option's `neutralSummary`,
  * `technicalConstraints`, supporting `(fileId, headingSlug)` evidence, and conformal metrics.
  * Applies `redactVaultPlaintextsForState` to guarantee zero vault plaintext leakage.
  */
-export function synthesizePostAdjudicationRationales(
-  classificationResult: ConformalClassificationResult,
+export function synthesizePostAdjudicationRationales<
+  T extends PostAdjudicationRationaleInput,
+>(
+  classificationResult: T,
   item: GroundedDecisionEvaluationRequestItem | DecisionEvaluationItem
-): ConformalClassificationResult {
+): T {
   const workspaceEvidence =
     "workspaceEvidence" in item && Array.isArray(item.workspaceEvidence)
       ? item.workspaceEvidence
@@ -1965,470 +2021,4 @@ export function synthesizePostAdjudicationRationales(
     selectionRationale,
     evaluatedAlternatives: synthesizedAlternatives,
   };
-}
-
-// ============================================================================
-// @deprecated Phase 4->5 Compatibility Facades (Remove in Phase 5)
-// ============================================================================
-
-async function queryJevDecisionsApi(
-  items: GroundedDecisionEvaluationRequestItem[],
-  modelId: string,
-  userSignal?: AbortSignal
-): Promise<DecisionItemEvaluationInput[]> {
-  const apiKey = process.env.JEV_API_KEY;
-
-  if (!apiKey) {
-    if (process.env.NODE_ENV !== "test") {
-      throw new JevApiError(
-        "JEV_API_KEY is not configured in non-test environment.",
-        503
-      );
-    }
-    return items.map((item) => generateMockEvaluation(item, modelId));
-  }
-
-  const baseUrl = process.env.JEV_API_URL ?? DEFAULT_JEV_API_URL;
-  const endpoint = `${baseUrl.replace(/\/+$/, "")}/decisions`;
-  const { signal, cleanup } = createCombinedSignal(DEFAULT_REQUEST_TIMEOUT_MS, userSignal);
-
-  try {
-    const payload = {
-      model: modelId,
-      items: items.map((item) => ({
-        decisionId: item.decisionId,
-        topicSlug: item.topicSlug,
-        questionPrompt: item.questionPrompt,
-        conceptTags: item.conceptTags,
-        options: [
-          ...item.options,
-          {
-            optionKey: "insufficient_evidence",
-            neutralSummary: "Insufficient evidence or grounding to make a decision",
-            rationaleAndPremises:
-              "The available evidence does not support a definitive conclusion",
-          },
-        ],
-        dependsOnDecisionIds: item.dependsOnDecisionIds ?? [],
-        affectedSections: item.affectedSections ?? [],
-        priorDecisionContext: item.priorDecisionContext,
-        ...(item.workspaceEvidence ? { workspaceEvidence: item.workspaceEvidence } : {}),
-        ...(item.governingPriorDecisions
-          ? { governingPriorDecisions: item.governingPriorDecisions }
-          : {}),
-        ...(item.activeNogoodPrinciples
-          ? { activeNogoodPrinciples: item.activeNogoodPrinciples }
-          : {}),
-      })),
-    };
-
-    const response = await fetch(endpoint, {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        Authorization: `Bearer ${apiKey}`,
-      },
-      body: JSON.stringify(payload),
-      signal,
-    });
-
-    if (!response.ok) {
-      let errorBody: unknown;
-      try {
-        errorBody = await response.json();
-      } catch {
-        errorBody = await response.text();
-      }
-      throw new JevApiError(
-        `JEV API request failed with HTTP ${response.status}: ${response.statusText}`,
-        response.status,
-        errorBody
-      );
-    }
-
-    const json = await response.json();
-    const rawItems: Array<{
-      decisionId: string;
-      evidenceGrounding?: number;
-      evidence_grounding?: number;
-      couplingLevel?: number;
-      coupling_level?: number;
-      rollbackCost?: number;
-      rollback_cost?: number;
-      probabilities?: Record<string, number>;
-      selected_option?: Record<string, number>;
-    }> = Array.isArray(json)
-      ? json
-      : Array.isArray(json.decisions)
-      ? json.decisions
-      : Array.isArray(json.items)
-      ? json.items
-      : [];
-
-    return items.map((origItem) => {
-      const match = rawItems.find((r) => r.decisionId === origItem.decisionId);
-      const evidenceGrounding =
-        match?.evidenceGrounding ?? match?.evidence_grounding ?? 0.8;
-      const couplingLevel = match?.couplingLevel ?? match?.coupling_level ?? 0.5;
-      const rollbackCost = match?.rollbackCost ?? match?.rollback_cost ?? 0.5;
-      const probabilities = match?.probabilities ?? match?.selected_option ?? {};
-
-      return {
-        decisionId: origItem.decisionId,
-        topicSlug: origItem.topicSlug,
-        questionPrompt: origItem.questionPrompt,
-        conceptTags: [...origItem.conceptTags],
-        evidenceGrounding,
-        couplingLevel,
-        rollbackCost,
-        probabilities,
-        options: origItem.options,
-        dependsOnDecisionIds: origItem.dependsOnDecisionIds,
-        affectedSections: origItem.affectedSections,
-      };
-    });
-  } finally {
-    cleanup();
-  }
-}
-
-function generateMockEvaluation(
-  item: GroundedDecisionEvaluationRequestItem,
-  modelId: string
-): DecisionItemEvaluationInput {
-  const isEscalatedTier2 = modelId === TIER2_THINKING_MODEL;
-  const text = `${item.decisionId} ${item.questionPrompt} ${item.topicSlug}`.toLowerCase();
-
-  if (
-    text.includes("insufficient_evidence") ||
-    text.includes("abstain") ||
-    text.includes("low_grounding")
-  ) {
-    const opts = item.options;
-    return {
-      decisionId: item.decisionId,
-      topicSlug: item.topicSlug,
-      questionPrompt: item.questionPrompt,
-      conceptTags: [...item.conceptTags],
-      evidenceGrounding: 0.35,
-      couplingLevel: 0.8,
-      rollbackCost: 0.8,
-      probabilities: {
-        insufficient_evidence: 0.4,
-        [opts[0].optionKey]: 0.35,
-        [opts[1].optionKey]: 0.25,
-      },
-      options: item.options,
-      dependsOnDecisionIds: item.dependsOnDecisionIds,
-      affectedSections: item.affectedSections,
-    };
-  }
-
-  const isCore =
-    text.includes("core") ||
-    text.includes("architectural") ||
-    text.includes("high_coupling") ||
-    item.conceptTags.some((t) => t.includes("architecture") || t.includes("module"));
-
-  const couplingLevel = isCore ? 1.8 : 0.6;
-  const rollbackCost = isCore ? 1.7 : 0.4;
-  const evidenceGrounding = 0.95;
-
-  if (
-    isCore &&
-    (text.includes("ambiguous") ||
-      text.includes("multi_option") ||
-      text.includes("cascade"))
-  ) {
-    if (!isEscalatedTier2) {
-      const p1 = 0.5;
-      const p2 = 0.48;
-      const p3 = Math.max(0, 1 - p1 - p2 - 0.01);
-      return {
-        decisionId: item.decisionId,
-        topicSlug: item.topicSlug,
-        questionPrompt: item.questionPrompt,
-        conceptTags: [...item.conceptTags],
-        evidenceGrounding,
-        couplingLevel,
-        rollbackCost,
-        probabilities: {
-          [item.options[0].optionKey]: p1,
-          [item.options[1].optionKey]: p2,
-          ...(item.options[2] ? { [item.options[2].optionKey]: p3 } : {}),
-          insufficient_evidence: 0.01,
-        },
-        options: item.options,
-        dependsOnDecisionIds: item.dependsOnDecisionIds,
-        affectedSections: item.affectedSections,
-      };
-    }
-    return {
-      decisionId: item.decisionId,
-      topicSlug: item.topicSlug,
-      questionPrompt: item.questionPrompt,
-      conceptTags: [...item.conceptTags],
-      evidenceGrounding,
-      couplingLevel,
-      rollbackCost,
-      probabilities: {
-        [item.options[0].optionKey]: 0.93,
-        [item.options[1].optionKey]: 0.05,
-        ...(item.options[2] ? { [item.options[2].optionKey]: 0.01 } : {}),
-        insufficient_evidence: 0.01,
-      },
-      options: item.options,
-      dependsOnDecisionIds: item.dependsOnDecisionIds,
-      affectedSections: item.affectedSections,
-    };
-  }
-
-  if (text.includes("peripheral") || text.includes("conservative")) {
-    return {
-      decisionId: item.decisionId,
-      topicSlug: item.topicSlug,
-      questionPrompt: item.questionPrompt,
-      conceptTags: [...item.conceptTags],
-      evidenceGrounding: 0.85,
-      couplingLevel: 0.4,
-      rollbackCost: 0.3,
-      probabilities: {
-        [item.options[0].optionKey]: 0.65,
-        [item.options[1].optionKey]: 0.28,
-        ...(item.options[2] ? { [item.options[2].optionKey]: 0.05 } : {}),
-        insufficient_evidence: 0.02,
-      },
-      options: item.options,
-      dependsOnDecisionIds: item.dependsOnDecisionIds,
-      affectedSections: item.affectedSections,
-    };
-  }
-
-  return {
-    decisionId: item.decisionId,
-    topicSlug: item.topicSlug,
-    questionPrompt: item.questionPrompt,
-    conceptTags: [...item.conceptTags],
-    evidenceGrounding: 0.96,
-    couplingLevel: isCore ? 1.6 : 0.6,
-    rollbackCost: isCore ? 1.6 : 0.4,
-    probabilities: {
-      [item.options[0].optionKey]: 0.94,
-      [item.options[1].optionKey]: 0.04,
-      ...(item.options[2] ? { [item.options[2].optionKey]: 0.01 } : {}),
-      insufficient_evidence: 0.01,
-    },
-    options: item.options,
-    dependsOnDecisionIds: item.dependsOnDecisionIds,
-    affectedSections: item.affectedSections,
-  };
-}
-
-/**
- * @deprecated Temporary Phase 4->5 compatibility facade (remove in Phase 5).
- * Use `createSystemOneProvider(...).evaluateDecisionsPass1(...)` and dual-space conformal triage instead.
- */
-export async function evaluateDecisionBatch(
-  batch: CanonicalDecisionBatch | { items: GroundedDecisionEvaluationRequestItem[] },
-  options?: {
-    modelId?: string;
-    activeConceptTags?: readonly string[];
-    abortSignal?: AbortSignal;
-    workspaceEvidence?: GroundedWorkspaceEvidence[];
-    governingPriorDecisions?: GoverningPriorDecisionContext[];
-  }
-): Promise<ConformalClassificationResult[]> {
-  const schema = createCanonicalDecisionBatchSchema(options?.activeConceptTags);
-  const validatedBatch = schema.parse(batch);
-
-  const groundedItems: GroundedDecisionEvaluationRequestItem[] = validatedBatch.items.map(
-    (validatedItem, index) => {
-      const rawItem = batch.items[index] as
-        | GroundedDecisionEvaluationRequestItem
-        | undefined;
-      const workspaceEvidence =
-        rawItem?.workspaceEvidence ?? options?.workspaceEvidence;
-      const governingPriorDecisions =
-        rawItem?.governingPriorDecisions ?? options?.governingPriorDecisions;
-
-      return {
-        ...validatedItem,
-        ...(workspaceEvidence ? { workspaceEvidence } : {}),
-        ...(governingPriorDecisions ? { governingPriorDecisions } : {}),
-      };
-    }
-  );
-
-  const tier1ModelId = options?.modelId ?? TIER1_DEFAULT_MODEL;
-  const tier1Evaluations = await queryJevDecisionsApi(
-    groundedItems,
-    tier1ModelId,
-    options?.abortSignal
-  );
-
-  const tier1Priors = await calibrationStore.getQuantilePriors(tier1ModelId);
-  const results: ConformalClassificationResult[] = tier1Evaluations.map((evalInput) => ({
-    ...classifyDecisionConformalAPS(evalInput, tier1Priors),
-    wasEscalatedToTier2: false,
-  }));
-
-  const escalationItems: GroundedDecisionEvaluationRequestItem[] = [];
-  const escalationIndices: number[] = [];
-
-  for (let i = 0; i < groundedItems.length; i++) {
-    const item = groundedItems[i];
-    const initialResult = results[i];
-
-    if (
-      initialResult.impactTier === "CORE_ARCHITECTURAL" &&
-      initialResult.predictionSetCore.length > 1
-    ) {
-      escalationItems.push(item);
-      escalationIndices.push(i);
-    }
-  }
-
-  if (escalationItems.length > 0) {
-    const tier2ModelId = TIER2_THINKING_MODEL;
-    const tier2Evaluations = await queryJevDecisionsApi(
-      escalationItems,
-      tier2ModelId,
-      options?.abortSignal
-    );
-    const tier2Priors = await calibrationStore.getQuantilePriors(tier2ModelId);
-
-    for (let k = 0; k < escalationItems.length; k++) {
-      const origIndex = escalationIndices[k];
-      const escalatedEval = tier2Evaluations[k];
-      const escalatedResult = classifyDecisionConformalAPS(escalatedEval, tier2Priors);
-      results[origIndex] = {
-        ...escalatedResult,
-        wasEscalatedToTier2: true,
-      };
-    }
-  }
-
-  return results.map((result, index) => {
-    const item = groundedItems[index];
-    const hasNeutralOnlyOptions = item.options.some(
-      (opt) => !("rationaleAndPremises" in opt) || !opt.rationaleAndPremises
-    );
-    const hasGroundingContext =
-      (item.workspaceEvidence?.length ?? 0) > 0 ||
-      (item.governingPriorDecisions?.length ?? 0) > 0;
-
-    if (hasNeutralOnlyOptions || hasGroundingContext) {
-      return synthesizePostAdjudicationRationales(result, item);
-    }
-    return result;
-  });
-}
-
-/**
- * @deprecated Temporary Phase 4->5 compatibility facade (remove in Phase 5).
- * Use `createSystemOneProvider(...).evaluateSharedContextPredicates({ mode: "NODE4_RELATIONAL", ... })`.
- */
-export async function evaluateRelationalLinksBatch(
-  pairs: RelationalLinkPairInput[],
-  options?: { abortSignal?: AbortSignal }
-): Promise<RelationalAdjudicationItem[]> {
-  if (pairs.length === 0) {
-    return [];
-  }
-
-  const validatedPairs = pairs.map((p) => RelationalLinkPairInputSchema.parse(p));
-  const apiKey = process.env.JEV_API_KEY;
-
-  if (!apiKey) {
-    if (process.env.NODE_ENV !== "test") {
-      throw new JevApiError(
-        "JEV_API_KEY is not configured in non-test environment.",
-        503
-      );
-    }
-    const relations: RelationalAdjudicationItem[] = validatedPairs.map((pair) => {
-      const text =
-        `${pair.assumptionStatement} ${pair.candidatePrompt} ${pair.candidateSelectedOption}`.toLowerCase();
-      let relationType: RelationalAdjudicationItem["relationType"] = "INDEPENDENT";
-      let justification =
-        "Evaluated as independent concerns with distinct architectural boundaries.";
-
-      if (
-        text.includes("override") ||
-        text.includes("reopen") ||
-        text.includes("supersede") ||
-        text.includes("invalidat")
-      ) {
-        relationType = "REOPENS_OR_OVERRIDES";
-        justification =
-          "Direct premise invalidation or priority shift overrides prior decision.";
-      } else if (
-        text.includes("depend") ||
-        text.includes("require") ||
-        text.includes("builds on")
-      ) {
-        relationType = "DEPENDS_ON";
-        justification =
-          "Logical dependency requires confirmed baseline from candidate decision.";
-      } else if (
-        text.includes("refine") ||
-        text.includes("sub-spec") ||
-        text.includes("elaborate")
-      ) {
-        relationType = "REFINES";
-        justification =
-          "Compatible sub-specification elaborating detailed parameters.";
-      }
-
-      return {
-        assumptionId: pair.assumptionId,
-        targetDecisionId: pair.candidateDecisionId,
-        relationType,
-        confidence: 0.95,
-        justification,
-      };
-    });
-
-    const validatedBatch = RelationalAdjudicationBatchSchema.parse({ relations });
-    return validatedBatch.relations;
-  }
-
-  const baseUrl = process.env.JEV_API_URL ?? DEFAULT_JEV_API_URL;
-  const endpoint = `${baseUrl.replace(/\/+$/, "")}/relational-adjudication`;
-  const { signal, cleanup } = createCombinedSignal(
-    DEFAULT_REQUEST_TIMEOUT_MS,
-    options?.abortSignal
-  );
-
-  try {
-    const response = await fetch(endpoint, {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        Authorization: `Bearer ${apiKey}`,
-      },
-      body: JSON.stringify({ pairs: validatedPairs }),
-      signal,
-    });
-
-    if (!response.ok) {
-      let errorBody: unknown;
-      try {
-        errorBody = await response.json();
-      } catch {
-        errorBody = await response.text();
-      }
-      throw new JevApiError(
-        `JEV relational adjudication failed with HTTP ${response.status}: ${response.statusText}`,
-        response.status,
-        errorBody
-      );
-    }
-
-    const data = await response.json();
-    const validated = RelationalAdjudicationBatchSchema.parse(data);
-    return validated.relations;
-  } finally {
-    cleanup();
-  }
 }

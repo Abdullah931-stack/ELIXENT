@@ -255,7 +255,7 @@ export function parseHttpStreamError(
 }
 
 function buildRequestPayload(options: StreamHandlerOptions): AgentStreamRequestPayload {
-    const rawCandidate: AgentStreamRequestPayload = options.payload ?? {
+    const rawCandidate: unknown = options.payload ?? {
         threadId: options.threadId ?? '',
         projectId: options.projectId ?? '',
         ...(options.prompt !== undefined ? { prompt: options.prompt } : {}),
@@ -282,9 +282,13 @@ function buildRequestPayload(options: StreamHandlerOptions): AgentStreamRequestP
         });
     }
 
+    const rawWorkspaceId =
+        typeof rawCandidate === 'object' && rawCandidate !== null && 'workspaceId' in rawCandidate
+            ? (rawCandidate as { workspaceId?: unknown }).workspaceId
+            : undefined;
     const hasExplicitWorkspaceId =
-        typeof rawCandidate.workspaceId === 'string' &&
-        rawCandidate.workspaceId.trim().length > 0;
+        typeof rawWorkspaceId === 'string' &&
+        rawWorkspaceId.trim().length > 0;
     if (!hasExplicitWorkspaceId && 'workspaceId' in parsed.data) {
         const { workspaceId: _synthesizedWorkspaceId, ...wirePayload } = parsed.data;
         return wirePayload;

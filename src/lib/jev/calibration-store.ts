@@ -10,7 +10,6 @@
  *   - Local user layer (`N = 50`, `n >= 20`, zero cross-user contagion)
  *   - `Anti-Ratchet` monotonic decay via `CLEAN_IN_COUT_HITL` (`isError: false`)
  * - Silent auxiliary telemetry & Gate #4 (`REQ-CAL-04..06`) with zero auto-tightening
- * - Temporary Phase 4->5 `@deprecated` compatibility facades (remove in Phase 5)
  */
 
 import modelsConfig from "@/config/models.config.json";
@@ -279,94 +278,15 @@ if (registryModels) {
   }
 }
 
-// ============================================================================
-// Temporary Phase 4->5 @deprecated Compatibility Facades (remove in Phase 5)
-// ============================================================================
-
-/**
- * @deprecated Temporary Phase 4->5 compatibility facade (remove in Phase 5).
- * Superseded by `ModelOfflineCalibrationTable`.
- */
-export interface CalibrationPriors {
-  qHatCore05: number;
-  qHatPeriph20: number;
-}
-
-/**
- * @deprecated Temporary Phase 4->5 compatibility facade (remove in Phase 5).
- */
-export const CALIBRATION_WINDOW_CAPACITY = 200;
-
-/**
- * @deprecated Temporary Phase 4->5 compatibility facade (remove in Phase 5).
- */
-export const MIN_EMPIRICAL_WINDOW_SIZE = 20;
-
-/**
- * @deprecated Temporary Phase 4->5 compatibility facade (remove in Phase 5).
- */
-export const DEFAULT_FALLBACK_PRIORS: CalibrationPriors = {
-  qHatCore05: 0.22,
-  qHatPeriph20: 0.42,
-};
-
-const LEGACY_STATIC_PRIORS: Readonly<Record<string, CalibrationPriors>> = {
-  "openai/gpt-6-luna-decisions": { qHatCore05: 0.22, qHatPeriph20: 0.42 },
-  "microsoft/decision-1": { qHatCore05: 0.22, qHatPeriph20: 0.42 },
-  "typesafe/jev-1.13": { qHatCore05: 0.08, qHatPeriph20: 0.22 },
-  "fastino/glide": { qHatCore05: 0.09, qHatPeriph20: 0.24 },
-};
-
-/**
- * @deprecated Temporary Phase 4->5 compatibility facade (remove in Phase 5).
- * Retrieves legacy static bootstrap priors.
- */
-export function getStaticPriors(modelId: string): CalibrationPriors {
-  const models = modelsConfig.models as Record<
-    string,
-    { calibrationPriors?: CalibrationPriors | null } | undefined
-  >;
-  const modelEntry = models[modelId];
-
-  if (modelEntry?.calibrationPriors) {
-    return {
-      qHatCore05: modelEntry.calibrationPriors.qHatCore05,
-      qHatPeriph20: modelEntry.calibrationPriors.qHatPeriph20,
-    };
-  }
-
-  const legacy = LEGACY_STATIC_PRIORS[modelId];
-  if (legacy) {
-    return { ...legacy };
-  }
-
-  return { ...DEFAULT_FALLBACK_PRIORS };
-}
-
 /**
  * CalibrationStore manages offline paired calibration validation, Gate #6 locale lookup,
  * dual-layer `userId`-bound drift monitoring, and silent auxiliary telemetry.
  */
 export class CalibrationStore implements ICalibrationStoreV2 {
-  private inMemoryWindows: Map<string, number[]> = new Map();
   private globalDriftWindows: Map<string, DriftWindowEntry[]> = new Map();
   private userDriftWindows: Map<string, DriftWindowEntry[]> = new Map();
   private auxiliaryTelemetry: Map<string, AuxiliaryTelemetryState> = new Map();
   private emittedAlerts: Map<string, ModelRecalibrationAlert[]> = new Map();
-  private capacity: number;
-  private minWindowSize: number;
-
-  constructor(
-    capacity = CALIBRATION_WINDOW_CAPACITY,
-    minWindowSize = MIN_EMPIRICAL_WINDOW_SIZE
-  ) {
-    this.capacity = capacity;
-    this.minWindowSize = minWindowSize;
-  }
-
-  private getRedisKey(modelId: string): string {
-    return `calibration:window:${modelId}`;
-  }
 
   private getUserDriftMapKey(modelId: string, userId: string): string {
     return `${modelId}\u0000${userId}`;
@@ -759,101 +679,10 @@ export class CalibrationStore implements ICalibrationStoreV2 {
   }
 
   /**
-   * @deprecated Temporary Phase 4->5 compatibility facade (remove in Phase 5).
-   * Records a user-feedback nonconformity score into the legacy sliding window.
-   */
-  async recordFeedbackScore(
-    modelId: string,
-    nonconformityScore: number
-  ): Promise<void> {
-    if (
-      typeof nonconformityScore !== "number" ||
-      Number.isNaN(nonconformityScore)
-    ) {
-      return;
-    }
-
-    const clampedScore = Math.max(0, Math.min(1, nonconformityScore));
-
-    let window = this.inMemoryWindows.get(modelId);
-    if (!window) {
-      window = [];
-      this.inMemoryWindows.set(modelId, window);
-    }
-    window.push(clampedScore);
-    if (window.length > this.capacity) {
-      window.splice(0, window.length - this.capacity);
-    }
-
-    if (isRedisConfigured()) {
-      try {
-        const key = this.getRedisKey(modelId);
-        await redis.rpush(key, clampedScore);
-        await redis.ltrim(key, -this.capacity, -1);
-      } catch {
-        // Non-blocking fallback
-      }
-    }
-  }
-
-  /**
-   * @deprecated Temporary Phase 4->5 compatibility facade (remove in Phase 5).
-   * Retrieves legacy conformal quantile priors (`qHatCore05`, `qHatPeriph20`).
-   */
-  async getQuantilePriors(modelId: string): Promise<CalibrationPriors> {
-    let window = this.inMemoryWindows.get(modelId);
-
-    if (
-      (!window || window.length < this.minWindowSize) &&
-      isRedisConfigured()
-    ) {
-      try {
-        const key = this.getRedisKey(modelId);
-        const remoteScores = await redis.lrange<number | string>(key, 0, -1);
-        if (
-          remoteScores &&
-          Array.isArray(remoteScores) &&
-          remoteScores.length > 0
-        ) {
-          const parsed = remoteScores
-            .map((s) => (typeof s === "number" ? s : parseFloat(s)))
-            .filter((n) => typeof n === "number" && !Number.isNaN(n));
-          if (parsed.length > 0) {
-            window = parsed.slice(-this.capacity);
-            this.inMemoryWindows.set(modelId, window);
-          }
-        }
-      } catch {
-        // Fallback to in-memory window
-      }
-    }
-
-    const n = window ? window.length : 0;
-    if (n >= this.minWindowSize && window) {
-      const sorted = [...window].sort((a, b) => a - b);
-
-      const kCore = Math.max(1, Math.min(n, Math.ceil((n + 1) * 0.95)));
-      const qHatCore05 = sorted[kCore - 1];
-
-      const kPeriph = Math.max(1, Math.min(n, Math.ceil((n + 1) * 0.80)));
-      const qHatPeriph20 = sorted[kPeriph - 1];
-
-      return {
-        qHatCore05,
-        qHatPeriph20,
-      };
-    }
-
-    return getStaticPriors(modelId);
-  }
-
-  /**
-   * Resets legacy sliding windows as well as v2 drift and telemetry windows
-   * for a specific model or all models (Continuity Guard).
+   * Resets v2 drift and telemetry windows for a specific model or all models.
    */
   resetWindow(modelId?: string): void {
     if (modelId) {
-      this.inMemoryWindows.delete(modelId);
       this.globalDriftWindows.delete(modelId);
       this.auxiliaryTelemetry.delete(modelId);
       this.emittedAlerts.delete(modelId);
@@ -866,25 +695,16 @@ export class CalibrationStore implements ICalibrationStoreV2 {
       }
 
       if (isRedisConfigured()) {
-        redis.del(this.getRedisKey(modelId)).catch(() => {});
         redis
           .del(REDIS_KEYS.calibrationDriftGlobal(modelId))
           .catch(() => {});
       }
     } else {
-      this.inMemoryWindows.clear();
       this.globalDriftWindows.clear();
       this.userDriftWindows.clear();
       this.auxiliaryTelemetry.clear();
       this.emittedAlerts.clear();
     }
-  }
-
-  /**
-   * @deprecated Temporary Phase 4->5 compatibility facade (remove in Phase 5).
-   */
-  getWindowSize(modelId: string): number {
-    return this.inMemoryWindows.get(modelId)?.length ?? 0;
   }
 }
 

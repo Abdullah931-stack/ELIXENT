@@ -13,6 +13,7 @@
  */
 
 import { z } from "zod";
+import { ClarificationResponseSchema } from "@/core/agent/schemas/decision-schemas";
 
 /**
  * Maximum character limit for initial prompt string (100,000 characters).
@@ -38,6 +39,25 @@ export const MAX_DOCUMENT_SNAPSHOT_CHARS = 2_000_000;
  * Maximum number of keys allowed in ephemeral payload or snapshot records.
  */
 export const MAX_RECORD_KEYS = 100;
+
+/**
+ * Strict schema for checkpoint resumption after an `INSUFFICIENT_CREDITS` interrupt.
+ */
+export const InsufficientCreditsResumePayloadSchema = z
+  .object({
+    resumeReason: z.literal("INSUFFICIENT_CREDITS"),
+  })
+  .strict();
+
+/**
+ * Validated union for `resumePayload`: accepts either structured HITL
+ * clarification answers (`ClarificationResponseSchema`) or `INSUFFICIENT_CREDITS`
+ * checkpoint resumption.
+ */
+export const AgentStreamResumePayloadSchema = z.union([
+  ClarificationResponseSchema,
+  InsufficientCreditsResumePayloadSchema,
+]);
 
 /**
  * Strict Zod schema validating agent stream request payloads.
@@ -103,8 +123,8 @@ export const AgentStreamRequestPayloadSchema = z
       )
       .max(MAX_TARGET_FILES, `Cannot target more than ${MAX_TARGET_FILES} files simultaneously`),
 
-    /** Optional resume payload passed when resuming execution after an interrupt() */
-    resumePayload: z.unknown().optional(),
+    /** Optional resume payload passed when resuming execution after an interrupt */
+    resumePayload: AgentStreamResumePayloadSchema.optional(),
 
     /**
      * Plaintext of encrypted files decrypted locally in the client browser.
