@@ -513,7 +513,7 @@ describe("useAIStream — Pre-Stream ZK Vault Bridge, Turn Mutations & Persisten
       mockToggleFileEncryption.mock.calls[0];
     expect(fid).toBe("file-zk-active");
     expect(isEncFlag).toBe(true);
-    expect(optsArg).toEqual({ expectedVersion: 3 });
+    expect(optsArg).toEqual({ expectedVersion: 3, expectedETag: "etag-zk-v1" });
     expect(cipherB64).not.toContain("Merged Confidential Architecture v4");
 
     const decryptedVerify = await SyncCryptoGateway.decryptInbound({
@@ -574,6 +574,279 @@ describe("useAIStream — Pre-Stream ZK Vault Bridge, Turn Mutations & Persisten
       fileId: "file-zk-active",
       action: "updated",
       postTurnEtag: "etag-zk-v4",
+    });
+  });
+
+  it("prefers coherent server OCC token pair on vault_file_commit_required without mixing stale local version and server etag, and records consistent baseVersion", async () => {
+    const masterKey = new Uint8Array(32);
+    crypto.getRandomValues(masterKey);
+    sessionKeyStore.setMasterKey(masterKey);
+
+    // Seed two local encrypted files with stale local version/etag to verify coherent server-pair precedence:
+    // never mix a stale local existingFile.version with an authoritative server commitEvt.expectedEtag.
+    const seededEnc = await SyncCryptoGateway.encryptOutbound(
+      "file-zk-local-seeded",
+      "# Local v3",
+      userId,
+    );
+    await indexedDBManager.saveFile(
+      {
+        id: "file-zk-local-seeded",
+        title: "seeded.md",
+        content: seededEnc.ciphertextBase64,
+        etag: "etag-local-old",
+        version: 3,
+        parentFolderId: null,
+        isFolder: false,
+        isEncrypted: true,
+        encryptionMetadata: seededEnc.encryptionMetadata,
+        localRevision: 2,
+        lastModified: Date.now(),
+        lastSyncedAt: Date.now(),
+        isDirty: false,
+      },
+      userId,
+    );
+    const seededEtagOnlyEnc = await SyncCryptoGateway.encryptOutbound(
+      "file-zk-etag-only",
+      "# Local v3 Etag Only",
+      userId,
+    );
+    await indexedDBManager.saveFile(
+      {
+        id: "file-zk-etag-only",
+        title: "etag-only.md",
+        content: seededEtagOnlyEnc.ciphertextBase64,
+        etag: "etag-local-stale",
+        version: 3,
+        parentFolderId: null,
+        isFolder: false,
+        isEncrypted: true,
+        encryptionMetadata: seededEtagOnlyEnc.encryptionMetadata,
+        localRevision: 2,
+        lastModified: Date.now(),
+        lastSyncedAt: Date.now(),
+        isDirty: false,
+      },
+      userId,
+    );
+
+    mockToggleFileEncryption
+      .mockResolvedValueOnce({
+        success: true,
+        version: 6,
+        etag: "etag-ledger-v6",
+      })
+      .mockResolvedValueOnce({
+        success: true,
+        version: 10,
+        etag: "etag-seeded-v10",
+      })
+      .mockResolvedValueOnce({
+        success: true,
+        version: 8,
+        etag: "etag-only-v8",
+      });
+
+    let capturedOpts: StreamHandlerOptions | null = null;
+    let capturedTurnId = "";
+    mockConsumeAgentStream.mockImplementationOnce(async (opts: StreamHandlerOptions) => {
+      capturedOpts = opts;
+      capturedTurnId = opts.payload?.turnId ?? "";
+      opts.onStart?.({
+        type: "start",
+        sessionId: "s-occ-vault",
+        threadId: opts.payload?.threadId ?? "t-occ-vault",
+        operationId: "op-occ-vault",
+      });
+    });
+
+    const { editor } = createInMemoryEditor("# Active Unrelated Doc");
+    const { result } = renderHook(() =>
+      useAIStream({
+        fileId: "file-other-active",
+        workspaceId: VALID_WS_UUID,
+        userId,
+        editor,
+      }),
+    );
+
+    await act(async () => {
+      await result.current.startAgentSession("Commit encrypted ledger and closed doc");
+    });
+
+    // Case A: Closed encrypted decisions.ledger.json NOT in local IndexedDB -> uses frame expectedVersion & expectedEtag
+    await act(async () => {
+      await capturedOpts?.onVaultFileCommitRequired?.({
+        type: "vault_file_commit_required",
+        fileId: "file-ledger-closed",
+        relativePath: "decisions.ledger.json",
+        mergedContent: '{"schemaVersion":"2.1.0","nodes":{}}',
+        expectedVersion: 5,
+        expectedEtag: "etag-ledger-server-v5",
+      });
+    });
+
+    // Case B: Local file present in IDB + frame carries coherent server OCC pair -> prefers authoritative server pair
+    await act(async () => {
+      await capturedOpts?.onVaultFileCommitRequired?.({
+        type: "vault_file_commit_required",
+        fileId: "file-zk-local-seeded",
+        relativePath: "seeded.md",
+        mergedContent: "# Updated v10",
+        expectedVersion: 9,
+        expectedEtag: "etag-server-authoritative",
+      });
+    });
+
+    // Case C: Local file present in IDB + frame carries ONLY newer server expectedEtag -> omits mismatched local expectedVersion
+    await act(async () => {
+      await capturedOpts?.onVaultFileCommitRequired?.({
+        type: "vault_file_commit_required",
+        fileId: "file-zk-etag-only",
+        relativePath: "etag-only.md",
+        mergedContent: "# Updated via server etag",
+        expectedEtag: "etag-server-newer",
+      });
+    });
+
+    expect(mockToggleFileEncryption).toHaveBeenCalledTimes(3);
+    expect(mockToggleFileEncryption.mock.calls[0][0]).toBe("file-ledger-closed");
+    expect(mockToggleFileEncryption.mock.calls[0][4]).toEqual({
+      expectedVersion: 5,
+      expectedETag: "etag-ledger-server-v5",
+    });
+
+    expect(mockToggleFileEncryption.mock.calls[1][0]).toBe("file-zk-local-seeded");
+    expect(mockToggleFileEncryption.mock.calls[1][4]).toEqual({
+      expectedVersion: 9,
+      expectedETag: "etag-server-authoritative",
+    });
+
+    expect(mockToggleFileEncryption.mock.calls[2][0]).toBe("file-zk-etag-only");
+    expect(mockToggleFileEncryption.mock.calls[2][4]).toEqual({
+      expectedETag: "etag-server-newer",
+    });
+
+    const turnOps = await indexedDBManager.getOperationsByWorkspaceTurn(
+      VALID_WS_UUID,
+      capturedTurnId,
+    );
+    const ledgerOp = turnOps.find((op) => op.fileId === "file-ledger-closed");
+    expect(ledgerOp?.baseVersion).toBe(5);
+    const seededOp = turnOps.find((op) => op.fileId === "file-zk-local-seeded");
+    expect(seededOp?.baseVersion).toBe(9);
+  });
+
+  it("handles vault_file_commit_required RPC conflict without overwriting IDB as synced, marks IDBOperation failed, sets isConflict/error, and preserves active editor content", async () => {
+    const masterKey = new Uint8Array(32);
+    crypto.getRandomValues(masterKey);
+    sessionKeyStore.setMasterKey(masterKey);
+
+    const initialEnc = await SyncCryptoGateway.encryptOutbound(
+      "file-zk-conflict",
+      "# Original Protected Text",
+      userId,
+    );
+    await indexedDBManager.saveFile(
+      {
+        id: "file-zk-conflict",
+        title: "conflict-secret.md",
+        content: initialEnc.ciphertextBase64,
+        etag: "etag-zk-v3",
+        version: 3,
+        parentFolderId: null,
+        isFolder: false,
+        isEncrypted: true,
+        encryptionMetadata: initialEnc.encryptionMetadata,
+        localRevision: 4,
+        lastModified: Date.now(),
+        lastSyncedAt: Date.now(),
+        isDirty: false,
+      },
+      userId,
+    );
+
+    mockToggleFileEncryption.mockResolvedValueOnce({
+      success: false,
+      status: "conflict",
+      statusCode: 409,
+      error: "OCC version mismatch on encrypted file",
+    });
+
+    let capturedOpts: StreamHandlerOptions | null = null;
+    let capturedTurnId = "";
+    mockConsumeAgentStream.mockImplementationOnce(async (opts: StreamHandlerOptions) => {
+      capturedOpts = opts;
+      capturedTurnId = opts.payload?.turnId ?? "";
+      opts.onStart?.({
+        type: "start",
+        sessionId: "s-zk-conflict",
+        threadId: opts.payload?.threadId ?? "t-zk-conflict",
+        operationId: "op-zk-conflict",
+      });
+    });
+
+    const onError = vi.fn();
+    const { editor, getContent, setValueCalls } = createInMemoryEditor("# Original Protected Text");
+    const { result } = renderHook(() =>
+      useAIStream({
+        fileId: "file-zk-conflict",
+        workspaceId: VALID_WS_UUID,
+        userId,
+        editor,
+        isEncrypted: true,
+        allowAIOnEncryptedFiles: true,
+        onError,
+      }),
+    );
+
+    await act(async () => {
+      await result.current.startAgentSession("Attempt conflicting vault commit");
+    });
+
+    await act(async () => {
+      await capturedOpts?.onVaultFileCommitRequired?.({
+        type: "vault_file_commit_required",
+        fileId: "file-zk-conflict",
+        relativePath: "conflict-secret.md",
+        mergedContent: "# Stale Overwrite That Must Be Rejected",
+        expectedVersion: 3,
+        expectedEtag: "etag-zk-v3",
+      });
+    });
+
+    // Conflict flag, error surfaced, onError notified, editor buffer untouched, no turn mutation recorded
+    expect(result.current.isConflict).toBe(true);
+    expect(result.current.error).toContain("OCC version mismatch on encrypted file");
+    expect(onError).toHaveBeenCalledWith(
+      expect.objectContaining({
+        code: "CONFLICT",
+        status: 409,
+        message: "OCC version mismatch on encrypted file",
+      }),
+    );
+    expect(getContent()).toBe("# Original Protected Text");
+    expect(setValueCalls).toHaveLength(0);
+    expect(result.current.mutatedTurns).toHaveLength(0);
+
+    // Local IDB file MUST retain pre-conflict version, etag, and ciphertext (never overwritten as synced)
+    const idbFile = await indexedDBManager.getFile("file-zk-conflict", userId);
+    expect(idbFile?.version).toBe(3);
+    expect(idbFile?.etag).toBe("etag-zk-v3");
+    expect(idbFile?.content).toBe(initialEnc.ciphertextBase64);
+
+    // Pending IDBOperation MUST be marked failed / unsynced with lastError
+    const turnOps = await indexedDBManager.getOperationsByWorkspaceTurn(
+      VALID_WS_UUID,
+      capturedTurnId,
+    );
+    expect(turnOps).toHaveLength(1);
+    expect(turnOps[0]).toMatchObject({
+      fileId: "file-zk-conflict",
+      status: "failed",
+      synced: false,
+      lastError: "OCC version mismatch on encrypted file",
     });
   });
 

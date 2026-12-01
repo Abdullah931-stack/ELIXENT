@@ -115,10 +115,12 @@ function Harness({
     projectId = "legacy-project-wave42",
     editor,
     onAllHunksAccepted,
+    onOpenDecisionGraph,
 }: {
     projectId?: string;
     editor?: import("@/components/editor/markdown/types").EditorAdapter;
     onAllHunksAccepted?: (updatedContent: string) => void;
+    onOpenDecisionGraph?: (options?: { readonly includeInactive?: boolean }) => void;
 }) {
     const ai = useAIStream({
         fileId: "file-wire-1",
@@ -133,6 +135,10 @@ function Harness({
             isOpen={true}
             status={ai.status}
             currentStage={ai.agentGraphStage}
+            messages={ai.messages}
+            executedNodeIds={ai.executedNodeIds}
+            deferredStaleDecisionIds={ai.deferredStaleDecisionIds}
+            onOpenDecisionGraph={onOpenDecisionGraph}
             activeQuestionQueue={ai.activeQuestionQueue}
             masterDecisionLedger={ai.masterDecisionLedger}
             activeGhostHunks={ai.activeGhostHunks}
@@ -330,5 +336,83 @@ describe("Phase 4 Wave 4.2 Cross-Contract Loopback (AgentChatPanel -> useAIStrea
         });
         expect(docContent).toBe("# Architecture\n\nUpgraded via Phase 4 SSE.");
         expect(onAllHunksAccepted).toHaveBeenCalledWith("# Architecture\n\nUpgraded via Phase 4 SSE.");
+    });
+
+    it("streams CHAT_ONLY transcript messages, 9+1 skipped stage states, and deferredStaleDecisionIds end-to-end across agentRoutes -> useAIStream -> AgentChatPanel", async () => {
+        const onOpenDecisionGraph = vi.fn();
+
+        graphState.chunksToEmit = [
+            {
+                nodeId: "intent_and_scope_router_node",
+                stepIndex: 0,
+                status: "COMPLETED",
+                stateDelta: {},
+            } satisfies Partial<GraphStreamYield>,
+            {
+                nodeId: "direct_response_node",
+                stepIndex: 1,
+                status: "COMPLETED",
+                stateDelta: {
+                    messages: [
+                        {
+                            id: "assistant_chat_only_1",
+                            role: "assistant",
+                            content: "تم التحقق من البنية المعمارية بنجاح <script>alert(1)</script>",
+                            createdAt: "2026-03-01T00:00:05.000Z",
+                        },
+                    ],
+                    deferredStaleDecisionIds: ["dec_stale_leaf_1"],
+                },
+            } satisfies Partial<GraphStreamYield>,
+        ];
+
+        const { container } = render(
+            <Harness onOpenDecisionGraph={onOpenDecisionGraph} />
+        );
+
+        fireEvent.change(screen.getByTestId("agent-prompt-input"), {
+            target: { value: "Summarize current architectural status" },
+        });
+        fireEvent.submit(screen.getByTestId("agent-prompt-form"));
+
+        await waitFor(() => {
+            expect(screen.getByTestId("agent-status-badge").textContent).toContain("completed");
+            expect(screen.getByTestId("agent-message-assistant_chat_only_1")).toBeDefined();
+        });
+
+        // BiDi RTL detection and XSS safety on streamed assistant message
+        const assistantBubble = screen.getByTestId("agent-message-assistant_chat_only_1");
+        expect(assistantBubble.getAttribute("dir")).toBe("rtl");
+        expect(assistantBubble.textContent).toContain("تم التحقق من البنية المعمارية بنجاح");
+        expect(assistantBubble.textContent).toContain("<script>alert(1)</script>");
+        expect(container.querySelector("script")).toBeNull();
+
+        // 9+1 stage indicator: strictly executed stages completed, unexecuted stages skipped
+        expect(
+            screen
+                .getByTestId("agent-stage-intent_and_scope_router_node")
+                .getAttribute("data-stage-state")
+        ).toBe("completed");
+        expect(
+            screen
+                .getByTestId("agent-stage-direct_response_node")
+                .getAttribute("data-stage-state")
+        ).toBe("completed");
+        expect(
+            screen
+                .getByTestId("agent-stage-workspace_mutator_node")
+                .getAttribute("data-stage-state")
+        ).toBe("skipped");
+        expect(
+            screen
+                .getByTestId("agent-stage-post_settlement_viability_gate_node")
+                .getAttribute("data-stage-state")
+        ).toBe("skipped");
+
+        // Non-blocking deferred stale disclosure banner links to DecisionGraph with includeInactive: true
+        const disclosure = screen.getByTestId("agent-deferred-stale-disclosure");
+        expect(disclosure.textContent).toContain("dec_stale_leaf_1");
+        fireEvent.click(screen.getByTestId("agent-inspect-deferred-stale-button"));
+        expect(onOpenDecisionGraph).toHaveBeenCalledWith({ includeInactive: true });
     });
 });

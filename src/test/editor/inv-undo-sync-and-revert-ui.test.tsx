@@ -683,6 +683,9 @@ describe("AgentChatPanel — Revert Turn, Revert Session & ZK Notice Controls (W
   const baseProps = {
     isOpen: true,
     status: "completed" as const,
+    messages: [],
+    executedNodeIds: [],
+    deferredStaleDecisionIds: [],
     selectedSystem2ModelId: "google/gemini-3.8-flash",
     onSelectSystem2Model: vi.fn(),
     permissionMode: "semi_auto" as const,

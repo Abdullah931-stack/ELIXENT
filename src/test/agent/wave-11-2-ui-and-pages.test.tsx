@@ -79,6 +79,10 @@ vi.mock("@/client/rpc-client", () => ({
     signOut: () => mockSignOut(),
     getCreditBalance: () => mockGetUserCreditBalance(),
     getCreditBalanceResult: () => mockGetCreditBalanceResult(),
+    listWorkspacesRpc: vi.fn().mockResolvedValue({ success: true, data: [] }),
+    getFile: vi.fn().mockResolvedValue({ success: false, data: null }),
+    toggleFileEncryption: vi.fn().mockResolvedValue({ success: true }),
+    updateFileContent: vi.fn().mockResolvedValue({ success: true }),
 }));
 
 // ============================================================================
@@ -241,6 +245,9 @@ vi.mock("@/hooks/use-editor-orchestrator", () => ({
         aiStatus: "idle",
         aiError: null,
         agentGraphStage: null,
+        agentMessages: [],
+        executedNodeIds: [],
+        deferredStaleDecisionIds: [],
         activeQuestionQueue: [],
         masterDecisionLedger: [],
         activeGhostHunks: [],
@@ -296,6 +303,11 @@ import { AIStreamStatus } from "@/components/editor/ai-stream-status";
 import DashboardPage from "@/client/routes/dashboard-page";
 import AccountPage from "@/client/routes/account-page";
 import EditorPage from "@/client/routes/editor-page";
+import {
+    WorkspaceTabsProvider,
+    useWorkspaceTabs,
+    type WorkspaceTabsContextValue,
+} from "@/components/editor/workspace-tab-bar";
 import { TIER_LIMITS } from "@/config/tiers.config";
 import { MICRO_PER_CREDIT } from "@/lib/metering/constants";
 
@@ -604,7 +616,8 @@ describe("Phase 11 — Wave 11.2 UI Components & Orchestration Suite", () => {
             expect(screen.getByText("AI Architectural Credits")).toBeDefined();
             expect(screen.getByText("50% available")).toBeDefined();
             const span = screen.getByText(new RegExp(`/ ${TIER_LIMITS.free.creditsDisplay.toLocaleString()} Credits`));
-            expect(span.parentElement?.textContent?.replace(/\s+/g, " ").trim()).toContain("25 / 50 Credits");
+            expect(span.parentElement?.textContent?.replace(/\s+/g, " ").trim()).toBe("25.00 / 50 Credits");
+            expect(span.parentElement?.getAttribute("title")).toBe("25.000000");
         });
 
         it("renders Pro tier credit allocation and handles 0 balance safely", async () => {
@@ -621,7 +634,8 @@ describe("Phase 11 — Wave 11.2 UI Components & Orchestration Suite", () => {
             });
             expect(screen.getByText("0% available")).toBeDefined();
             const span = screen.getByText(new RegExp(`/ ${TIER_LIMITS.pro.creditsDisplay.toLocaleString()} Credits`));
-            expect(span.parentElement?.textContent?.replace(/\s+/g, " ").trim()).toContain("0 / 1,000 Credits");
+            expect(span.parentElement?.textContent?.replace(/\s+/g, " ").trim()).toBe("0.00 / 1,000 Credits");
+            expect(span.parentElement?.getAttribute("title")).toBe("0.000000");
         });
 
         it("renders Ultra tier credit allocation with the Ultra badge indicator", async () => {
@@ -641,7 +655,8 @@ describe("Phase 11 — Wave 11.2 UI Components & Orchestration Suite", () => {
             expect(screen.getByText("✦")).toBeDefined();
             expect(screen.getByText("100% available")).toBeDefined();
             const span = screen.getByText(new RegExp(`/ ${TIER_LIMITS.ultra.creditsDisplay.toLocaleString()} Credits`));
-            expect(span.parentElement?.textContent?.replace(/\s+/g, " ").trim()).toContain("3,500 / 3,500 Credits");
+            expect(span.parentElement?.textContent?.replace(/\s+/g, " ").trim()).toBe("3,500.00 / 3,500 Credits");
+            expect(span.parentElement?.getAttribute("title")).toBe("3,500.000000");
         });
 
         it("clamps percentage remaining to 100% when balance exceeds tier limits", async () => {
@@ -659,8 +674,33 @@ describe("Phase 11 — Wave 11.2 UI Components & Orchestration Suite", () => {
                 expect(screen.getByText("100% available")).toBeDefined();
             });
             const span = screen.getByText(new RegExp(`/ ${TIER_LIMITS.free.creditsDisplay.toLocaleString()} Credits`));
-            expect(span.parentElement?.textContent?.replace(/\s+/g, " ").trim()).toContain("150 / 50 Credits");
+            expect(span.parentElement?.textContent?.replace(/\s+/g, " ").trim()).toBe("150.00 / 50 Credits");
+            expect(span.parentElement?.getAttribute("title")).toBe("150.000000");
         });
+
+        it.each([
+            [BigInt(48_556_400), "48.5564 / 50 Credits", "48.556400", "97% available"],
+            [BigInt(49_999_999), "49.9999 / 50 Credits", "49.999999", "100% available"],
+            [BigInt(250_000), "0.25 / 50 Credits", "0.250000", "1% available"],
+        ])(
+            "renders fractional micro-credit balance %s without integer truncation (%s, tooltip %s, %s)",
+            async (balanceMicro, expectedDisplay, expectedTooltip, expectedPct) => {
+                mockGetServerUser.mockResolvedValue({ id: "user-free-frac" });
+                mockGetUserProfile.mockResolvedValue({
+                    data: { displayName: "Fractional User", tier: "free" },
+                });
+                mockGetUserCreditBalance.mockResolvedValue(balanceMicro);
+
+                render(<DashboardPage />);
+
+                await waitFor(() => {
+                    expect(screen.getByText(expectedPct)).toBeDefined();
+                });
+                const span = screen.getByText(new RegExp(`/ ${TIER_LIMITS.free.creditsDisplay.toLocaleString()} Credits`));
+                expect(span.parentElement?.textContent?.replace(/\s+/g, " ").trim()).toBe(expectedDisplay);
+                expect(span.parentElement?.getAttribute("title")).toBe(expectedTooltip);
+            }
+        );
 
         it("clamps percentage remaining to 0% when balance is negative", async () => {
             mockGetServerUser.mockResolvedValue({ id: "user-deficit" });
@@ -765,12 +805,41 @@ describe("Phase 11 — Wave 11.2 UI Components & Orchestration Suite", () => {
             expect(screen.getByText("Micro-Credit Metered AI Settlement")).toBeDefined();
             expect(screen.getByText("FREE")).toBeDefined();
             expect(screen.getByText("100% remaining")).toBeDefined();
+            const balanceEl = screen.getByText("50.00 / 50 Credits");
+            expect(balanceEl.getAttribute("title")).toBe("50.000000");
             expect(screen.getByText("Allocation resets each monthly billing cycle")).toBeDefined();
 
             // Check embedded security and OCR settings cards
             expect(screen.getByTestId("vault-security-card")).toBeDefined();
             expect(screen.getByTestId("ocr-settings-card")).toBeDefined();
         });
+
+        it.each([
+            [BigInt(48_556_400), "48.5564 / 50 Credits", "48.556400", "97% remaining"],
+            [BigInt(49_999_999), "49.9999 / 50 Credits", "49.999999", "100% remaining"],
+            [BigInt(250_000), "0.25 / 50 Credits", "0.250000", "1% remaining"],
+        ])(
+            "renders fractional micro-credit balance %s on AccountPage with exact 6-decimal tooltip (%s, %s, %s)",
+            async (balanceMicro, expectedDisplay, expectedTooltip, expectedPct) => {
+                mockGetServerUser.mockResolvedValue({ id: "user-acc-frac" });
+                mockGetUserProfile.mockResolvedValue({
+                    data: {
+                        displayName: "Fractional Account User",
+                        email: "frac@example.com",
+                        tier: "free",
+                    },
+                });
+                mockGetUserCreditBalance.mockResolvedValue(balanceMicro);
+
+                render(<AccountPage />);
+
+                await waitFor(() => {
+                    expect(screen.getByText(expectedPct)).toBeDefined();
+                });
+                const balanceEl = screen.getByText(expectedDisplay);
+                expect(balanceEl.getAttribute("title")).toBe(expectedTooltip);
+            }
+        );
 
         it("renders both Pro and Ultra upgrade buttons for Free tier users", async () => {
             mockGetServerUser.mockResolvedValue({ id: "user-acc-free-upgrade" });
@@ -1190,6 +1259,75 @@ describe("Phase 11 — Wave 11.2 UI Components & Orchestration Suite", () => {
             fireEvent.click(screen.getByTestId("agent-resume-task-button"));
             await waitFor(() => {
                 expect(resumeCreditsMock).toHaveBeenCalledTimes(1);
+            });
+        });
+
+        it("forwards agentMessages, executedNodeIds, deferredStaleDecisionIds, and WorkspaceTabsContext openDecisionGraph into AgentChatPanel", async () => {
+            let capturedTabsCtx!: WorkspaceTabsContextValue;
+            function TabsProbe() {
+                capturedTabsCtx = useWorkspaceTabs();
+                return null;
+            }
+
+            mockOrchestratorData = {
+                aiStatus: "completed",
+                agentGraphStage: "direct_response_node",
+                agentMessages: [
+                    {
+                        id: "user_w6",
+                        role: "user",
+                        content: "Check stale decisions",
+                        createdAt: "2026-03-01T00:00:00.000Z",
+                    },
+                    {
+                        id: "assistant_w6",
+                        role: "assistant",
+                        content: "Completed review with 1 deferred stale decision.",
+                        createdAt: "2026-03-01T00:00:01.000Z",
+                    },
+                ],
+                executedNodeIds: ["intent_and_scope_router_node", "direct_response_node"],
+                deferredStaleDecisionIds: ["dec_stale_editor_1"],
+            };
+
+            render(
+                <WorkspaceTabsProvider>
+                    <TabsProbe />
+                    <EditorPage />
+                </WorkspaceTabsProvider>
+            );
+            await waitFor(() => {
+                expect(mockGetClientUser).toHaveBeenCalled();
+            });
+
+            fireEvent.click(screen.getByTestId("ai-toolbar-agent-toggle"));
+            await waitFor(() => {
+                expect(screen.getByTestId("agent-chat-panel")).toBeDefined();
+            });
+
+            expect(screen.getByTestId("agent-message-user_w6").textContent).toContain("Check stale decisions");
+            expect(screen.getByTestId("agent-message-assistant_w6").textContent).toContain(
+                "Completed review with 1 deferred stale decision."
+            );
+            expect(
+                screen
+                    .getByTestId("agent-stage-direct_response_node")
+                    .getAttribute("data-stage-state")
+            ).toBe("completed");
+            expect(
+                screen
+                    .getByTestId("agent-stage-workspace_mutator_node")
+                    .getAttribute("data-stage-state")
+            ).toBe("skipped");
+
+            expect(screen.getByTestId("agent-deferred-stale-disclosure").textContent).toContain(
+                "dec_stale_editor_1"
+            );
+            expect(capturedTabsCtx.isDecisionGraphOpen).toBe(false);
+            fireEvent.click(screen.getByTestId("agent-inspect-deferred-stale-button"));
+            await waitFor(() => {
+                expect(capturedTabsCtx.isDecisionGraphOpen).toBe(true);
+                expect(capturedTabsCtx.decisionGraphInitialIncludeInactive).toBe(true);
             });
         });
     });

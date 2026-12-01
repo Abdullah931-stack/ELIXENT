@@ -11,7 +11,7 @@
 import React from "react";
 import { describe, it, expect, vi, beforeEach } from "vitest";
 import { render, screen, fireEvent, waitFor, renderHook, act } from "@testing-library/react";
-import { HITLQuestionCard, type HITLQuestionItem } from "@/components/agent/hitl-question-card";
+import { HITLQuestionCard, HITL_PAGE_SIZE, type HITLQuestionItem } from "@/components/agent/hitl-question-card";
 import { AgentChatPanel } from "@/components/agent/chat-panel";
 import { AIToolbar } from "@/components/editor/ai-toolbar";
 import type { ATMSDecisionNode } from "@/core/agent/atms/dag";
@@ -344,10 +344,284 @@ describe("Phase 11 — Wave 11.1 UI Components & Orchestration Suite", () => {
             const submitBtn = screen.getByTestId("hitl-submit-button");
             expect(submitBtn.hasAttribute("disabled")).toBe(true);
         });
+
+        it("paginates up to 12 queued questions at 5/page, preserves answers & notes across pages, auto-jumps to the first errored page, and resets pageIndex when batchKey changes", async () => {
+            expect(HITL_PAGE_SIZE).toBe(5);
+            const twelveQuestions: HITLQuestionItem[] = Array.from({ length: 12 }, (_, idx) => ({
+                questionId: `q_batch_${idx + 1}`,
+                topicSlug: `topic_${idx + 1}`,
+                questionPrompt: `Clarification question ${idx + 1}?`,
+                options: [
+                    { optionKey: "opt_a", neutralSummary: `Option A for Q${idx + 1}` },
+                    { optionKey: "opt_b", neutralSummary: `Option B for Q${idx + 1}` },
+                ],
+            }));
+
+            const onSubmit = vi.fn();
+            const { rerender } = render(
+                <HITLQuestionCard questions={twelveQuestions} onSubmit={onSubmit} />
+            );
+
+            // Page 1 renders items 1..5
+            expect(screen.getByTestId("hitl-pagination-indicator").textContent).toBe("Page 1 of 3");
+            expect(screen.getByTestId("hitl-question-item-q_batch_1")).toBeDefined();
+            expect(screen.getByTestId("hitl-question-item-q_batch_5")).toBeDefined();
+            expect(screen.queryByTestId("hitl-question-item-q_batch_6")).toBeNull();
+
+            // Answer all 5 questions on Page 1 and enter custom notes on Q1
+            for (let i = 1; i <= 5; i++) {
+                fireEvent.click(screen.getByTestId(`hitl-option-q_batch_${i}-opt_a`));
+            }
+            fireEvent.change(screen.getByTestId("hitl-custom-notes-q_batch_1"), {
+                target: { value: "Keep Q1 notes across pages" },
+            });
+            expect(screen.getByTestId("hitl-progress-badge").textContent).toBe("5/12 answered");
+
+            // Navigate to Page 2 (items 6..10) and answer all 5
+            fireEvent.click(screen.getByTestId("hitl-pagination-next"));
+            expect(screen.getByTestId("hitl-pagination-indicator").textContent).toBe("Page 2 of 3");
+            expect(screen.getByTestId("hitl-question-item-q_batch_6")).toBeDefined();
+            expect(screen.getByTestId("hitl-question-item-q_batch_10")).toBeDefined();
+            for (let i = 6; i <= 10; i++) {
+                fireEvent.click(screen.getByTestId(`hitl-option-q_batch_${i}-opt_b`));
+            }
+            expect(screen.getByTestId("hitl-progress-badge").textContent).toBe("10/12 answered");
+
+            // Navigate back to Page 1 -> verify Q1 selection and notes persisted
+            fireEvent.click(screen.getByTestId("hitl-pagination-prev"));
+            expect(screen.getByTestId("hitl-pagination-indicator").textContent).toBe("Page 1 of 3");
+            expect(
+                (screen.getByTestId("hitl-custom-notes-q_batch_1") as HTMLTextAreaElement).value
+            ).toBe("Keep Q1 notes across pages");
+            expect(
+                (
+                    screen
+                        .getByTestId("hitl-option-q_batch_1-opt_a")
+                        .querySelector("input[type='radio']") as HTMLInputElement
+                ).checked
+            ).toBe(true);
+
+            // Submitting while Page 3 (Q11, Q12) is unanswered blocks submit and auto-jumps to Page 3
+            fireEvent.submit(screen.getByTestId("hitl-question-card"));
+            expect(onSubmit).not.toHaveBeenCalled();
+            expect(screen.getByTestId("hitl-pagination-indicator").textContent).toBe("Page 3 of 3");
+            expect(screen.getByTestId("hitl-question-error-q_batch_11")).toBeDefined();
+            expect(screen.getByTestId("hitl-question-item-q_batch_12")).toBeDefined();
+
+            // Answer Q11 & Q12 and submit -> all 12 answers validated and submitted
+            fireEvent.click(screen.getByTestId("hitl-option-q_batch_11-opt_a"));
+            fireEvent.click(screen.getByTestId("hitl-option-q_batch_12-opt_b"));
+            expect(screen.getByTestId("hitl-progress-badge").textContent).toBe("12/12 answered");
+
+            fireEvent.submit(screen.getByTestId("hitl-question-card"));
+            await waitFor(() => {
+                expect(onSubmit).toHaveBeenCalledTimes(1);
+            });
+            const submittedAnswers = onSubmit.mock.calls[0][0].answers;
+            expect(submittedAnswers).toHaveLength(12);
+            expect(submittedAnswers[0]).toMatchObject({
+                questionId: "q_batch_1",
+                selectedOptionKey: "opt_a",
+                customNotes: "Keep Q1 notes across pages",
+            });
+            expect(submittedAnswers[5]).toMatchObject({
+                questionId: "q_batch_6",
+                selectedOptionKey: "opt_b",
+            });
+            expect(submittedAnswers[11]).toMatchObject({
+                questionId: "q_batch_12",
+                selectedOptionKey: "opt_b",
+            });
+
+            // Multi-wave batchKey change resets pageIndex from Page 3 back to Page 1
+            const nextWaveBatch: HITLQuestionItem[] = Array.from({ length: 6 }, (_, idx) => ({
+                questionId: `q_wave2_${idx + 1}`,
+                topicSlug: `wave2_topic_${idx + 1}`,
+                questionPrompt: `Wave 2 question ${idx + 1}?`,
+                options: [
+                    { optionKey: "opt_x", neutralSummary: "Option X" },
+                    { optionKey: "opt_y", neutralSummary: "Option Y" },
+                ],
+            }));
+            rerender(<HITLQuestionCard questions={nextWaveBatch} onSubmit={onSubmit} />);
+            expect(screen.getByTestId("hitl-pagination-indicator").textContent).toBe("Page 1 of 2");
+            expect(screen.getByTestId("hitl-question-item-q_wave2_1")).toBeDefined();
+        });
+
+        it("supports non-destructive guarded option pruning ('Show all options' for |C_out|>=2) and direct Candidate badge display (|C_out|<=1)", async () => {
+            const onSubmit = vi.fn();
+            const guardedQuestions: HITLQuestionItem[] = [
+                {
+                    questionId: "q_pruned",
+                    topicSlug: "conformal-pruned",
+                    questionPrompt: "Select cache topology:",
+                    options: [
+                        {
+                            optionKey: "opt_redis",
+                            neutralSummary: "Redis Cluster",
+                            technicalConstraints: ["Requires managed Redis endpoint"],
+                        },
+                        { optionKey: "opt_memcached", neutralSummary: "Memcached Pool" },
+                        { optionKey: "opt_inmem", neutralSummary: "Process Memory LRU" },
+                        { optionKey: "opt_disk", neutralSummary: "Local Disk Cache" },
+                    ],
+                    primaryOptionKeys: ["opt_redis", "opt_memcached"],
+                    collapsedOptionKeys: ["opt_inmem", "opt_disk"],
+                },
+                {
+                    questionId: "q_candidate_unpruned",
+                    topicSlug: "candidate-badge",
+                    questionPrompt: "Select serialization format:",
+                    options: [
+                        { optionKey: "opt_json", neutralSummary: "JSON" },
+                        { optionKey: "opt_cbor", neutralSummary: "CBOR" },
+                        { optionKey: "opt_proto", neutralSummary: "Protobuf" },
+                    ],
+                    candidateBadgeOptionKeys: ["opt_cbor"],
+                },
+            ];
+
+            render(<HITLQuestionCard questions={guardedQuestions} onSubmit={onSubmit} />);
+
+            // |C_out| >= 2: primary options + technicalConstraints visible; collapsed options hidden behind toggle
+            expect(screen.getByTestId("hitl-option-q_pruned-opt_redis")).toBeDefined();
+            expect(screen.getByTestId("hitl-option-constraints-q_pruned-opt_redis").textContent).toContain(
+                "Requires managed Redis endpoint"
+            );
+            expect(screen.getByTestId("hitl-option-q_pruned-opt_memcached")).toBeDefined();
+            expect(screen.queryByTestId("hitl-option-q_pruned-opt_inmem")).toBeNull();
+            expect(screen.queryByTestId("hitl-option-q_pruned-opt_disk")).toBeNull();
+
+            const toggleBtn = screen.getByTestId("hitl-show-all-options-q_pruned");
+            expect(toggleBtn.getAttribute("aria-expanded")).toBe("false");
+            expect(toggleBtn.textContent).toContain("Show all options (2 more)");
+
+            // Expanding reveals collapsed options marked outside-conformal and selectable
+            fireEvent.click(toggleBtn);
+            expect(toggleBtn.getAttribute("aria-expanded")).toBe("true");
+            const outsideOpt = screen.getByTestId("hitl-option-q_pruned-opt_inmem");
+            expect(outsideOpt.getAttribute("data-outside-conformal")).toBe("true");
+            expect(outsideOpt.textContent).toContain("Outside conformal set");
+
+            // |C_out| <= 1: all options rendered directly with Candidate badge on candidateBadgeOptionKeys
+            expect(screen.queryByTestId("hitl-show-all-options-q_candidate_unpruned")).toBeNull();
+            expect(screen.getByTestId("hitl-option-q_candidate_unpruned-opt_json")).toBeDefined();
+            expect(screen.getByTestId("hitl-option-q_candidate_unpruned-opt_cbor")).toBeDefined();
+            expect(screen.getByTestId("hitl-option-q_candidate_unpruned-opt_proto")).toBeDefined();
+            expect(screen.getByTestId("hitl-candidate-badge-q_candidate_unpruned-opt_cbor").textContent).toBe(
+                "Candidate"
+            );
+            expect(screen.queryByTestId("hitl-candidate-badge-q_candidate_unpruned-opt_json")).toBeNull();
+
+            // Select an outside-conformal option on q_pruned and submit -> preserves exact optionKey
+            fireEvent.click(outsideOpt);
+            fireEvent.click(screen.getByTestId("hitl-option-q_candidate_unpruned-opt_cbor"));
+            fireEvent.submit(screen.getByTestId("hitl-question-card"));
+
+            await waitFor(() => {
+                expect(onSubmit).toHaveBeenCalledWith({
+                    answers: [
+                        {
+                            questionId: "q_pruned",
+                            selectedOptionKey: "opt_inmem",
+                            overrideReason: "REQUIREMENT_PIVOT",
+                        },
+                        {
+                            questionId: "q_candidate_unpruned",
+                            selectedOptionKey: "opt_cbor",
+                            overrideReason: "REQUIREMENT_PIVOT",
+                        },
+                    ],
+                });
+            });
+        });
+
+        it("renders overrideReason selector on override prompts with REQUIREMENT_PIVOT default and forwards MODEL_ASSESSMENT_ERROR when chosen", async () => {
+            const onSubmit = vi.fn();
+            const overrideQuestions: HITLQuestionItem[] = [
+                {
+                    questionId: "q_override_explicit",
+                    topicSlug: "auth-strategy",
+                    questionPrompt: "Override prior JWT session strategy?",
+                    isOverridePrompt: true,
+                    options: [
+                        { optionKey: "confirm_override", neutralSummary: "Override with opaque cookies" },
+                        { optionKey: "preserve_prior", neutralSummary: "Keep prior JWT sessions" },
+                    ],
+                },
+                {
+                    questionId: "antidomino_dec_prior_99",
+                    topicSlug: "db-engine",
+                    questionPrompt: "Override prior database decision?",
+                    options: [
+                        { optionKey: "confirm_override", neutralSummary: "Switch to PostgreSQL" },
+                        { optionKey: "preserve_prior", neutralSummary: "Keep SQLite" },
+                    ],
+                },
+                {
+                    questionId: "q_regular_non_override",
+                    topicSlug: "logging-level",
+                    questionPrompt: "Choose default log verbosity:",
+                    isOverridePrompt: false,
+                    options: [
+                        { optionKey: "opt_info", neutralSummary: "INFO" },
+                        { optionKey: "opt_debug", neutralSummary: "DEBUG" },
+                    ],
+                },
+            ];
+
+            render(<HITLQuestionCard questions={overrideQuestions} onSubmit={onSubmit} />);
+
+            // Both override questions render overrideReason radiogroup; regular question does not
+            expect(screen.getByTestId("hitl-override-reason-q_override_explicit")).toBeDefined();
+            expect(screen.getByTestId("hitl-override-reason-antidomino_dec_prior_99")).toBeDefined();
+            expect(screen.queryByTestId("hitl-override-reason-q_regular_non_override")).toBeNull();
+
+            // Default selection on override prompts is REQUIREMENT_PIVOT
+            const defaultPivotRadio = screen
+                .getByTestId("hitl-override-reason-q_override_explicit-REQUIREMENT_PIVOT")
+                .querySelector("input[type='radio']") as HTMLInputElement;
+            expect(defaultPivotRadio.checked).toBe(true);
+
+            // Switch second override prompt to MODEL_ASSESSMENT_ERROR
+            fireEvent.click(
+                screen.getByTestId("hitl-override-reason-antidomino_dec_prior_99-MODEL_ASSESSMENT_ERROR")
+            );
+
+            fireEvent.click(screen.getByTestId("hitl-option-q_override_explicit-confirm_override"));
+            fireEvent.click(screen.getByTestId("hitl-option-antidomino_dec_prior_99-confirm_override"));
+            fireEvent.click(screen.getByTestId("hitl-option-q_regular_non_override-opt_info"));
+
+            fireEvent.submit(screen.getByTestId("hitl-question-card"));
+            await waitFor(() => {
+                expect(onSubmit).toHaveBeenCalledWith({
+                    answers: [
+                        {
+                            questionId: "q_override_explicit",
+                            selectedOptionKey: "confirm_override",
+                            overrideReason: "REQUIREMENT_PIVOT",
+                        },
+                        {
+                            questionId: "antidomino_dec_prior_99",
+                            selectedOptionKey: "confirm_override",
+                            overrideReason: "MODEL_ASSESSMENT_ERROR",
+                        },
+                        {
+                            questionId: "q_regular_non_override",
+                            selectedOptionKey: "opt_info",
+                            overrideReason: "REQUIREMENT_PIVOT",
+                        },
+                    ],
+                });
+            });
+        });
     });
 
     describe("2. AgentChatPanel Component", () => {
         const makeRequiredPanelProps = () => ({
+            messages: [] as ReadonlyArray<import("@/core/agent/reducers").AgentConversationMessage>,
+            executedNodeIds: [] as ReadonlyArray<string>,
+            deferredStaleDecisionIds: [] as ReadonlyArray<string>,
             selectedSystem2ModelId: "google/gemini-3.8-flash",
             onSelectSystem2Model: vi.fn(),
             permissionMode: "safe" as const,
@@ -368,57 +642,162 @@ describe("Phase 11 — Wave 11.1 UI Components & Orchestration Suite", () => {
             expect(container.firstChild).toBeNull();
         });
 
-        it("computes 7-stage pipeline states accurately across status and node aliases", () => {
+        it("computes canonical 9+1 stage pipeline states accurately across status, node aliases, skipped paths, PSVG, and failed/aborted states", () => {
             const { rerender } = render(
                 <AgentChatPanel
                     status="running_graph"
                     currentStage="confidence_classifier_node"
                     {...makeRequiredPanelProps()}
+                    executedNodeIds={[
+                        "intent_and_scope_router_node",
+                        "search_discovery_node",
+                        "assumption_extractor_node",
+                    ]}
                     onStartSession={vi.fn()}
                     onResumeInterrupt={vi.fn()}
                 />
             );
 
-            // Stage 4 (classifier) is index 3: stages 1-3 completed, stage 4 active, stages 5-7 upcoming
-            expect(screen.getByTestId("agent-stage-orchestrator").getAttribute("data-stage-state")).toBe("completed");
-            expect(screen.getByTestId("agent-stage-search").getAttribute("data-stage-state")).toBe("completed");
-            expect(screen.getByTestId("agent-stage-assumptions_jev").getAttribute("data-stage-state")).toBe("completed");
-            expect(screen.getByTestId("agent-stage-classifier").getAttribute("data-stage-state")).toBe("active");
-            expect(screen.getByTestId("agent-stage-ledger").getAttribute("data-stage-state")).toBe("upcoming");
+            // Stage 5 (jev_conformal_scorer_node via alias confidence_classifier_node):
+            // executed stages 1-3 completed, unexecuted earlier stage 4 skipped, stage 5 active, later stages upcoming
+            expect(
+                screen.getByTestId("agent-stage-intent_and_scope_router_node").getAttribute("data-stage-state")
+            ).toBe("completed");
+            expect(
+                screen.getByTestId("agent-stage-search_discovery_node").getAttribute("data-stage-state")
+            ).toBe("completed");
+            expect(
+                screen.getByTestId("agent-stage-assumption_extractor_node").getAttribute("data-stage-state")
+            ).toBe("completed");
+            expect(
+                screen.getByTestId("agent-stage-conflict_and_weight_gate_node").getAttribute("data-stage-state")
+            ).toBe("skipped");
+            expect(
+                screen.getByTestId("agent-stage-jev_conformal_scorer_node").getAttribute("data-stage-state")
+            ).toBe("active");
+            expect(
+                screen.getByTestId("agent-stage-ledger_commit_node").getAttribute("data-stage-state")
+            ).toBe("upcoming");
 
-            // awaiting_hitl -> Stage 6 (hitl_interrupt) is active
+            // awaiting_hitl -> hitl_clarification_node is active
             rerender(
                 <AgentChatPanel
                     status="awaiting_hitl"
                     {...makeRequiredPanelProps()}
+                    executedNodeIds={["intent_and_scope_router_node", "jev_conformal_scorer_node"]}
                     onStartSession={vi.fn()}
                     onResumeInterrupt={vi.fn()}
                 />
             );
-            expect(screen.getByTestId("agent-stage-hitl_interrupt").getAttribute("data-stage-state")).toBe("active");
-            expect(screen.getByTestId("agent-stage-writer").getAttribute("data-stage-state")).toBe("upcoming");
+            expect(
+                screen.getByTestId("agent-stage-hitl_clarification_node").getAttribute("data-stage-state")
+            ).toBe("active");
+            expect(
+                screen.getByTestId("agent-stage-workspace_mutator_node").getAttribute("data-stage-state")
+            ).toBe("upcoming");
 
-            // streaming_hunks -> Stage 7 (writer) is active
+            // post_settlement_viability_gate_node active transition
+            rerender(
+                <AgentChatPanel
+                    status="running_graph"
+                    currentStage="post_settlement_viability_gate_node"
+                    {...makeRequiredPanelProps()}
+                    executedNodeIds={["intent_and_scope_router_node", "hitl_clarification_node"]}
+                    onStartSession={vi.fn()}
+                    onResumeInterrupt={vi.fn()}
+                />
+            );
+            expect(
+                screen
+                    .getByTestId("agent-stage-post_settlement_viability_gate_node")
+                    .getAttribute("data-stage-state")
+            ).toBe("active");
+
+            // streaming_hunks -> workspace_mutator_node is active
             rerender(
                 <AgentChatPanel
                     status="streaming_hunks"
                     {...makeRequiredPanelProps()}
+                    executedNodeIds={[
+                        "intent_and_scope_router_node",
+                        "post_settlement_viability_gate_node",
+                        "ledger_commit_node",
+                    ]}
                     onStartSession={vi.fn()}
                     onResumeInterrupt={vi.fn()}
                 />
             );
-            expect(screen.getByTestId("agent-stage-writer").getAttribute("data-stage-state")).toBe("active");
+            expect(
+                screen.getByTestId("agent-stage-workspace_mutator_node").getAttribute("data-stage-state")
+            ).toBe("active");
+            expect(
+                screen
+                    .getByTestId("agent-stage-post_settlement_viability_gate_node")
+                    .getAttribute("data-stage-state")
+            ).toBe("completed");
 
-            // preview_ready -> All 7 stages completed
+            // CHAT_ONLY completed -> ONLY executed stages completed, remaining 8 stages skipped (no forced all-green)
             rerender(
                 <AgentChatPanel
-                    status="preview_ready"
+                    status="completed"
                     {...makeRequiredPanelProps()}
+                    executedNodeIds={["intent_and_scope_router_node", "direct_response_node"]}
                     onStartSession={vi.fn()}
                     onResumeInterrupt={vi.fn()}
                 />
             );
-            expect(screen.getByTestId("agent-stage-writer").getAttribute("data-stage-state")).toBe("completed");
+            expect(
+                screen.getByTestId("agent-stage-intent_and_scope_router_node").getAttribute("data-stage-state")
+            ).toBe("completed");
+            expect(
+                screen.getByTestId("agent-stage-direct_response_node").getAttribute("data-stage-state")
+            ).toBe("completed");
+            for (const skippedStageId of [
+                "search_discovery_node",
+                "assumption_extractor_node",
+                "conflict_and_weight_gate_node",
+                "jev_conformal_scorer_node",
+                "hitl_clarification_node",
+                "post_settlement_viability_gate_node",
+                "ledger_commit_node",
+                "workspace_mutator_node",
+            ]) {
+                expect(
+                    screen.getByTestId(`agent-stage-${skippedStageId}`).getAttribute("data-stage-state")
+                ).toBe("skipped");
+            }
+
+            // failed & aborted terminal states mark stop stage without turning upcoming stages completed
+            rerender(
+                <AgentChatPanel
+                    status="failed"
+                    currentStage="jev_conformal_scorer_node"
+                    {...makeRequiredPanelProps()}
+                    executedNodeIds={["intent_and_scope_router_node", "search_discovery_node"]}
+                    onStartSession={vi.fn()}
+                    onResumeInterrupt={vi.fn()}
+                />
+            );
+            expect(
+                screen.getByTestId("agent-stage-jev_conformal_scorer_node").getAttribute("data-stage-state")
+            ).toBe("failed");
+            expect(
+                screen.getByTestId("agent-stage-ledger_commit_node").getAttribute("data-stage-state")
+            ).toBe("upcoming");
+
+            rerender(
+                <AgentChatPanel
+                    status="aborted"
+                    currentStage="search_discovery_node"
+                    {...makeRequiredPanelProps()}
+                    executedNodeIds={["intent_and_scope_router_node"]}
+                    onStartSession={vi.fn()}
+                    onResumeInterrupt={vi.fn()}
+                />
+            );
+            expect(
+                screen.getByTestId("agent-stage-search_discovery_node").getAttribute("data-stage-state")
+            ).toBe("aborted");
         });
 
         it("renders ATMS Decision Ledger nodes while filtering out reserved __PROJECT_TAXONOMY__ entries", () => {
@@ -781,7 +1160,11 @@ describe("Phase 11 — Wave 11.1 UI Components & Orchestration Suite", () => {
                 "select a lower-cost System 2 model"
             );
             expect(screen.getByTestId("agent-reset-button")).toBeDefined();
-            expect(screen.getByTestId("agent-stage-assumptions_jev").getAttribute("data-stage-state")).toBe("active");
+            expect(
+                screen
+                    .getByTestId("agent-stage-jev_conformal_scorer_node")
+                    .getAttribute("data-stage-state")
+            ).toBe("active");
 
             // While running_graph, model & permission selectors MUST be disabled
             rerender(
@@ -810,6 +1193,135 @@ describe("Phase 11 — Wave 11.1 UI Components & Orchestration Suite", () => {
                 />
             );
             expect((screen.getByTestId("agent-resume-task-button") as HTMLButtonElement).disabled).toBe(true);
+        });
+
+        it("renders BiDi XSS-safe conversation transcript with streaming cursor while running and inert text for HTML/script payloads", () => {
+            const transcriptMessages = [
+                {
+                    id: "msg_user_en",
+                    role: "user" as const,
+                    content: "Explain the **storage** layer",
+                    createdAt: "2026-03-01T00:00:00.000Z",
+                },
+                {
+                    id: "msg_sys_ignored",
+                    role: "system" as const,
+                    content: "Internal system prompt must not render",
+                    createdAt: "2026-03-01T00:00:01.000Z",
+                },
+                {
+                    id: "msg_asst_ar_xss",
+                    role: "assistant" as const,
+                    content:
+                        "## ملخص القرار\n\n- استخدام `PostgreSQL` مع <script>window.__xss=1</script>\n- <img src=x onerror=alert(1)>",
+                    createdAt: "2026-03-01T00:00:02.000Z",
+                },
+            ];
+
+            const { container, rerender } = render(
+                <AgentChatPanel
+                    status="running_graph"
+                    {...makeRequiredPanelProps()}
+                    messages={transcriptMessages}
+                    onStartSession={vi.fn()}
+                    onResumeInterrupt={vi.fn()}
+                />
+            );
+
+            const transcript = screen.getByTestId("agent-transcript");
+            expect(transcript.getAttribute("aria-label")).toBe("Agent Conversation Transcript");
+            expect(screen.queryByTestId("agent-message-msg_sys_ignored")).toBeNull();
+
+            const userBubble = screen.getByTestId("agent-message-msg_user_en");
+            expect(userBubble.getAttribute("data-message-role")).toBe("user");
+            expect(userBubble.getAttribute("dir")).toBe("ltr");
+
+            const assistantBubble = screen.getByTestId("agent-message-msg_asst_ar_xss");
+            expect(assistantBubble.getAttribute("data-message-role")).toBe("assistant");
+            expect(assistantBubble.getAttribute("dir")).toBe("rtl");
+            expect(assistantBubble.textContent).toContain("ملخص القرار");
+            expect(assistantBubble.textContent).toContain("<script>window.__xss=1</script>");
+            expect(assistantBubble.textContent).toContain("<img src=x onerror=alert(1)>");
+            expect(container.querySelector("script")).toBeNull();
+            expect(container.querySelector("img")).toBeNull();
+
+            // Streaming cursor visible on active assistant turn while running, removed when completed
+            expect(screen.getByTestId("agent-streaming-cursor")).toBeDefined();
+            rerender(
+                <AgentChatPanel
+                    status="completed"
+                    {...makeRequiredPanelProps()}
+                    messages={transcriptMessages}
+                    executedNodeIds={["intent_and_scope_router_node", "direct_response_node"]}
+                    onStartSession={vi.fn()}
+                    onResumeInterrupt={vi.fn()}
+                />
+            );
+            expect(screen.queryByTestId("agent-streaming-cursor")).toBeNull();
+        });
+
+        it("filters ATMS Decision Ledger strictly to IN-only nodes while resolving STALE topicSlugs in the non-blocking deferredStaleDecisionIds advisory banner", () => {
+            const onOpenDecisionGraph = vi.fn();
+            const mixedLedger: Record<string, ATMSDecisionNode> = {
+                dec_active_in: {
+                    ...SAMPLE_DECISION_NODE,
+                    decisionId: "dec_active_in",
+                    topicSlug: "active-storage",
+                    lifecycleStatus: "IN",
+                },
+                dec_stale_1: {
+                    ...SAMPLE_DECISION_NODE,
+                    decisionId: "dec_stale_1",
+                    topicSlug: "stale-cache-policy",
+                    lifecycleStatus: "STALE",
+                },
+                dec_superseded_1: {
+                    ...SAMPLE_DECISION_NODE,
+                    decisionId: "dec_superseded_1",
+                    topicSlug: "old-storage",
+                    lifecycleStatus: "SUPERSEDED",
+                },
+                dec_out_1: {
+                    ...SAMPLE_DECISION_NODE,
+                    decisionId: "dec_out_1",
+                    topicSlug: "retired-queue",
+                    lifecycleStatus: "OUT",
+                },
+            };
+
+            render(
+                <AgentChatPanel
+                    status="completed"
+                    {...makeRequiredPanelProps()}
+                    masterDecisionLedger={mixedLedger}
+                    executedNodeIds={["intent_and_scope_router_node", "direct_response_node"]}
+                    deferredStaleDecisionIds={["dec_stale_1", "dec_stale_unlisted"]}
+                    onOpenDecisionGraph={onOpenDecisionGraph}
+                    onStartSession={vi.fn()}
+                    onResumeInterrupt={vi.fn()}
+                />
+            );
+
+            // Inline ATMS Decision Ledger renders ONLY IN node
+            expect(screen.getByTestId("decision-node-dec_active_in")).toBeDefined();
+            expect(screen.queryByTestId("decision-node-dec_stale_1")).toBeNull();
+            expect(screen.queryByTestId("decision-node-dec_superseded_1")).toBeNull();
+            expect(screen.queryByTestId("decision-node-dec_out_1")).toBeNull();
+            expect(screen.getByTestId("agent-decision-ledger").textContent).toContain(
+                "ATMS Decision Ledger (1)"
+            );
+
+            // Non-blocking deferred stale advisory banner displays MAX_REVALIDATION_WAVES, count, IDs + topicSlug
+            const banner = screen.getByTestId("agent-deferred-stale-disclosure");
+            expect(banner.getAttribute("role")).toBe("status");
+            expect(banner.textContent).toContain("2 remaining STALE");
+            expect(banner.textContent).toContain("MAX_REVALIDATION_WAVES = 4");
+            expect(banner.textContent).toContain("dec_stale_1");
+            expect(banner.textContent).toContain("stale-cache-policy");
+            expect(banner.textContent).toContain("dec_stale_unlisted");
+
+            fireEvent.click(screen.getByTestId("agent-inspect-deferred-stale-button"));
+            expect(onOpenDecisionGraph).toHaveBeenCalledWith({ includeInactive: true });
         });
     });
 
@@ -1836,6 +2348,340 @@ describe("Phase 11 — Wave 11.1 UI Components & Orchestration Suite", () => {
             });
             expect(result.current.activeGhostHunks).toHaveLength(0);
             expect(result.current.status).toBe("aborted");
+        });
+
+        it("reads stateDelta exclusively (ignoring full chunk.state), tracks chunk.nodeId-first executedNodeIds, merges transcript messages in place, deduplicates deferredStaleDecisionIds, and clears all on reset", async () => {
+            const editor = createSimpleEditor("# System Spec\n\nBody.");
+            let capturedOpts: StreamHandlerOptions | null = null;
+
+            mockConsumeAgentStream.mockImplementationOnce(async (opts: StreamHandlerOptions) => {
+                capturedOpts = opts;
+                opts.onStart?.({
+                    type: "start",
+                    sessionId: "s-delta-iso",
+                    threadId: "t-delta-iso",
+                    operationId: "op-delta-iso",
+                });
+            });
+
+            const { result } = renderHook(() =>
+                useAIStream({
+                    fileId: "file-delta-1",
+                    editor,
+                })
+            );
+
+            await act(async () => {
+                await result.current.startAgentSession("Explain storage decisions");
+            });
+
+            // Optimistic user turn recorded immediately on startAgentSession
+            expect(result.current.messages).toHaveLength(1);
+            expect(result.current.messages[0]).toMatchObject({
+                role: "user",
+                content: "Explain storage decisions",
+            });
+
+            // Chunk carries both stateDelta AND full chunk.state snapshot -> MUST read stateDelta ONLY
+            act(() => {
+                capturedOpts?.onUpdate?.({
+                    type: "update",
+                    chunk: {
+                        nodeId: "intent_and_scope_router_node",
+                        stateDelta: {
+                            messages: [
+                                {
+                                    id: "assistant_turn_1",
+                                    role: "assistant",
+                                    content: "Streaming partial reply...",
+                                    createdAt: "2026-03-01T00:00:01.000Z",
+                                },
+                            ],
+                        },
+                        state: {
+                            messages: [
+                                {
+                                    id: "leaked_state_msg",
+                                    role: "assistant",
+                                    content: "MUST NOT BE READ FROM FULL STATE",
+                                    createdAt: "2026-03-01T00:00:00.000Z",
+                                },
+                            ],
+                            question_queue: { questions: [SAMPLE_QUESTIONS[0]] },
+                            deferredStaleDecisionIds: ["dec_leaked_from_state"],
+                        },
+                    },
+                });
+            });
+
+            expect(result.current.agentGraphStage).toBe("intent_and_scope_router_node");
+            expect(result.current.executedNodeIds).toEqual(["intent_and_scope_router_node"]);
+            expect(result.current.messages).toHaveLength(2);
+            expect(result.current.messages[1]).toMatchObject({
+                id: "assistant_turn_1",
+                role: "assistant",
+                content: "Streaming partial reply...",
+            });
+            expect(result.current.activeQuestionQueue).toHaveLength(0);
+            expect(result.current.deferredStaleDecisionIds).toEqual([]);
+
+            // Subsequent update merges assistant message in place by id and deduplicates deferredStaleDecisionIds
+            act(() => {
+                capturedOpts?.onUpdate?.({
+                    type: "update",
+                    chunk: {
+                        nodeId: "direct_response_node",
+                        stateDelta: {
+                            messages: [
+                                {
+                                    id: "assistant_turn_1",
+                                    role: "assistant",
+                                    content: "Final reconciled answer.",
+                                    createdAt: "2026-03-01T00:00:02.000Z",
+                                },
+                            ],
+                            deferredStaleDecisionIds: ["dec_leaf_1", "dec_leaf_1", "dec_leaf_2"],
+                        },
+                    },
+                });
+            });
+
+            expect(result.current.agentGraphStage).toBe("direct_response_node");
+            expect(result.current.executedNodeIds).toEqual([
+                "intent_and_scope_router_node",
+                "direct_response_node",
+            ]);
+            expect(result.current.messages).toHaveLength(2);
+            expect(result.current.messages[1]?.content).toBe("Final reconciled answer.");
+            expect(result.current.deferredStaleDecisionIds).toEqual(["dec_leaf_1", "dec_leaf_2"]);
+
+            // Messages with missing or whitespace-only createdAt MUST be retained with an ISO timestamp fallback (SRS-03 §4.1)
+            act(() => {
+                capturedOpts?.onUpdate?.({
+                    type: "update",
+                    chunk: {
+                        nodeId: "direct_response_node",
+                        stateDelta: {
+                            messages: [
+                                {
+                                    id: "assistant_no_ts",
+                                    role: "assistant",
+                                    content: "Reply without createdAt",
+                                },
+                                {
+                                    id: "assistant_blank_ts",
+                                    role: "assistant",
+                                    content: "Reply with blank createdAt",
+                                    createdAt: "   ",
+                                },
+                            ],
+                        },
+                    },
+                });
+            });
+            expect(result.current.messages).toHaveLength(4);
+            const noTsMsg = result.current.messages.find((m) => m.id === "assistant_no_ts");
+            const blankTsMsg = result.current.messages.find((m) => m.id === "assistant_blank_ts");
+            expect(noTsMsg?.content).toBe("Reply without createdAt");
+            expect(Number.isNaN(Date.parse(noTsMsg?.createdAt ?? ""))).toBe(false);
+            expect(blankTsMsg?.content).toBe("Reply with blank createdAt");
+            expect(Number.isNaN(Date.parse(blankTsMsg?.createdAt ?? ""))).toBe(false);
+
+            // Arbitrary non-node object keys (e.g. stateDelta without nodeId) MUST NOT overwrite agentGraphStage
+            act(() => {
+                capturedOpts?.onUpdate?.({
+                    type: "update",
+                    chunk: {
+                        stateDelta: { nestedMetadata: { ok: true } },
+                    },
+                });
+            });
+            expect(result.current.agentGraphStage).toBe("direct_response_node");
+            expect(result.current.executedNodeIds).toEqual([
+                "intent_and_scope_router_node",
+                "direct_response_node",
+            ]);
+
+            // reset() clears messages, executedNodeIds, and deferredStaleDecisionIds
+            act(() => {
+                result.current.reset();
+            });
+            expect(result.current.messages).toEqual([]);
+            expect(result.current.executedNodeIds).toEqual([]);
+            expect(result.current.deferredStaleDecisionIds).toEqual([]);
+        });
+
+        it("preserves guarded HITL metadata in normalizeQuestionsList, records hitl_clarification_node on interrupt, and forwards overrideReason in resumeAgentInterrupt", async () => {
+            const editor = createSimpleEditor("# Architecture\n\nBody.");
+
+            mockConsumeAgentStream.mockImplementationOnce(async (opts: StreamHandlerOptions) => {
+                opts.onStart?.({
+                    type: "start",
+                    sessionId: "s-guarded-hitl",
+                    threadId: "t-guarded-hitl",
+                    operationId: "op-guarded-hitl",
+                });
+                opts.onInterrupt?.({
+                    type: "interrupt",
+                    threadId: "t-guarded-hitl",
+                    operationId: "op-guarded-hitl",
+                    interruptReason: "HITL_CLARIFICATION_REQUIRED",
+                    interrupts: [
+                        {
+                            value: {
+                                questions: [
+                                    {
+                                        questionId: "antidomino_dec_1",
+                                        topicSlug: "storage-override",
+                                        questionPrompt: "Override prior storage decision?",
+                                        options: [
+                                            {
+                                                optionKey: "confirm_override",
+                                                neutralSummary: "Switch to PostgreSQL",
+                                                technicalConstraints: [
+                                                    "Requires Neon branch migration",
+                                                ],
+                                            },
+                                            {
+                                                optionKey: "preserve_prior",
+                                                neutralSummary: "Keep SQLite",
+                                            },
+                                            {
+                                                optionKey: "opt_hybrid",
+                                                neutralSummary: "Dual-write hybrid",
+                                            },
+                                        ],
+                                        primaryOptionKeys: ["confirm_override", "preserve_prior"],
+                                        collapsedOptionKeys: ["opt_hybrid"],
+                                        candidateBadgeOptionKeys: ["confirm_override"],
+                                        conflictingAssumptionIds: ["assump_1", "assump_2"],
+                                        isOverridePrompt: true,
+                                    },
+                                ],
+                            },
+                            resumable: true,
+                        },
+                    ],
+                });
+            });
+
+            const { result } = renderHook(() =>
+                useAIStream({
+                    fileId: "file-guarded-hitl",
+                    threadId: "t-guarded-hitl",
+                    editor,
+                })
+            );
+
+            await act(async () => {
+                await result.current.startAgentSession("Reconsider storage engine");
+            });
+
+            expect(result.current.status).toBe("awaiting_hitl");
+            expect(result.current.agentGraphStage).toBe("hitl_clarification_node");
+            expect(result.current.executedNodeIds).toContain("hitl_clarification_node");
+            expect(result.current.activeQuestionQueue).toHaveLength(1);
+            expect(result.current.activeQuestionQueue[0]).toMatchObject({
+                questionId: "antidomino_dec_1",
+                primaryOptionKeys: ["confirm_override", "preserve_prior"],
+                collapsedOptionKeys: ["opt_hybrid"],
+                candidateBadgeOptionKeys: ["confirm_override"],
+                conflictingAssumptionIds: ["assump_1", "assump_2"],
+                isOverridePrompt: true,
+            });
+            expect(result.current.activeQuestionQueue[0]?.options[0]?.technicalConstraints).toEqual([
+                "Requires Neon branch migration",
+            ]);
+
+            let resumedPayload: unknown = null;
+            mockConsumeAgentStream.mockImplementationOnce(async (opts: StreamHandlerOptions) => {
+                resumedPayload = opts.payload;
+                opts.onStart?.({
+                    type: "start",
+                    sessionId: "s-guarded-hitl-2",
+                    threadId: "t-guarded-hitl",
+                    operationId: "op-guarded-hitl-2",
+                });
+                opts.onDone?.({
+                    type: "done",
+                    threadId: "t-guarded-hitl",
+                    operationId: "op-guarded-hitl-2",
+                });
+            });
+
+            await act(async () => {
+                await result.current.resumeAgentInterrupt({
+                    answers: [
+                        {
+                            questionId: "antidomino_dec_1",
+                            selectedOptionKey: "confirm_override",
+                            overrideReason: "MODEL_ASSESSMENT_ERROR",
+                        },
+                    ],
+                });
+            });
+
+            expect(resumedPayload).toMatchObject({
+                resumePayload: {
+                    answers: [
+                        {
+                            questionId: "antidomino_dec_1",
+                            selectedOptionKey: "confirm_override",
+                            overrideReason: "MODEL_ASSESSMENT_ERROR",
+                        },
+                    ],
+                },
+            });
+            expect(result.current.status).toBe("completed");
+        });
+
+        it("blocks false completed/preview_ready transitions on trailing onDone after event: error while preserving conversation messages", async () => {
+            const editor = createSimpleEditor("# Spec\n\nBody.");
+            const onError = vi.fn();
+
+            mockConsumeAgentStream.mockImplementationOnce(async (opts: StreamHandlerOptions) => {
+                opts.onStart?.({
+                    type: "start",
+                    sessionId: "s-err-guard",
+                    threadId: "t-err-guard",
+                    operationId: "op-err-guard",
+                });
+                opts.onGhostHunkProposed?.({
+                    type: "ghost_hunk_proposed",
+                    fileId: "file-err-guard",
+                    headingSlug: "spec",
+                    hunks: [{ hunkId: "h-err-1", replacementText: "# Spec\n\nPartial" }],
+                });
+                opts.onError?.(new Error("CIRCUIT_BREAKER_OPEN: Upstream gateway unavailable"));
+                // Even if a transport emits trailing onDone after onError, status MUST stay failed
+                opts.onDone?.({
+                    type: "done",
+                    threadId: "t-err-guard",
+                    operationId: "op-err-guard",
+                });
+            });
+
+            const { result } = renderHook(() =>
+                useAIStream({
+                    fileId: "file-err-guard",
+                    editor,
+                    onError,
+                })
+            );
+
+            await act(async () => {
+                await result.current.startAgentSession("Run guarded synthesis");
+            });
+
+            expect(result.current.status).toBe("failed");
+            expect(result.current.error).toContain("CIRCUIT_BREAKER_OPEN");
+            expect(result.current.activeGhostHunks).toHaveLength(0);
+            expect(result.current.messages).toHaveLength(1);
+            expect(result.current.messages[0]).toMatchObject({
+                role: "user",
+                content: "Run guarded synthesis",
+            });
+            expect(onError).toHaveBeenCalledTimes(1);
         });
     });
 });

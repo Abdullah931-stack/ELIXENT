@@ -528,6 +528,59 @@ describe('Agent SSE / NDJSON Stream Parser & Validator (Phase 11 / Wave 11.1)', 
             ]);
         });
 
+        it.each([
+            [
+                'valid finite expectedVersion and non-empty expectedEtag',
+                { expectedVersion: 7, expectedEtag: 'etag-ledger-v7' },
+                { expectedVersion: 7, expectedEtag: 'etag-ledger-v7' },
+            ],
+            [
+                'non-numeric expectedVersion and whitespace-only expectedEtag omitted',
+                { expectedVersion: '7', expectedEtag: '   ' },
+                {},
+            ],
+            [
+                'null expectedVersion and empty expectedEtag omitted',
+                { expectedVersion: null, expectedEtag: '' },
+                {},
+            ],
+        ])(
+            'normalizes optional OCC fields on vault_file_commit_required (%s)',
+            async (_label, extraFields, expectedOcc) => {
+                const rawSse =
+                    `event: start\ndata: {"type":"start","sessionId":"s-occ","threadId":"thread-test-1","operationId":"op-occ"}\n\n` +
+                    `event: vault_file_commit_required\ndata: ${JSON.stringify({
+                        type: 'vault_file_commit_required',
+                        fileId: 'file-zk-occ',
+                        relativePath: 'decisions.ledger.json',
+                        mergedContent: '{"schemaVersion":"2.1.0"}',
+                        ...extraFields,
+                    })}\n\n` +
+                    `event: done\ndata: {"type":"done","threadId":"thread-test-1","operationId":"op-occ"}\n\n`;
+
+                vi.stubGlobal('fetch', vi.fn().mockResolvedValue(sseStreamResponse(rawSse)));
+
+                const vaultCommits: AgentStreamVaultFileCommitRequiredEvent[] = [];
+                await consumeAgentStream({
+                    ...BASE_PAYLOAD,
+                    onVaultFileCommitRequired: (ev) => vaultCommits.push(ev),
+                    onError: (err) => {
+                        throw err;
+                    },
+                });
+
+                expect(vaultCommits).toEqual([
+                    {
+                        type: 'vault_file_commit_required',
+                        fileId: 'file-zk-occ',
+                        relativePath: 'decisions.ledger.json',
+                        mergedContent: '{"schemaVersion":"2.1.0"}',
+                        ...expectedOcc,
+                    },
+                ]);
+            }
+        );
+
         it.each(['created', 'updated', 'deleted'] as const)(
             'decodes file_mutated frames for action=%s',
             async (action) => {

@@ -119,6 +119,7 @@ function buildNode(
   overrides: Partial<DecisionGraphNode> & { decisionId: string },
 ): DecisionGraphNode {
   return {
+    ...overrides,
     decisionId: overrides.decisionId,
     topicSlug: overrides.topicSlug ?? `topic-${overrides.decisionId}`,
     questionPrompt:
@@ -376,7 +377,8 @@ describe("DecisionGraphExplorer — Native SVG Topological Graph & Inspector (RE
     const drawer = screen.getByLabelText("Decision Inspector Drawer");
     expect(drawer.textContent).toContain("dec-1");
     expect(drawer.textContent).toContain("Rationale for dec-1");
-    expect(drawer.textContent).toContain("Total: 85");
+    expect(drawer.textContent).toContain("W_eff: 85");
+    expect(drawer.textContent).toContain("W_base: 85");
     expect(drawer.textContent).toContain("Evaluated Alternatives (2)");
     expect(drawer.textContent).toContain("Selected");
 
@@ -405,7 +407,8 @@ describe("DecisionGraphExplorer — Native SVG Topological Graph & Inspector (RE
     // Click downstream linked decision button in Inspector -> navigates to dec-2
     fireEvent.click(screen.getByRole("button", { name: "dec-2" }));
     expect(drawer.textContent).toContain("Rationale for dec-2");
-    expect(drawer.textContent).toContain("Total: 55");
+    expect(drawer.textContent).toContain("W_eff: 55");
+    expect(drawer.textContent).toContain("W_base: 55");
 
     // Click directed edge (REFINES) -> switches drawer to Edge Inspector
     const refinesEdgeGroup = screen.getByText("REFINES").closest("g")!;
@@ -572,6 +575,230 @@ describe("DecisionGraphExplorer — Native SVG Topological Graph & Inspector (RE
     await waitFor(() => {
       expect(screen.getByText(/decrypt/i)).toBeDefined();
     });
+  });
+
+  it("defaults to IN-only HTMS isolation, reveals STALE/SUPERSEDED/OUT badges and dashed OVERRIDES edges on opt-in, syncs initialIncludeInactive on reopen, and inspects W_eff/W_base, impactTier, evaluatedByModelId, and activeNogoods", () => {
+    const htmsLedger: DecisionLedgerDocument = {
+      schemaVersion: "2.1.0",
+      workspaceId: "ws-htms",
+      updatedAt: "2026-03-01T00:00:00.000Z",
+      taxonomy: null,
+      nodes: {
+        "dec-in": buildNode({
+          decisionId: "dec-in",
+          topicSlug: "active-storage",
+          selectedOptionKey: "postgres-cluster",
+          lifecycleStatus: "IN",
+          impactTier: "CORE_ARCHITECTURAL",
+          isLoadBearing: true,
+          evaluatedByModelId: "google/gemini-decision-1",
+          changeWeight: {
+            total: 78,
+            baseTotal: 42,
+            effectiveTotal: 78,
+            structural: 25,
+            provenance: 10,
+            topology: 4,
+            surface: 3,
+            grounding: 6,
+            empirical: 4,
+          },
+        }),
+        "dec-stale": buildNode({
+          decisionId: "dec-stale",
+          topicSlug: "drifted-cache",
+          selectedOptionKey: "redis-lru",
+          lifecycleStatus: "STALE",
+          semanticDrift: true,
+          impactTier: "PERIPHERAL",
+          isLoadBearing: false,
+        }),
+        "dec-sup": buildNode({
+          decisionId: "dec-sup",
+          topicSlug: "legacy-storage",
+          selectedOptionKey: "sqlite-single",
+          lifecycleStatus: "SUPERSEDED",
+          supersededByDecisionId: "dec-in",
+          impactTier: "CORE_ARCHITECTURAL",
+          isLoadBearing: true,
+        }),
+        "dec-out": buildNode({
+          decisionId: "dec-out",
+          topicSlug: "retired-queue",
+          selectedOptionKey: "in-memory-q",
+          lifecycleStatus: "OUT",
+          impactTier: "PERIPHERAL",
+          isLoadBearing: false,
+        }),
+      },
+      edges: [
+        {
+          edgeId: "edge-override-1",
+          sourceDecisionId: "dec-in",
+          targetDecisionId: "dec-sup",
+          relation: "OVERRIDES",
+          confidence: 0.96,
+          justification: "Upgraded from single-node SQLite to clustered PostgreSQL.",
+        },
+        {
+          edgeId: "edge-stale-dep",
+          sourceDecisionId: "dec-stale",
+          targetDecisionId: "dec-in",
+          relation: "DEPENDS_ON",
+          edgeStrength: "HARD_PREREQUISITE",
+          confidence: 0.91,
+        },
+      ],
+      nogoods: [
+        {
+          nogoodId: "ng-active-1",
+          conflictingAssignments: [
+            { decisionId: "dec-in", optionKey: "postgres-cluster" },
+            { decisionId: "dec-out", optionKey: "in-memory-q" },
+          ],
+          conflictPrinciple: "Clustered storage forbids single-process in-memory queue",
+          conceptTags: ["storage", "queue"],
+          status: "ACTIVE",
+          source: "VERIFIED_RELATIONAL_CONFLICT",
+          confidence: 0.95,
+          rationale: "Distributed writers lose jobs queued in process RAM.",
+          createdAt: "2026-03-01T00:00:00.000Z",
+        },
+        {
+          nogoodId: "ng-resolved-1",
+          conflictingAssignments: [
+            { decisionId: "dec-in", optionKey: "postgres-cluster" },
+            { decisionId: "dec-stale", optionKey: "redis-lru" },
+          ],
+          conflictPrinciple: "Resolved legacy cache conflict should remain hidden",
+          conceptTags: ["cache"],
+          status: "RESOLVED_BY_BRIDGE",
+          resolvedByDecisionId: "dec-bridge",
+          source: "USER_EXPLICIT_HITL",
+          confidence: 1,
+          rationale: "Resolved by bridge decision.",
+          createdAt: "2026-03-01T00:00:00.000Z",
+        },
+      ],
+    };
+
+    const onClose = vi.fn();
+    const { rerender } = render(
+      <DecisionGraphExplorer
+        isOpen={true}
+        onClose={onClose}
+        workspaceId="ws-htms"
+        ledgerDocument={htmsLedger}
+      />,
+    );
+
+    // Default includeInactive === false -> strictly IN-only
+    const toggleBtn = screen.getByTestId("decision-graph-include-inactive-toggle");
+    expect(toggleBtn.getAttribute("aria-pressed")).toBe("false");
+    expect(screen.getByText("1 node")).toBeDefined();
+    expect(screen.getByText("active-storage")).toBeDefined();
+    expect(screen.queryByText("drifted-cache")).toBeNull();
+    expect(screen.queryByText("legacy-storage")).toBeNull();
+    expect(screen.queryByText("retired-queue")).toBeNull();
+    expect(screen.queryByText("OVERRIDES")).toBeNull();
+
+    // SVG card displays dual W_eff & W_base when inherited effectiveTotal !== baseTotal
+    expect(screen.getByText("W_eff:78 (B:42)")).toBeDefined();
+
+    // Click active node -> Inspector Drawer shows W_eff, W_base, impactTier, isLoadBearing, evaluatedByModelId, and ACTIVE nogoods only
+    fireEvent.click(screen.getByText("active-storage").closest("g")!);
+    const drawer = screen.getByLabelText("Decision Inspector Drawer");
+    expect(drawer.textContent).toContain("W_eff: 78");
+    expect(drawer.textContent).toContain("W_base: 42");
+    expect(drawer.textContent).toContain("Grounding6");
+    expect(drawer.textContent).toContain("Empirical4");
+    expect(drawer.textContent).toContain("CORE_ARCHITECTURAL");
+    expect(drawer.textContent).toContain("Load-Bearing");
+    expect(drawer.textContent).toContain("google/gemini-decision-1");
+    expect(drawer.textContent).toContain("Active Nogoods (1)");
+    expect(drawer.textContent).toContain(
+      "Clustered storage forbids single-process in-memory queue",
+    );
+    expect(drawer.textContent).not.toContain(
+      "Resolved legacy cache conflict should remain hidden",
+    );
+
+    // Opt-in toggle reveals STALE, SUPERSEDED, OUT nodes & dashed OVERRIDES edge
+    fireEvent.click(toggleBtn);
+    expect(toggleBtn.getAttribute("aria-pressed")).toBe("true");
+    expect(screen.getByText("4 nodes")).toBeDefined();
+    expect(screen.getByText("drifted-cache")).toBeDefined();
+    expect(screen.getByText("legacy-storage")).toBeDefined();
+    expect(screen.getByText("retired-queue")).toBeDefined();
+    expect(screen.getByText("STALE")).toBeDefined();
+    expect(screen.getByText("SUPERSEDED")).toBeDefined();
+    expect(screen.getByText("OUT")).toBeDefined();
+
+    const overridesEdgeGroup = screen.getByText("OVERRIDES").closest("g")!;
+    const dashedPath = overridesEdgeGroup.querySelector("path[stroke-dasharray='5 4']");
+    expect(dashedPath).not.toBeNull();
+
+    // Inspect STALE (semanticDrift, without optional grounding/empirical) and SUPERSEDED (supersededByDecisionId jump) nodes
+    fireEvent.click(screen.getByText("drifted-cache").closest("g")!);
+    const staleDrawer = screen.getByLabelText("Decision Inspector Drawer");
+    expect(staleDrawer.textContent).toContain("Semantic Drift");
+    expect(staleDrawer.textContent).not.toContain("Grounding");
+    expect(staleDrawer.textContent).not.toContain("Empirical");
+    fireEvent.click(screen.getByText("legacy-storage").closest("g")!);
+    expect(screen.getByLabelText("Decision Inspector Drawer").textContent).toContain("Superseded by:");
+    fireEvent.click(screen.getByRole("button", { name: "dec-in" }));
+    expect(screen.getByLabelText("Decision Inspector Drawer").textContent).toContain("active-storage");
+
+    // Reopen synchronization: closing and reopening with initialIncludeInactive={true} vs {false}
+    rerender(
+      <DecisionGraphExplorer
+        isOpen={false}
+        onClose={onClose}
+        workspaceId="ws-htms"
+        ledgerDocument={htmsLedger}
+        initialIncludeInactive={false}
+      />,
+    );
+    rerender(
+      <DecisionGraphExplorer
+        isOpen={true}
+        onClose={onClose}
+        workspaceId="ws-htms"
+        ledgerDocument={htmsLedger}
+        initialIncludeInactive={true}
+      />,
+    );
+    expect(
+      screen
+        .getByTestId("decision-graph-include-inactive-toggle")
+        .getAttribute("aria-pressed"),
+    ).toBe("true");
+    expect(screen.getByText("4 nodes")).toBeDefined();
+
+    rerender(
+      <DecisionGraphExplorer
+        isOpen={false}
+        onClose={onClose}
+        workspaceId="ws-htms"
+        ledgerDocument={htmsLedger}
+        initialIncludeInactive={true}
+      />,
+    );
+    rerender(
+      <DecisionGraphExplorer
+        isOpen={true}
+        onClose={onClose}
+        workspaceId="ws-htms"
+        ledgerDocument={htmsLedger}
+        initialIncludeInactive={false}
+      />,
+    );
+    expect(
+      screen
+        .getByTestId("decision-graph-include-inactive-toggle")
+        .getAttribute("aria-pressed"),
+    ).toBe("false");
+    expect(screen.getByText("1 node")).toBeDefined();
   });
 });
 
@@ -774,5 +1001,240 @@ describe("Sidebar — Decision Ledger Filtering, Graph Action, Workspace Switche
 
     confirmSpy.mockRestore();
     anchorClickSpy.mockRestore();
+  });
+
+  it("counts strictly IN-only active nodes in the Decision Graph badge, opens via WorkspaceTabsContext with initialIncludeInactive, and falls back to local modal state without WorkspaceTabsProvider", async () => {
+    const mixedLedger: DecisionLedgerDocument = {
+      schemaVersion: "2.1.0",
+      workspaceId: "ws-1",
+      updatedAt: "2026-03-01T00:00:00.000Z",
+      taxonomy: null,
+      nodes: {
+        "in-1": buildNode({ decisionId: "in-1", topicSlug: "active-one", lifecycleStatus: "IN" }),
+        "in-2": buildNode({ decisionId: "in-2", topicSlug: "active-two", lifecycleStatus: "IN" }),
+        "st-1": buildNode({ decisionId: "st-1", topicSlug: "stale-one", lifecycleStatus: "STALE" }),
+        "sp-1": buildNode({ decisionId: "sp-1", topicSlug: "sup-one", lifecycleStatus: "SUPERSEDED" }),
+        "ot-1": buildNode({ decisionId: "ot-1", topicSlug: "out-one", lifecycleStatus: "OUT" }),
+      },
+      edges: [],
+      nogoods: [],
+    };
+
+    mockGetUserFiles.mockResolvedValue({
+      success: true,
+      data: [
+        buildFileRecord({
+          id: "doc-ws1",
+          workspaceId: "ws-1",
+          title: "spec.md",
+          artifactRole: "document",
+        }),
+        buildFileRecord({
+          id: "ledger-ws1",
+          workspaceId: "ws-1",
+          title: "decisions.ledger.json",
+          artifactRole: "decision_ledger",
+        }),
+      ],
+    });
+    mockGetFile.mockResolvedValue({
+      success: true,
+      data: buildFileRecord({
+        id: "ledger-ws1",
+        workspaceId: "ws-1",
+        title: "decisions.ledger.json",
+        artifactRole: "decision_ledger",
+        content: JSON.stringify(mixedLedger),
+      }),
+    });
+
+    let ctx!: WorkspaceTabsContextValue;
+    const providerRender = render(
+      <WorkspaceTabsProvider>
+        <TabsBridge onReady={(c) => (ctx = c)} />
+        <Sidebar userId="user-graph-1" />
+      </WorkspaceTabsProvider>,
+    );
+
+    const graphBtn = await screen.findByRole("button", { name: /Decision Graph/i });
+    await waitFor(() => {
+      // Must count strictly 2 IN nodes (excluding STALE, SUPERSEDED, OUT)
+      expect(graphBtn.textContent).toContain("2");
+      expect(graphBtn.textContent).not.toContain("5");
+    });
+
+    // Cross-sibling openDecisionGraph({ includeInactive: true }) opens modal with history active
+    act(() => {
+      ctx.openDecisionGraph({ includeInactive: true });
+    });
+    expect(
+      screen.getByRole("dialog", { name: "Decision Graph Explorer" }),
+    ).toBeDefined();
+    expect(
+      screen
+        .getByTestId("decision-graph-include-inactive-toggle")
+        .getAttribute("aria-pressed"),
+    ).toBe("true");
+    expect(screen.getByText("5 nodes")).toBeDefined();
+
+    act(() => {
+      ctx.closeDecisionGraph();
+    });
+    expect(
+      screen.queryByRole("dialog", { name: "Decision Graph Explorer" }),
+    ).toBeNull();
+    providerRender.unmount();
+
+    // Standalone Sidebar without WorkspaceTabsProvider falls back cleanly to local modal state
+    render(<Sidebar userId="user-graph-1" />);
+    const standaloneBtn = await screen.findByRole("button", {
+      name: /Decision Graph/i,
+    });
+    await waitFor(() => {
+      expect(standaloneBtn.textContent).toContain("2");
+    });
+
+    fireEvent.click(standaloneBtn);
+    expect(
+      screen.getByRole("dialog", { name: "Decision Graph Explorer" }),
+    ).toBeDefined();
+    fireEvent.click(
+      screen.getByRole("button", { name: "Close Decision Graph Explorer" }),
+    );
+    expect(
+      screen.queryByRole("dialog", { name: "Decision Graph Explorer" }),
+    ).toBeNull();
+  });
+
+  it("re-fetches decisions.ledger.json whenever isDecisionGraphOpen transitions to true (cross-sibling openDecisionGraph and Sidebar button), refreshing badge count and modal nodes", async () => {
+    const initialLedger: DecisionLedgerDocument = {
+      schemaVersion: "2.1.0",
+      workspaceId: "ws-1",
+      updatedAt: "2026-03-01T00:00:00.000Z",
+      taxonomy: null,
+      nodes: {
+        "dec-init": buildNode({
+          decisionId: "dec-init",
+          topicSlug: "initial-node",
+          lifecycleStatus: "IN",
+        }),
+      },
+      edges: [],
+      nogoods: [],
+    };
+
+    const refreshedLedgerV2: DecisionLedgerDocument = {
+      schemaVersion: "2.1.0",
+      workspaceId: "ws-1",
+      updatedAt: "2026-03-01T00:05:00.000Z",
+      taxonomy: null,
+      nodes: {
+        "dec-init": buildNode({
+          decisionId: "dec-init",
+          topicSlug: "initial-node",
+          lifecycleStatus: "IN",
+        }),
+        "dec-fresh-in": buildNode({
+          decisionId: "dec-fresh-in",
+          topicSlug: "fresh-active-node",
+          lifecycleStatus: "IN",
+        }),
+        "dec-fresh-stale": buildNode({
+          decisionId: "dec-fresh-stale",
+          topicSlug: "fresh-stale-node",
+          lifecycleStatus: "STALE",
+        }),
+      },
+      edges: [],
+      nogoods: [],
+    };
+
+    const refreshedLedgerV3: DecisionLedgerDocument = {
+      schemaVersion: "2.1.0",
+      workspaceId: "ws-1",
+      updatedAt: "2026-03-01T00:10:00.000Z",
+      taxonomy: null,
+      nodes: {
+        ...refreshedLedgerV2.nodes,
+        "dec-third-in": buildNode({
+          decisionId: "dec-third-in",
+          topicSlug: "third-active-node",
+          lifecycleStatus: "IN",
+        }),
+      },
+      edges: [],
+      nogoods: [],
+    };
+
+    let currentLedger = initialLedger;
+    mockGetUserFiles.mockResolvedValue({
+      success: true,
+      data: [
+        buildFileRecord({
+          id: "doc-ws1",
+          workspaceId: "ws-1",
+          title: "spec.md",
+          artifactRole: "document",
+        }),
+        buildFileRecord({
+          id: "ledger-ws1",
+          workspaceId: "ws-1",
+          title: "decisions.ledger.json",
+          artifactRole: "decision_ledger",
+        }),
+      ],
+    });
+    mockGetFile.mockImplementation(async () => ({
+      success: true,
+      data: buildFileRecord({
+        id: "ledger-ws1",
+        workspaceId: "ws-1",
+        title: "decisions.ledger.json",
+        artifactRole: "decision_ledger",
+        content: JSON.stringify(currentLedger),
+      }),
+    }));
+
+    let ctx!: WorkspaceTabsContextValue;
+    render(
+      <WorkspaceTabsProvider>
+        <TabsBridge onReady={(c) => (ctx = c)} />
+        <Sidebar userId="user-graph-1" />
+      </WorkspaceTabsProvider>,
+    );
+
+    const graphBtn = await screen.findByRole("button", { name: /Decision Graph/i });
+    await waitFor(() => {
+      expect(graphBtn.textContent).toContain("1");
+    });
+
+    // Mutate backend ledger post-mount, then open via cross-sibling WorkspaceTabsContext with includeInactive: true
+    currentLedger = refreshedLedgerV2;
+    act(() => {
+      ctx.openDecisionGraph({ includeInactive: true });
+    });
+
+    await waitFor(() => {
+      expect(screen.getByText("fresh-active-node")).toBeDefined();
+      expect(screen.getByText("fresh-stale-node")).toBeDefined();
+      expect(screen.getByText("3 nodes")).toBeDefined();
+      // Sidebar badge MUST reflect strictly 2 IN-only nodes
+      expect(graphBtn.textContent).toContain("2");
+    });
+
+    act(() => {
+      ctx.closeDecisionGraph();
+    });
+
+    // Mutate backend ledger again, then open via Sidebar button (defaults to IN-only)
+    currentLedger = refreshedLedgerV3;
+    fireEvent.click(graphBtn);
+
+    await waitFor(() => {
+      expect(screen.getByText("third-active-node")).toBeDefined();
+      expect(screen.getByText("3 nodes")).toBeDefined();
+      expect(screen.queryByText("fresh-stale-node")).toBeNull();
+      expect(graphBtn.textContent).toContain("3");
+    });
   });
 });

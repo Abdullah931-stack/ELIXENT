@@ -21,6 +21,7 @@
  */
 
 import { describe, it, expect, vi, beforeEach, type Mock } from "vitest";
+import { EventEmitter } from "node:events";
 import type { Plugin, UserConfig, ViteDevServer } from "vite";
 import viteConfig from "../../../vite.config";
 
@@ -28,13 +29,22 @@ type MiddlewareFn = (
   req: {
     url?: string;
     method?: string;
+    complete?: boolean;
+    destroyed?: boolean;
     headers: Record<string, string | string[] | undefined>;
     on: (event: string, listener: (...args: unknown[]) => void) => void;
+    off?: (event: string, listener: (...args: unknown[]) => void) => void;
+    removeListener?: (event: string, listener: (...args: unknown[]) => void) => void;
   },
   res: {
     statusCode: number;
     statusMessage?: string;
     headersSent: boolean;
+    writableEnded?: boolean;
+    destroyed?: boolean;
+    on?: (event: string, listener: (...args: unknown[]) => void) => void;
+    off?: (event: string, listener: (...args: unknown[]) => void) => void;
+    removeListener?: (event: string, listener: (...args: unknown[]) => void) => void;
     setHeader: (key: string, value: string | string[]) => void;
     getHeader: (key: string) => string | string[] | undefined;
     getHeaders: () => Record<string, string | string[] | undefined>;
@@ -384,6 +394,172 @@ describe("Vite Dev Proxy Plugin (elixent-hono-dev-server) (FIND-01)", () => {
 
       expect(exchange.res.statusCode).toBe(500);
       expect(exchange.res.end).toHaveBeenCalledWith("Internal Server Error");
+    });
+  });
+
+  // -------------------------------------------------------------------------
+  // 6. AbortSignal Propagation & Stream Teardown (SRS-03 §4.3 REQ-CHAT-03)
+  // -------------------------------------------------------------------------
+  describe("6. AbortSignal Propagation & Stream Teardown (SRS-03 §4.3 REQ-CHAT-03)", () => {
+    function createEmitterExchange(options: {
+      url: string;
+      method?: string;
+      complete?: boolean;
+    }) {
+      const headers = new Map<string, string | string[]>();
+      const reqEmitter = new EventEmitter();
+      const resEmitter = new EventEmitter();
+
+      const req = Object.assign(reqEmitter, {
+        url: options.url,
+        method: options.method ?? "GET",
+        complete: options.complete ?? false,
+        destroyed: false,
+        headers: { host: "localhost:5173" } as Record<string, string | string[] | undefined>,
+      });
+
+      const res = Object.assign(resEmitter, {
+        statusCode: 200,
+        statusMessage: "OK",
+        headersSent: false,
+        writableEnded: false,
+        destroyed: false,
+        setHeader: vi.fn((key: string, val: string | string[]) => {
+          headers.set(key.toLowerCase(), val);
+        }),
+        getHeader: vi.fn((key: string) => headers.get(key.toLowerCase())),
+        getHeaders: vi.fn(() => Object.fromEntries(headers.entries())),
+        flushHeaders: vi.fn(() => {
+          res.headersSent = true;
+        }),
+        write: vi.fn(),
+        end: vi.fn(() => {
+          res.writableEnded = true;
+        }),
+      });
+
+      const next = vi.fn();
+      return { req, res, next };
+    }
+
+    it.each([
+      [
+        "res close before writableEnded",
+        (req: ReturnType<typeof createEmitterExchange>["req"], res: ReturnType<typeof createEmitterExchange>["res"]) => {
+          res.writableEnded = false;
+          res.emit("close");
+        },
+        true,
+      ],
+      [
+        "req aborted",
+        (req: ReturnType<typeof createEmitterExchange>["req"]) => {
+          req.emit("aborted");
+        },
+        true,
+      ],
+      [
+        "req close when !req.complete",
+        (req: ReturnType<typeof createEmitterExchange>["req"]) => {
+          req.complete = false;
+          req.emit("close");
+        },
+        true,
+      ],
+      [
+        "req close when req.complete is true (normal body completion)",
+        (req: ReturnType<typeof createEmitterExchange>["req"]) => {
+          req.complete = true;
+          req.emit("close");
+        },
+        false,
+      ],
+      [
+        "res close after writableEnded is true (normal response end)",
+        (_req: ReturnType<typeof createEmitterExchange>["req"], res: ReturnType<typeof createEmitterExchange>["res"]) => {
+          res.writableEnded = true;
+          res.emit("close");
+        },
+        false,
+      ],
+    ])(
+      "propagates AbortSignal accurately on %s (expected aborted=%s) and detaches listeners in finally",
+      async (_label, triggerEvent, expectedAborted) => {
+        const exchange = createEmitterExchange({ url: "/api/agent/stream", method: "GET" });
+        let observedAborted: boolean | undefined;
+        let resolveFetchGate!: () => void;
+        let signalObservedReady!: () => void;
+        const fetchGate = new Promise<void>((r) => {
+          resolveFetchGate = r;
+        });
+        const readyPromise = new Promise<void>((r) => {
+          signalObservedReady = r;
+        });
+
+        mockSsrLoadModule.mockResolvedValueOnce({
+          app: {
+            fetch: async (request: Request) => {
+              signalObservedReady();
+              await fetchGate;
+              observedAborted = request.signal.aborted;
+              return new Response("ok", { status: 200 });
+            },
+          },
+        });
+
+        const middlewarePromise = devMiddleware(exchange.req, exchange.res, exchange.next);
+        await readyPromise;
+
+        triggerEvent(exchange.req, exchange.res);
+        resolveFetchGate();
+        await middlewarePromise;
+
+        expect(observedAborted).toBe(expectedAborted);
+        expect(exchange.req.listenerCount("aborted")).toBe(0);
+        expect(exchange.req.listenerCount("close")).toBe(0);
+        expect(exchange.res.listenerCount("close")).toBe(0);
+      }
+    );
+
+    it("cancels the ReadableStream reader with CLIENT_DISCONNECTED and stops writing when res is destroyed mid-stream", async () => {
+      const exchange = createEmitterExchange({ url: "/api/agent/stream", method: "GET" });
+      let cancelReason: unknown;
+      let chunkCount = 0;
+
+      const sseStream = new ReadableStream<Uint8Array>({
+        pull(controller) {
+          chunkCount += 1;
+          controller.enqueue(new TextEncoder().encode(`data: chunk-${chunkCount}\n\n`));
+        },
+        cancel(reason) {
+          cancelReason = reason;
+        },
+      });
+
+      exchange.res.write.mockImplementation(() => {
+        // Simulate client socket closing immediately after first chunk is written
+        exchange.res.destroyed = true;
+        exchange.res.emit("close");
+      });
+
+      mockSsrLoadModule.mockResolvedValueOnce({
+        app: {
+          fetch: async () =>
+            new Response(sseStream, {
+              status: 200,
+              headers: { "Content-Type": "text/event-stream" },
+            }),
+        },
+      });
+
+      await devMiddleware(exchange.req, exchange.res, exchange.next);
+
+      expect(exchange.res.write).toHaveBeenCalledTimes(1);
+      expect(cancelReason).toBe("CLIENT_DISCONNECTED");
+      expect(exchange.res.end).not.toHaveBeenCalled();
+      expect(exchange.req.listenerCount("aborted")).toBe(0);
+      expect(exchange.req.listenerCount("close")).toBe(0);
+      expect(exchange.res.listenerCount("close")).toBe(0);
     });
   });
 });
