@@ -24,8 +24,12 @@ import type {
   AgentConversationMessage,
   AgentGraphState,
   PendingFileLifecycleAction,
+  SectionInvalidationTarget,
 } from "@/core/agent/state";
-import type { ATMSDecisionNode } from "@/core/agent/atms/dag";
+import {
+  isDecisionNodeActive,
+  type ATMSDecisionNode,
+} from "@/core/agent/atms/dag";
 import type { SectionTarget } from "@/core/agent/schemas/decision-schemas";
 import type { WorkspaceTreeEntry } from "@/core/workspace/provider";
 import type { SectionMergeOutcome } from "@/lib/sync/diff3";
@@ -51,10 +55,12 @@ function buildGovernanceContextText(
   const relevantById = new Map<string, ATMSDecisionNode>();
 
   for (const node of governingConstraints) {
+    if (!isDecisionNodeActive(node)) continue;
     relevantById.set(node.decisionId, node);
   }
 
   for (const node of Object.values(masterLedger)) {
+    if (!isDecisionNodeActive(node)) continue;
     const touchesTarget = node.affectedSections?.some(
       (sec) =>
         sec.fileId === target.fileId && sec.headingSlug === target.headingSlug,
@@ -86,17 +92,38 @@ function dereferenceIfVaultPointer(text: string): string {
 async function collectTargetSections(
   state: Readonly<AgentGraphState>,
   ctx: AgentRuntimeContext,
-): Promise<SectionTarget[]> {
-  const targets: SectionTarget[] = [];
-  const seenKeys = new Set<string>();
+): Promise<SectionInvalidationTarget[]> {
+  const targets: SectionInvalidationTarget[] = [];
+  const targetIndexByKey = new Map<string, number>();
 
   for (const sections of Object.values(state.invalidation_map ?? {})) {
     for (const sec of sections) {
       const key = `${sec.fileId}#${sec.headingSlug}`;
-      if (!seenKeys.has(key)) {
-        seenKeys.add(key);
+      const existingIdx = targetIndexByKey.get(key);
+      if (existingIdx === undefined) {
+        targetIndexByKey.set(key, targets.length);
         targets.push(sec);
+      } else if (
+        targets[existingIdx].proseRefSyncOnly === true &&
+        sec.proseRefSyncOnly !== true
+      ) {
+        targets[existingIdx] = {
+          fileId: sec.fileId,
+          headingSlug: sec.headingSlug,
+        };
       }
+    }
+  }
+
+  for (const sec of state.prose_ref_sync_targets ?? []) {
+    const key = `${sec.fileId}#${sec.headingSlug}`;
+    if (!targetIndexByKey.has(key)) {
+      targetIndexByKey.set(key, targets.length);
+      targets.push({
+        fileId: sec.fileId,
+        headingSlug: sec.headingSlug,
+        proseRefSyncOnly: sec.proseRefSyncOnly ?? true,
+      });
     }
   }
 
@@ -117,8 +144,8 @@ async function collectTargetSections(
       if (headings.length > 0) {
         const firstSlug = headings[0].headingSlug;
         const key = `${fileId}#${firstSlug}`;
-        if (!seenKeys.has(key)) {
-          seenKeys.add(key);
+        if (!targetIndexByKey.has(key)) {
+          targetIndexByKey.set(key, targets.length);
           targets.push({ fileId, headingSlug: firstSlug });
         }
       }
@@ -193,6 +220,13 @@ export const rawWorkspaceMutatorNode: AgentGraphNodeFn = async (
   const resolvedUserPrompt = dereferenceIfVaultPointer(
     state.user_request.prompt,
   );
+  let totalInputTokens = 0;
+  let totalOutputTokens = 0;
+  let totalCachedInputTokens = 0;
+  let totalReasoningTokens = 0;
+  let hasCachedInputTokens = false;
+  let hasReasoningTokens = false;
+  let lastExecutedModelId: string | undefined;
 
   // 4. Stream generative markdown edits and execute 3-way section merge
   for (const target of targetsToMerge) {
@@ -209,21 +243,35 @@ export const rawWorkspaceMutatorNode: AgentGraphNodeFn = async (
       state.governing_constraints ?? [],
     );
 
-    const systemPrompt = [
-      "You are Elixent's architectural document editor.",
-      "Rewrite only the requested Markdown heading section cleanly and completely.",
-      "Preserve the heading line itself and adhere strictly to all governing ATMS decisions.",
-      "Do not emit HTML decision-alignment comment blocks or placeholder stubs.",
-    ].join(" ");
+    const isProseRefSyncOnly = target.proseRefSyncOnly === true;
+    const systemPrompt = isProseRefSyncOnly
+      ? [
+          "You are Elixent's architectural document editor performing targeted prose-reference synchronization.",
+          "Synchronize only abstract topicSlug/optionKey prose references in this section to align with the updated governing ATMS decisions.",
+          "Preserve the heading line, existing section structure, and all unrelated prose intact without rewriting unrelated section architecture.",
+          "Do not emit HTML decision-alignment comment blocks or placeholder stubs.",
+        ].join(" ")
+      : [
+          "You are Elixent's architectural document editor.",
+          "Rewrite only the requested Markdown heading section cleanly and completely.",
+          "Preserve the heading line itself and adhere strictly to all governing ATMS decisions.",
+          "Do not emit HTML decision-alignment comment blocks or placeholder stubs.",
+        ].join(" ");
 
-    const userPrompt = [
+    const userPromptParts = [
       `Target File ID: ${target.fileId}`,
       `Heading Breadcrumb: ${readResult.breadcrumb || target.headingSlug}`,
+      ...(isProseRefSyncOnly
+        ? [
+            "Synchronization Mode: proseRefSyncOnly — update only abstract topicSlug/optionKey prose references to reflect the updated parent decision; do not rewrite unrelated section architecture.",
+          ]
+        : []),
       `User Request:\n${resolvedUserPrompt}`,
       `Governing Decisions & Constraints:\n${governanceContext}`,
       `Current Base Section Markdown:\n\`\`\`markdown\n${basePlaintext}\n\`\`\``,
       "Return only the updated Markdown for this section.",
-    ].join("\n\n");
+    ];
+    const userPrompt = userPromptParts.join("\n\n");
 
     const streamResult = await executeStreamingGeneration({
       modelId: ctx.selectedSystem2ModelId,
@@ -232,6 +280,24 @@ export const rawWorkspaceMutatorNode: AgentGraphNodeFn = async (
       abortSignal: ctx.abortSignal,
     });
     const agentProposedSectionContent = (await streamResult.text).trim();
+    const streamUsage = streamResult.usage
+      ? await streamResult.usage
+      : undefined;
+    if (streamUsage) {
+      totalInputTokens += streamUsage.inputTokens ?? 0;
+      totalOutputTokens += streamUsage.outputTokens ?? 0;
+      if (typeof streamUsage.cachedInputTokens === "number") {
+        totalCachedInputTokens += streamUsage.cachedInputTokens;
+        hasCachedInputTokens = true;
+      }
+      if (typeof streamUsage.reasoningTokens === "number") {
+        totalReasoningTokens += streamUsage.reasoningTokens;
+        hasReasoningTokens = true;
+      }
+    }
+    if (streamResult.executedModelId) {
+      lastExecutedModelId = streamResult.executedModelId;
+    }
 
     const liveDocumentContent =
       liveSnapshots.get(target.fileId) ?? basePlaintext;
@@ -268,6 +334,8 @@ export const rawWorkspaceMutatorNode: AgentGraphNodeFn = async (
         fileId: target.fileId,
         relativePath,
         mergedContent: outcome.mergedDocumentContent,
+        expectedVersion: treeEntry.version,
+        expectedEtag: treeEntry.etag,
       });
     } else {
       ctx.emitSseEvent({
@@ -296,6 +364,24 @@ export const rawWorkspaceMutatorNode: AgentGraphNodeFn = async (
     }
   }
 
+  const deferredStaleIds = (state.deferredStaleDecisionIds ?? []).filter((id) => {
+    const node = state.master_ledger?.[id];
+    return !node || node.lifecycleStatus === "STALE";
+  });
+  if (deferredStaleIds.length > 0) {
+    const deferredDetails = deferredStaleIds.map((id) => {
+      const node = state.master_ledger?.[id];
+      if (!node) return id;
+      const targets = (node.affectedSections ?? [])
+        .map((sec) => `(${sec.fileId}, ${sec.headingSlug})`)
+        .join(", ");
+      return targets.length > 0
+        ? `${node.topicSlug} [${id}] -> ${targets}`
+        : `${node.topicSlug} [${id}]`;
+    });
+    summaryText += ` Advisory (non-blocking): ${deferredStaleIds.length} deferred STALE decision(s) awaiting follow-up verification (${deferredDetails.join("; ")}).`;
+  }
+
   const summaryMessage: AgentConversationMessage = {
     id: `mutator-summary-${ctx.turnId}-${Date.now()}`,
     role: "assistant",
@@ -309,6 +395,15 @@ export const rawWorkspaceMutatorNode: AgentGraphNodeFn = async (
       messages: [summaryMessage],
       pending_file_actions: remainingFileActions,
       clearInvalidationMap: true,
+    },
+    usage: {
+      inputTokens: totalInputTokens,
+      outputTokens: totalOutputTokens,
+      ...(hasCachedInputTokens
+        ? { cachedInputTokens: totalCachedInputTokens }
+        : {}),
+      ...(hasReasoningTokens ? { reasoningTokens: totalReasoningTokens } : {}),
+      ...(lastExecutedModelId ? { executedModelId: lastExecutedModelId } : {}),
     },
   };
 };
