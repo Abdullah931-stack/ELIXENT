@@ -561,5 +561,36 @@ describe("Vite Dev Proxy Plugin (elixent-hono-dev-server) (FIND-01)", () => {
       expect(exchange.req.listenerCount("close")).toBe(0);
       expect(exchange.res.listenerCount("close")).toBe(0);
     });
+
+    it("cancels the ReadableStream reader with CLIENT_DISCONNECTED before writing headers if res is already destroyed when response arrives", async () => {
+      const exchange = createEmitterExchange({ url: "/api/agent/stream", method: "GET" });
+      let cancelReason: unknown;
+
+      const sseStream = new ReadableStream<Uint8Array>({
+        cancel(reason) {
+          cancelReason = reason;
+        },
+      });
+
+      mockSsrLoadModule.mockResolvedValueOnce({
+        app: {
+          fetch: async () => {
+            exchange.res.destroyed = true;
+            return new Response(sseStream, {
+              status: 200,
+              headers: { "Content-Type": "text/event-stream" },
+            });
+          },
+        },
+      });
+
+      await devMiddleware(exchange.req, exchange.res, exchange.next);
+
+      expect(cancelReason).toBe("CLIENT_DISCONNECTED");
+      expect(exchange.res.setHeader).not.toHaveBeenCalled();
+      expect(exchange.res.flushHeaders).not.toHaveBeenCalled();
+      expect(exchange.res.write).not.toHaveBeenCalled();
+      expect(exchange.res.end).not.toHaveBeenCalled();
+    });
   });
 });

@@ -385,6 +385,65 @@ describe("Multi-Workspace Isolation & Governance — Real PostgreSQL Live Suite"
       )
     ).rejects.toThrow(DecisionLedgerConflictError);
 
+    // Concurrent 2-writer Promise.allSettled SQL OCC race (SRS-02 §6.2)
+    const writer1 = new CloudPostgresWorkspaceProvider({
+      userId: USER_A_ID,
+      workspaceId: wsPlain.id,
+      db: testDb,
+    });
+    const writer2 = new CloudPostgresWorkspaceProvider({
+      userId: USER_A_ID,
+      workspaceId: wsPlain.id,
+      db: testDb,
+    });
+    const raceDoc1 = {
+      ...readResult.document,
+      nodes: {
+        ...readResult.document.nodes,
+        "ADR-RACE-1": {
+          ...readResult.document.nodes["ADR-1"],
+          decisionId: "ADR-RACE-1",
+          selectionRationale: "Concurrent writer 1",
+        },
+      },
+    };
+    const raceDoc2 = {
+      ...readResult.document,
+      nodes: {
+        ...readResult.document.nodes,
+        "ADR-RACE-2": {
+          ...readResult.document.nodes["ADR-1"],
+          decisionId: "ADR-RACE-2",
+          selectionRationale: "Concurrent writer 2",
+        },
+      },
+    };
+    const raceResults = await Promise.allSettled([
+      writer1.writeDecisionLedger(raceDoc1, {
+        expectedVersion: readResult.version,
+        expectedEtag: readResult.etag,
+      }),
+      writer2.writeDecisionLedger(raceDoc2, {
+        expectedVersion: readResult.version,
+        expectedEtag: readResult.etag,
+      }),
+    ]);
+    const raceFulfilled = raceResults.filter(
+      (r): r is PromiseFulfilledResult<{ etag: string; version: number }> =>
+        r.status === "fulfilled"
+    );
+    const raceRejected = raceResults.filter(
+      (r): r is PromiseRejectedResult => r.status === "rejected"
+    );
+    expect(raceFulfilled).toHaveLength(1);
+    expect(raceFulfilled[0].value.version).toBe(readResult.version + 1);
+    expect(raceRejected).toHaveLength(1);
+    expect(raceRejected[0].reason).toBeInstanceOf(DecisionLedgerConflictError);
+
+    const postRaceRead = await providerA.readDecisionLedger();
+    expect(postRaceRead.version).toBe(readResult.version + 1);
+    expect(postRaceRead.etag).toBe(raceFulfilled[0].value.etag);
+
     const ledgerRow = await testDb.query.files.findFirst({
       where: and(
         eq(schema.files.workspaceId, wsPlain.id),
