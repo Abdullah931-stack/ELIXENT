@@ -57,6 +57,31 @@ test.describe("Scenario 6: AI Streaming, Dynamic Ghost Preview & Atomic Commit",
 
             const sseBody = [
                 `event: start\ndata: ${JSON.stringify({ type: "start", sessionId: `sess_${Date.now()}`, threadId: doc.id, operationId: reqOpId })}\n\n`,
+                `event: update\ndata: ${JSON.stringify({
+                    type: "update",
+                    nodeId: "intent_and_scope_router_node",
+                    stateDelta: {
+                        messages: [
+                            {
+                                id: "msg-user-1",
+                                role: "user",
+                                content: "Improve document with AI",
+                                createdAt: new Date().toISOString(),
+                            },
+                            {
+                                id: "msg-assistant-1",
+                                role: "assistant",
+                                content: "Analyzed document scope and prepared surgical improvement.",
+                                createdAt: new Date().toISOString(),
+                            },
+                        ],
+                    },
+                })}\n\n`,
+                `event: update\ndata: ${JSON.stringify({
+                    type: "update",
+                    nodeId: "workspace_mutator_node",
+                    stateDelta: {},
+                })}\n\n`,
                 `event: ghost_hunk_proposed\ndata: ${JSON.stringify({
                     type: "ghost_hunk_proposed",
                     fileId: doc.id,
@@ -99,7 +124,25 @@ test.describe("Scenario 6: AI Streaming, Dynamic Ghost Preview & Atomic Commit",
         await expect(startButton).toBeVisible();
         await startButton.click();
 
-        // 5. Assert dynamic ghost preview rendering
+        // 5. Assert transcript, 9+1 stage progress, and dynamic ghost preview rendering
+        const transcript = page.getByTestId("agent-transcript");
+        await expect(transcript).toBeVisible({ timeout: 15000 });
+        await expect(page.getByTestId("agent-message-msg-assistant-1")).toContainText(
+            "Analyzed document scope and prepared surgical improvement."
+        );
+
+        const stageProgress = page.getByTestId("agent-stage-progress");
+        await expect(stageProgress).toBeVisible();
+        await expect(
+            page.getByTestId("agent-stage-intent_and_scope_router_node")
+        ).toHaveAttribute("data-stage-state", "completed");
+        await expect(
+            page.getByTestId("agent-stage-workspace_mutator_node")
+        ).toHaveAttribute("data-stage-state", "completed");
+        await expect(
+            page.getByTestId("agent-stage-direct_response_node")
+        ).toHaveAttribute("data-stage-state", "skipped");
+
         const ghostPreview = page.locator(".cm-ai-ghost-text").or(page.getByTestId("agent-ghost-review-bar"));
         await expect(ghostPreview.first()).toBeVisible({ timeout: 15000 });
 

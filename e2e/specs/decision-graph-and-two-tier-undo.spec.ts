@@ -24,12 +24,13 @@ test.describe("Decision Graph Explorer & Two-Tier Undo (Ctrl+Z + Turn/Session Re
             })
             .returning();
 
-        // 2. Seed decisions.ledger.json with 2 nodes and 1 DEPENDS_ON edge
+        // 2. Seed decisions.ledger.json (v2.1.0) with 2 IN nodes, 1 DEPENDS_ON edge, and empty nogoods
         const ledgerDoc = {
-            schemaVersion: "2.0.0",
+            schemaVersion: "2.1.0",
             workspaceId,
             updatedAt: new Date().toISOString(),
             taxonomy: null,
+            nogoods: [],
             nodes: {
                 "dec-storage": {
                     decisionId: "dec-storage",
@@ -47,6 +48,7 @@ test.describe("Decision Graph Explorer & Two-Tier Undo (Ctrl+Z + Turn/Session Re
                         },
                     ],
                     status: "APPROVED_DIRECT",
+                    lifecycleStatus: "IN",
                     impactTier: "CORE_ARCHITECTURAL",
                     isLoadBearing: true,
                     dependsOn: [],
@@ -54,6 +56,8 @@ test.describe("Decision Graph Explorer & Two-Tier Undo (Ctrl+Z + Turn/Session Re
                     affectedSections: [{ fileId: doc.id, headingSlug: "architecture" }],
                     changeWeight: {
                         total: 74,
+                        baseTotal: 74,
+                        effectiveTotal: 74,
                         structural: 25,
                         provenance: 20,
                         topology: 17,
@@ -70,6 +74,7 @@ test.describe("Decision Graph Explorer & Two-Tier Undo (Ctrl+Z + Turn/Session Re
                     runnerUpOptionKey: "stateless-jwt",
                     evaluatedAlternatives: [],
                     status: "APPROVED_CONSERVATIVE",
+                    lifecycleStatus: "IN",
                     impactTier: "PERIPHERAL",
                     isLoadBearing: false,
                     dependsOn: ["dec-storage"],
@@ -77,6 +82,8 @@ test.describe("Decision Graph Explorer & Two-Tier Undo (Ctrl+Z + Turn/Session Re
                     affectedSections: [{ fileId: doc.id, headingSlug: "architecture" }],
                     changeWeight: {
                         total: 35,
+                        baseTotal: 35,
+                        effectiveTotal: 35,
                         structural: 10,
                         provenance: 10,
                         topology: 8,
@@ -117,18 +124,24 @@ test.describe("Decision Graph Explorer & Two-Tier Undo (Ctrl+Z + Turn/Session Re
         const explorerDialog = page.getByRole("dialog", { name: "Decision Graph Explorer" });
         await expect(explorerDialog).toBeVisible({ timeout: 10000 });
 
+        const includeInactiveToggle = page.getByTestId("decision-graph-include-inactive-toggle");
+        await expect(includeInactiveToggle).toBeVisible();
+        await expect(includeInactiveToggle).toHaveAttribute("aria-pressed", "false");
+
         const graphSvg = page.getByTestId("decision-graph-svg");
         await expect(graphSvg).toBeVisible({ timeout: 10000 });
         await expect(graphSvg).toContainText("storage-engine");
         await expect(graphSvg).toContainText("session-auth");
         await expect(graphSvg).toContainText("DEPENDS_ON");
 
-        // 4. Select a node and verify Decision Inspector Drawer
+        // 4. Select a node and verify Decision Inspector Drawer (v2.1.0 lifecycle + W_eff/W_base)
         await graphSvg.locator("g", { hasText: "storage-engine" }).first().click();
         const inspectorDrawer = page.getByLabel("Decision Inspector Drawer");
         await expect(inspectorDrawer).toBeVisible({ timeout: 10000 });
         await expect(inspectorDrawer).toContainText("postgresql");
         await expect(inspectorDrawer).toContainText("Strong ACID guarantees");
+        await expect(inspectorDrawer).toContainText("W_eff: 74");
+        await expect(inspectorDrawer).toContainText("W_base: 74");
 
         // 5. Close Decision Graph Explorer
         await page.getByLabel("Close Decision Graph Explorer").click();
