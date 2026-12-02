@@ -4,7 +4,7 @@
 | :--- | :--- |
 | **Document ID** | `ELIXENT-RECORD-STABILIZATION-01` |
 | **Classification** | `PERMANENT PHASE CLOSURE DOSSIER` |
-| **Execution Plan** | [`ELIXENT_EXECUTION_PLAN.md`](../../../Plans/ELIXENT_EXECUTION_PLAN.md) (`Phase 1 / Tasks 1.A–1.D`) |
+| **Execution Plan** | [`ELIXENT_EXECUTION_PLAN.md`](../../plans/elixent-architectural-stabilization-plan.md) (`Phase 1 / Tasks 1.A–1.D`) |
 | **Release Version** | `Elixent v0.30.0` |
 | **Closure Date** | `2026-11-29` |
 | **Authoritative Specs** | [`SRS-04`](../../../specs/srs_04_multi_provider_ai_gateway_and_wallet_metering.md), [`SRS-06`](../../../specs/srs_06_system_one_provider_conformal_triage_and_calibration.md), [`ADR-020`](../../../architecture/adrs/adr_020_unified_system_one_provider_batching_and_locale_routing.md), [`ELIXENT-ARCH-04`](../../../architecture/04_credit_metering_and_settlement_architecture.md) |

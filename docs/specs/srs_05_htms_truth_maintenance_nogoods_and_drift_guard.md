@@ -9,7 +9,7 @@
 | **Companion SRS** | [`SRS-01`](./srs_01_agent_orchestration_decision_graph_and_weight_engine.md), [`SRS-02`](./srs_02_multi_workspace_isolation_and_zk_vault_governance.md), [`SRS-03`](./srs_03_editor_tabs_multi_ghost_review_and_two_tier_undo.md), [`SRS-06`](./srs_06_system_one_provider_conformal_triage_and_calibration.md) |
 | **Reference Baseline** | `Elixent v0.29.0` (`Vite 6 SPA + TanStack Router + Hono RPC`) |
 | **Target Repository Scope** | `../../src/core/agent/atms/dag.ts`, `../../src/core/agent/atms/invalidation.ts`, `../../src/core/agent/atms/candidate-retriever.ts`, `../../src/core/agent/tools/decision-graph-tools.ts`, `../../src/core/agent/state.ts`, `../../src/core/agent/reducers.ts`, `../../src/core/agent/checkpoint-serializer.ts`, `../../src/core/agent/schemas/decision-schemas.ts`, `../../src/core/agent/nodes/search-nodes.ts`, `../../src/core/agent/nodes/assumption-and-linker-nodes.ts`, `../../src/core/agent/nodes/jev-scoring-nodes.ts`, `../../src/core/agent/nodes/hitl-nodes.ts`, `../../src/core/agent/nodes/resolution-and-ledger-nodes.ts`, `../../src/core/agent/nodes/document-writer-node.ts`, `../../src/core/agent/nodes/direct-response-node.ts`, `../../src/core/ast/heading-slicer.ts`, `../../src/core/workspace/provider.ts`, `../../src/core/workspace/cloud-provider.ts`, `../../src/lib/vault/ephemeral-memory-map.ts`, `../../src/lib/jev/client.ts`, `../../src/lib/jev/conformal-classifier.ts`, `../../src/components/agent/decision-graph-explorer.tsx` |
-| **Status** | `Phase 2 Core Implemented (v0.31.0 — HTMS DAG, Mark-Stale, Provisional Projection, Nogood Registry, ownBodyHash, redactVaultPlaintextsForState); Phase 3 reduceSearchReport Precedence & 11 HTMS/Nogood/Drift State Channels/Reducers Implemented (v0.32.0); Phase 4 activeNogoodPrinciples Propagation & findViolatedActiveNogood Hard Veto Implemented (v0.33.0); Phase 5 9+1 Canonical Nodes, Lazy Drift Guard, PSVG & Node 7 Atomic OCC Commit Implemented (v0.34.0); Phase 6 DecisionGraphExplorer IN-Only UI, Active Nogoods & Deferred-Stale Advisory Implemented (v0.35.0)` |
+| **Status** | `Phase 2 Core Implemented (v0.31.0 — HTMS DAG, Mark-Stale, Provisional Projection, Nogood Registry, ownBodyHash, redactVaultPlaintextsForState); Phase 3 reduceSearchReport Precedence & 11 HTMS/Nogood/Drift State Channels/Reducers Implemented (v0.32.0); Phase 4 activeNogoodPrinciples Propagation & findViolatedActiveNogood Hard Veto Implemented (v0.33.0); Phase 5 9+1 Canonical Nodes, Lazy Drift Guard, PSVG & Node 7 Atomic OCC Commit Implemented (v0.34.0); Phase 6 DecisionGraphExplorer IN-Only UI, Active Nogoods & Deferred-Stale Advisory Implemented (v0.35.0); Phase 7 HTMS, ScopedSemanticNogood, ownBodyHash & Lazy Drift Guard Verification Verified (v0.36.0)` |
 
 ## 1. Purpose, Scope & Architectural Traceability
 
@@ -1098,7 +1098,7 @@ All new and extended suites MUST pass deterministically under `npm run test` (`v
 
 ### 5.1. `Elixent HTMS` Verification Matrix (`../../src/test/agent/`)
 
-Target suites: `../../src/test/agent/htms-lifecycle-and-projection.test.ts` *(Planned / New)*, extending `../../src/test/agent/atms-dag-and-cascade.test.ts` and `../../src/test/agent/decision-ledger-v2-and-weight-gate.test.ts`.
+Target suites: `../../src/test/agent/htms-nogood-and-drift-guard.test.ts` and `../../src/test/agent/weight-engine-v2-and-post-settlement-gate.test.ts`, extending `../../src/test/agent/atms-dag-and-cascade.test.ts` and `../../src/test/agent/decision-ledger-v2-and-weight-gate.test.ts`.
 
 | Case ID | Requirement | Verification Scenario & Mandatory Assertion |
 | :--- | :--- | :--- |
@@ -1110,7 +1110,7 @@ Target suites: `../../src/test/agent/htms-lifecycle-and-projection.test.ts` *(Pl
 
 ### 5.2. `ScopedSemanticNogood` Verification Matrix (`../../src/test/agent/`)
 
-Target suites: `../../src/test/agent/scoped-semantic-nogoods.test.ts` *(Planned / New)*, extending `../../src/test/agent/checkpoint-serializer.test.ts`.
+Target suites: `../../src/test/agent/htms-nogood-and-drift-guard.test.ts`, extending `../../src/test/agent/checkpoint-serializer.test.ts`.
 
 | Case ID | Requirement | Verification Scenario & Mandatory Assertion |
 | :--- | :--- | :--- |
@@ -1121,7 +1121,7 @@ Target suites: `../../src/test/agent/scoped-semantic-nogoods.test.ts` *(Planned 
 
 ### 5.3. Lazy Semantic Drift Guard Verification Matrix (`../../src/test/workspace/` & `../../src/test/agent/`)
 
-Target suites: `../../src/test/workspace/own-body-hash.test.ts` *(Planned / New)* alongside existing `../../src/test/workspace/ast-heading-slicer.test.ts`, plus `../../src/test/agent/lazy-semantic-drift-guard.test.ts` *(Planned / New)* and `../../src/test/agent/reducers-and-state.test.ts`.
+Target suites: `../../src/test/workspace/own-body-hash-and-ledger-occ.test.ts` alongside existing `../../src/test/workspace/ast-heading-slicer.test.ts`, plus `../../src/test/agent/htms-nogood-and-drift-guard.test.ts` and `../../src/test/agent/reducers-and-state.test.ts`.
 
 | Case ID | Requirement | Verification Scenario & Mandatory Assertion |
 | :--- | :--- | :--- |

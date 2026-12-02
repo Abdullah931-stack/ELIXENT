@@ -4,7 +4,7 @@
 | :--- | :--- |
 | **Document ID** | `ELIXENT-RECORD-STABILIZATION-03` |
 | **Classification** | `PERMANENT PHASE CLOSURE DOSSIER` |
-| **Execution Plan** | [`ELIXENT_EXECUTION_PLAN.md`](../../../Plans/ELIXENT_EXECUTION_PLAN.md) (`Phase 3 / Tasks 3.A–3.C`) |
+| **Execution Plan** | [`ELIXENT_EXECUTION_PLAN.md`](../../plans/elixent-architectural-stabilization-plan.md) (`Phase 3 / Tasks 3.A–3.C`) |
 | **Release Version** | `Elixent v0.32.0` |
 | **Closure Date** | `2026-11-30` |
 | **Authoritative Specs** | [`ADR-009`](../../../architecture/adrs/adr_009_native_graph_orchestration_engine.md), [`ADR-010`](../../../architecture/adrs/adr_010_replay_safe_node_boundary_topology.md), [`ADR-018`](../../../architecture/adrs/adr_018_scoped_semantic_nogood_registry_and_hard_veto.md), [`ADR-019`](../../../architecture/adrs/adr_019_post_discovery_lazy_semantic_drift_guard.md), [`SRS-01`](../../../specs/srs_01_agent_orchestration_decision_graph_and_weight_engine.md), [`SRS-02`](../../../specs/srs_02_multi_workspace_isolation_and_zk_vault_governance.md), [`SRS-05`](../../../specs/srs_05_htms_truth_maintenance_nogoods_and_drift_guard.md) |

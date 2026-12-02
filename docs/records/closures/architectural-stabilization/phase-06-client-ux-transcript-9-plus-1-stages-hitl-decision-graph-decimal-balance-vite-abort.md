@@ -4,7 +4,7 @@
 | :--- | :--- |
 | **Document ID** | `ELIXENT-RECORD-STABILIZATION-06` |
 | **Classification** | `PERMANENT PHASE CLOSURE DOSSIER` |
-| **Execution Plan** | [`ELIXENT_EXECUTION_PLAN.md`](../../../Plans/ELIXENT_EXECUTION_PLAN.md) (`Phase 6 / Tasks 6.A1–6.D3`) |
+| **Execution Plan** | [`ELIXENT_EXECUTION_PLAN.md`](../../plans/elixent-architectural-stabilization-plan.md) (`Phase 6 / Tasks 6.A1–6.D3`) |
 | **Release Version** | `Elixent v0.35.0` |
 | **Closure Date** | `2026-12-01` |
 | **Authoritative Specs** | [`ADR-006`](../../../architecture/adrs/adr_006_unified_vite_tanstack_hono_rpc_architecture.md), [`ADR-010`](../../../architecture/adrs/adr_010_replay_safe_node_boundary_topology.md), [`ADR-012`](../../../architecture/adrs/adr_012_json_decision_ledger_and_graph_traversal.md), [`ADR-014`](../../../architecture/adrs/adr_014_deterministic_change_weight_and_anti_domino_gate.md), [`ADR-017`](../../../architecture/adrs/adr_017_elixent_htms_paradigm_lifecycle_and_atomic_projection.md), [`ADR-021`](../../../architecture/adrs/adr_021_dual_space_conformal_triage_and_hitl_pruning.md), [`ADR-022`](../../../architecture/adrs/adr_022_offline_conformal_calibration_and_dual_layer_drift_monitoring.md), [`SRS-02`](../../../specs/srs_02_multi_workspace_isolation_and_zk_vault_governance.md), [`SRS-03`](../../../specs/srs_03_editor_tabs_multi_ghost_review_and_two_tier_undo.md), [`SRS-04`](../../../specs/srs_04_multi_provider_ai_gateway_and_wallet_metering.md), [`SRS-05`](../../../specs/srs_05_htms_truth_maintenance_nogoods_and_drift_guard.md), [`SRS-06`](../../../specs/srs_06_system_one_provider_conformal_triage_and_calibration.md) |
@@ -14,7 +14,7 @@
 
 ## 1. Executive Summary
 
-Phase 6 executes **Tasks `6.A1`–`6.D3`** of [`ELIXENT_EXECUTION_PLAN.md`](../../../Plans/ELIXENT_EXECUTION_PLAN.md) across **Wave 6.1** (Vite dev server `AbortSignal` propagation, exact decimal credit balance views, `DecisionGraphExplorer` HTMS/dual-weight/modal context upgrade, and guarded `HITLQuestionCard`), **Wave 6.2** (`stream-handler.ts` OCC token parsing and `use-ai-stream.ts` transcript/stage/metadata/error hardening), and **Wave 6.3** (`use-editor-orchestrator.ts` / `editor-page.tsx` wiring and `chat-panel.tsx` BiDi transcript, `9+1` stage progression, `IN`-only ledger, and deferred-stale disclosure):
+Phase 6 executes **Tasks `6.A1`–`6.D3`** of [`ELIXENT_EXECUTION_PLAN.md`](../../plans/elixent-architectural-stabilization-plan.md) across **Wave 6.1** (Vite dev server `AbortSignal` propagation, exact decimal credit balance views, `DecisionGraphExplorer` HTMS/dual-weight/modal context upgrade, and guarded `HITLQuestionCard`), **Wave 6.2** (`stream-handler.ts` OCC token parsing and `use-ai-stream.ts` transcript/stage/metadata/error hardening), and **Wave 6.3** (`use-editor-orchestrator.ts` / `editor-page.tsx` wiring and `chat-panel.tsx` BiDi transcript, `9+1` stage progression, `IN`-only ledger, and deferred-stale disclosure):
 
 1. **Task 6.A1 (`vite.config.ts`):**
    - Extended `nodeRequestToWebRequest(req, fullUrl, res?)` with a request-scoped `AbortController` bound to `req` (`"aborted"`, `"close"` when `!req.complete`) and `res` (`"close"` when `!res.writableEnded`), passed `signal: abortController.signal` to `new Request(...)`, detached listeners via `requestAbortCleanupMap` inside `finally` blocks in `elixentHonoDevServerPlugin`, and hardened `pipeWebResponseToNodeResponse` to cancel the `ReadableStream` reader (`"CLIENT_DISCONNECTED"`) whenever `res.writableEnded || res.destroyed`.

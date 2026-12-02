@@ -4,7 +4,7 @@
 | :--- | :--- |
 | **Document ID** | `ELIXENT-ARCH-03` |
 | **Classification** | `LIVING SUBSYSTEM SPEC` (`src/core/workspace/*`, `src/core/ast/*`, `src/components/editor/markdown/*`, `src/lib/vault/*`) |
-| **Version & Status** | `v3.5 — Updated in Stabilization Phase 2 (v0.31.0) & Phase 6 (v0.35.0 — BiDi Transcript, 9+1 Stages, Guarded HITL, IN-Only Decision Graph UI, Decimal Balance & Vite Abort)` |
+| **Version & Status** | `v3.6 — Updated in Stabilization Phase 2 (v0.31.0), Phase 6 (v0.35.0 — BiDi Transcript, 9+1 Stages, Guarded HITL, IN-Only Decision Graph UI, Decimal Balance & Vite Abort) & Phase 7 (v0.36.0 — ownBodyHash, Unit/Live SQL OCC, Transcript/HITL/Billing Suites & Playwright E2E Journeys Verified)` |
 | **SSOT Scope** | Unified Workspace Provider contract (`IWorkspaceProvider`), Hybrid AST and Lexical Search Engine (`Hybrid AST + Lexical/BM25 Search`), Fence-Aware Heading Slicer (`Fence-Aware Slicer`), Multi-Hunk Ghost Preview protocol (`Multi-Hunk Ghost`) and Incremental Sync with `Diff3` and `ETag`, and Zero-Knowledge Vault boundaries (`vault_ref://` and `EphemeralVaultMemoryMap`). |
 | **Suite Index** | • [01_architecture_vision_and_adrs](./01_architecture_vision_and_adrs.md)<br>• [02_agent_orchestration_and_decision_engine](./02_agent_orchestration_and_decision_engine.md)<br>• [04_credit_metering_and_settlement_architecture](./04_credit_metering_and_settlement_architecture.md)<br>• [05_data_contracts_and_lugx_migration_plan](./05_data_contracts_and_lugx_migration_plan.md) |
 

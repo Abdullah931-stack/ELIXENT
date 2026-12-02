@@ -2,10 +2,10 @@
 
 Living register of known technical debt, accepted risks, and deferred work.
 Each entry records the decision owner and the mitigation currently in place.
-Last reviewed: 2026-12-01 (v0.35.0 — Phase 1 AI Gateway & Metering + Phase 2 AST ownBodyHash, Workspace Ledger OCC v2.1.0, Elixent HTMS Core, ScopedSemanticNogood & 6-Component Change Weight + Phase 3 Native Graph Runtime, v: 2 Gzip Checkpoints, Reducers & 29-Channel State + Phase 4 Unified SystemOneProvider, Dual-Space Conformal Triage & CalibrationStore v2 + Phase 5 9+1 Canonical Nodes, PSVG, Lazy Drift Guard, Node 7 Atomic OCC Rebase, Fail-Closed Boundaries & Hono SSE Route + Phase 6 Client UX & Dev Server Hardening: BiDi Transcript, 9+1 Stages, Guarded HITL, IN-Only Decision Graph UI, Decimal Balance & Vite Abort).
+Last reviewed: 2026-12-02 (v0.36.0 — Stabilization Phases 1–7 Complete & Execution Plan Archived: AI Gateway & Metering + AST ownBodyHash, Workspace Ledger OCC v2.1.0, HTMS Core, Nogoods & Change Weight + Native Graph Runtime, v: 2 Gzip Checkpoints, Reducers & 29-Channel State + SystemOneProvider, Dual-Space Conformal Triage & CalibrationStore v2 + 9+1 Canonical Nodes, PSVG, Lazy Drift Guard, Node 7 Atomic OCC Rebase & Hono SSE Route + Client UX & Dev Server Hardening + Popperian 7-Gate Harness & Playwright E2E Journeys).
 
 <!-- BEGIN:SSOT_TEST_METRICS_INLINE -->
-**Active Verification Baseline:** 171 unit suites (3662 tests) · 22 live suites (101 tests) · 18 E2E specs (20 journeys) — 100% Passing.
+**Active Verification Baseline:** 180 unit suites (3813 tests) · 22 live suites (101 tests) · 20 E2E specs (24 journeys) — 100% Passing.
 <!-- END:SSOT_TEST_METRICS_INLINE -->
 
 ---

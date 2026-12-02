@@ -8,7 +8,7 @@
 | **Companion ADRs & SRS** | [`ADR-010`](../architecture/adrs/adr_010_replay_safe_node_boundary_topology.md), [`ADR-014`](../architecture/adrs/adr_014_deterministic_change_weight_and_anti_domino_gate.md), [`ADR-015`](../architecture/adrs/adr_015_two_tier_workspace_undo_and_turn_rollback.md), [`ADR-017`](../architecture/adrs/adr_017_elixent_htms_paradigm_lifecycle_and_atomic_projection.md), [`ADR-018`](../architecture/adrs/adr_018_scoped_semantic_nogood_registry_and_hard_veto.md), [`ADR-019`](../architecture/adrs/adr_019_post_discovery_lazy_semantic_drift_guard.md) · [`SRS-01`](./srs_01_agent_orchestration_decision_graph_and_weight_engine.md), [`SRS-03`](./srs_03_editor_tabs_multi_ghost_review_and_two_tier_undo.md), [`SRS-04`](./srs_04_multi_provider_ai_gateway_and_wallet_metering.md), [`SRS-05`](./srs_05_htms_truth_maintenance_nogoods_and_drift_guard.md) |
 | **Reference Baseline** | `Elixent v0.29.0` (`Vite 6 SPA + TanStack Router + Hono RPC`) |
 | **Target Repository Scope** | `../../src/lib/jev/client.ts`, `../../src/lib/jev/conformal-classifier.ts`, `../../src/lib/jev/calibration-store.ts`, `../../src/core/agent/nodes/jev-scoring-nodes.ts`, `../../src/core/agent/nodes/hitl-nodes.ts`, `../../src/core/agent/schemas/decision-schemas.ts`, `../../src/config/models.config.json`, `../../src/components/agent/hitl-question-card.tsx` |
-| **Status** | `Phase 4 Core Implemented (v0.33.0 — SystemOneProvider, Dual-Space Conformal Triage & CalibrationStore v2 in src/lib/jev/{client,conformal-classifier,calibration-store}.ts; calibrationPriors Retired from models.config.json & derivation.ts); Phase 5 Node 2/4/5/6/6b Wiring & Clean-Cut Purge of @deprecated Facades Implemented (v0.34.0); Phase 6 Guarded HITLQuestionCard Pagination, Pruning & overrideReason UI Implemented (v0.35.0); Popperian Verification Harness Planned (Phase 7)` |
+| **Status** | `Phase 4 Core Implemented (v0.33.0 — SystemOneProvider, Dual-Space Conformal Triage & CalibrationStore v2 in src/lib/jev/{client,conformal-classifier,calibration-store}.ts; calibrationPriors Retired from models.config.json & derivation.ts); Phase 5 Node 2/4/5/6/6b Wiring & Clean-Cut Purge of @deprecated Facades Implemented (v0.34.0); Phase 6 Guarded HITLQuestionCard Pagination, Pruning & overrideReason UI Implemented (v0.35.0); Phase 7 SystemOneProvider, Dual-Space Conformal & Popperian 7-Gate Verification Harness Verified (v0.36.0)` |
 
 ---
 
@@ -925,7 +925,7 @@ Production rollout follows two empirical validation phases governed by 7 determi
 
 All verification suites reside in `../../src/test/jev/` and `../../src/test/agent/` and execute deterministically in Vitest with zero live vendor network calls.
 
-### 5.1. `SystemOneProvider` Transport, Locale Routing & Chunk Isolation (`../../src/test/jev/`)
+### 5.1. `SystemOneProvider` Transport, Locale Routing & Chunk Isolation (`../../src/test/jev/system-one-provider-v2.test.ts`)
 
 1. **Schema Preservation & Deterministic Chunking (`REQ-SYS1-04`):**
    - Assert `createCanonicalDecisionBatchSchema().parse` accepts a `12`-decision batch (`max(12)`).
@@ -942,7 +942,7 @@ All verification suites reside in `../../src/test/jev/` and `../../src/test/agen
    - Verify `evaluateComparativePass2` executes on `primaryModelId` when `tier2ModelId` is `null` or `undefined` (zero cold-start deadlock).
    - Verify `computeSystemOneMultiModelCostMicro` sums input token costs across both `primaryModelId` and `tier2ModelId` with `$0` output cost and `creditsPer1kCacheRead === null` safety.
 
-### 5.2. Dual-Space Conformal Math, Safety Gates & HITL Queueing (`../../src/test/jev/` & `../../src/test/agent/`)
+### 5.2. Dual-Space Conformal Math, Safety Gates & HITL Queueing (`../../src/test/jev/dual-space-conformal-triage.test.ts` & `../../src/test/agent/`)
 
 1. **Algebraic Containment Invariance Property Test (`REQ-CONF-01`):**
    - Exhaustively fuzz across `>= 10,000` combinations of $\tau_{\text{out}}^{\text{base}} \in [0.0, 1.0]$ (explicitly including sharp models at $\tau_{\text{out}}^{\text{base}} = 0.99$), $\tau_{\text{in}}^{\text{base}} \in [0.0, 1.0]$, $\delta_{\text{eff}} \in [0, 0.12]$, and `permissionMode` $\in \{\text{"safe"}, \text{"semi\_auto"}, \text{"full\_auto"}\}$ ($\delta_{\text{mode}} = -0.02$): assert `0` violations of $0.30 \le \tau_{\text{out}} \le \tau_{\text{in}} \le 0.98$ and $\mathcal{C}_{\text{in}}(x) \subseteq \mathcal{C}_{\text{out}}(x)$.
@@ -962,7 +962,7 @@ All verification suites reside in `../../src/test/jev/` and `../../src/test/agen
    - Assert $|\mathcal{C}_{\text{out}}| \ge 2$ emits `primaryOptionKeys = C_out` + `collapsedOptionKeys` while retaining all `3–4` options in `options` (`ClarificationQuestionItemSchema.min(2)` passes), and $|\mathcal{C}_{\text{out}}| \le 1$ omits pruning and emits `candidateBadgeOptionKeys`.
    - Assert selecting a collapsed option revealed via `"Show all options"` triggers server-side `COUT_COVERAGE_MISS` ingestion in `hitlClarificationNode`.
 
-### 5.3. Offline Calibration, Dual-Layer Drift, Sybil Isolation & Popperian Gates (`../../src/test/jev/`)
+### 5.3. Offline Calibration, Dual-Layer Drift, Sybil Isolation & Popperian Gates (`../../src/test/jev/offline-calibration-drift-and-popperian-gates.test.ts`)
 
 1. **Monotonicity & Locale Partitioning (`REQ-CAL-01`, `REQ-CAL-06`):**
    - Assert `validateOfflineCalibrationTable` rejects inverted quantiles (`qHatCore05 < qHatPeriph20` / `STRICT_05 < RELAXED_20`).

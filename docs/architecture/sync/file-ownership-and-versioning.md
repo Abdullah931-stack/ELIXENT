@@ -134,8 +134,8 @@ To guarantee high cohesion and single-responsibility isolation, file, folder, an
 
 ## 4. Verification & Testing Evidence
  
- - `src/test/workspace/multi-workspace-isolation.test.ts`: Unit and cross-contract tests verifying `deriveDefaultWorkspaceId`, `resolveOrEnsureWorkspaceId`, `deleteWorkspace` protection, `decryptEntireWorkspace` atomic rollback/commit, `CloudPostgresWorkspaceProvider` (`403 CrossWorkspaceAccessForbiddenError`, `409 DecisionLedgerConflictError`, `403 DECISION_LEDGER_DELETE_FORBIDDEN`, `mergeSectionThreeWay` closed-file OCC), `400 WORKSPACE_ENCRYPTION_REQUIRED` across actions/REST/RPC, and `exportWorkspaceAsZip`.
- - `src/test/workspace/multi-workspace-isolation.live.test.ts`: Real PostgreSQL live integration suite on the isolated Neon test branch verifying `idx_files_workspace_parent_title_live`, `agent_checkpoints` cascade delete, `user_vault_profiles.allow_ai_on_encrypted_files` DB default (`true`), `decryptEntireWorkspace` SQL transaction rollback, cross-workspace `403`, and `400 WORKSPACE_ENCRYPTION_REQUIRED`.
+ - `src/test/workspace/multi-workspace-isolation.test.ts` & `src/test/workspace/own-body-hash-and-ledger-occ.test.ts`: Unit and cross-contract tests verifying `deriveDefaultWorkspaceId`, `resolveOrEnsureWorkspaceId`, `deleteWorkspace` protection, `decryptEntireWorkspace` atomic rollback/commit, `CloudPostgresWorkspaceProvider` (`403 CrossWorkspaceAccessForbiddenError`, `409 DecisionLedgerConflictError`, `403 DECISION_LEDGER_DELETE_FORBIDDEN`, `mergeSectionThreeWay` closed-file OCC), `ownBodyHash` subtree isolation, compact `v2.1.0` serialization, `400 WORKSPACE_ENCRYPTION_REQUIRED` across actions/REST/RPC, and `exportWorkspaceAsZip`.
+ - `src/test/workspace/multi-workspace-isolation.live.test.ts`: Real PostgreSQL live integration suite on the isolated Neon test branch verifying `idx_files_workspace_parent_title_live`, `agent_checkpoints` cascade delete, `user_vault_profiles.allow_ai_on_encrypted_files` DB default (`true`), `decryptEntireWorkspace` SQL transaction rollback, concurrent two-writer SQL `OCC` race (`DecisionLedgerConflictError`), cross-workspace `403`, and `400 WORKSPACE_ENCRYPTION_REQUIRED`.
  - `src/test/server/phase-08-ownership-and-cycles.test.ts`: 18 tests verifying server session enforcement, UUID validation, cross-tenant 404 shielding, cycle detection, copy depth bounds, 412 deletion preconditions, and test route isolation.
  - `src/test/server/cross-user-ownership.test.ts`: 11 integration tests verifying cross-user isolation across `createFile`, `copyFile`, `moveFile`, `getFile`, `updateFileContent`, `deleteFile`, `importFile`, AI reservations, streaming, and atomic UPSERT user sync.
  - `src/test/server/file-ops.ownership.test.ts`: Covers cross-user parent validation, cycle detection across arbitrary hierarchy depth, and precondition enforcement (428/412) in `src/server/actions/files.ts` and `src/server/actions/folders.ts`.
@@ -148,7 +148,7 @@ To guarantee high cohesion and single-responsibility isolation, file, folder, an
  - `src/test/vault/vault-import.integration.test.ts`: Integration test verifying direct client-encrypted vault import pipeline.
 
 <!-- BEGIN:SSOT_TEST_METRICS_INLINE -->
-**Active Verification Baseline:** 171 unit suites (3662 tests) · 22 live suites (101 tests) · 18 E2E specs (20 journeys) — 100% Passing.
+**Active Verification Baseline:** 180 unit suites (3813 tests) · 22 live suites (101 tests) · 20 E2E specs (24 journeys) — 100% Passing.
 <!-- END:SSOT_TEST_METRICS_INLINE -->
 
 ---
