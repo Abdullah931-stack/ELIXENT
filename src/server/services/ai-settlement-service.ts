@@ -3,7 +3,7 @@ import { txDb } from "@/server/db/transactional";
 import * as schema from "@/server/db/schema";
 import crypto from "node:crypto";
 import { TierName } from "@/config/tiers.config";
-import { eq, and, sql } from "drizzle-orm";
+import { eq, and, gte, sql } from "drizzle-orm";
 import { isRedisConfigured, redis } from "@/lib/redis";
 import { REDIS_KEYS } from "@/lib/metering/constants";
 import {
@@ -51,7 +51,7 @@ export async function getTodayUsage(userId: string) {
     const txs = await db.query.creditLedgerTransactions.findMany({
         where: and(
             eq(schema.creditLedgerTransactions.userId, userId),
-            sql`${schema.creditLedgerTransactions.createdAt} >= ${todayStart}`
+            gte(schema.creditLedgerTransactions.createdAt, todayStart)
         ),
     });
 

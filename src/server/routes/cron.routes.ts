@@ -7,8 +7,9 @@
 
 import { Hono } from "hono";
 import { timingSafeEqual } from "crypto";
-import { sql } from "drizzle-orm";
+import { lte, sql } from "drizzle-orm";
 import { db } from "@/server/db";
+import * as schema from "@/server/db/schema";
 import { acquireCronLock } from "@/lib/cron/lock";
 import { redis, isRedisConfigured } from "@/lib/redis";
 import { REDIS_KEYS, DIRTY_SETTLEMENT_GRACE_MS } from "@/lib/metering/constants";
@@ -166,7 +167,7 @@ export async function handlePurgeDeletedCron(request: Request): Promise<Response
         const result = await db.execute(sql`
             WITH doomed AS (
                 SELECT id FROM files
-                WHERE deleted_at <= ${cutoff}
+                WHERE ${lte(schema.files.deletedAt, cutoff)}
                 LIMIT ${BATCH_LIMIT}
             )
             DELETE FROM files USING doomed
