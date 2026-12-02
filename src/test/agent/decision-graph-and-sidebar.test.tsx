@@ -870,6 +870,7 @@ describe("Sidebar — Decision Ledger Filtering, Graph Action, Workspace Switche
     // Wait for ws-1 files and ledger preload
     await waitFor(() => {
       expect(screen.getByText("design-spec.md")).toBeDefined();
+      expect(screen.queryByText("beta-notes.md")).toBeNull();
     });
 
     // decisions.ledger.json MUST be filtered out of raw Markdown tree

@@ -105,8 +105,10 @@ export function Sidebar({ userId }: SidebarProps = {}) {
     const [showDecisionGraph, setShowDecisionGraph] = useState(false);
     const [decisionLedgerDoc, setDecisionLedgerDoc] = useState<DecisionLedgerDocument | null>(null);
     const [isExportingZip, setIsExportingZip] = useState(false);
+    const loadFilesRequestIdRef = useRef(0);
     const workspaceTabs = useOptionalWorkspaceTabs();
     const activeWorkspaceId = workspaceTabs?.activeWorkspaceId;
+    const hasWorkspaceProvider = workspaceTabs !== null;
     const isDecisionGraphOpen = workspaceTabs
         ? workspaceTabs.isDecisionGraphOpen
         : showDecisionGraph;
@@ -140,21 +142,41 @@ export function Sidebar({ userId }: SidebarProps = {}) {
     }, [userId]);
 
     useEffect(() => {
-        void loadFiles();
+        let cancelled = false;
+        void loadFiles(() => cancelled);
         void resolveEffectiveUserId().then((uid) => {
-            if (uid) setEffectiveUserId(uid);
+            if (!cancelled && uid) setEffectiveUserId(uid);
         });
-    }, [resolveEffectiveUserId, activeWorkspaceId]);
+        return () => {
+            cancelled = true;
+        };
+    }, [resolveEffectiveUserId, activeWorkspaceId, hasWorkspaceProvider]);
 
-    async function loadFiles() {
+    async function loadFiles(isCancelled?: () => boolean) {
+        const requestId = ++loadFilesRequestIdRef.current;
+        const targetWorkspaceId = activeWorkspaceId;
+
+        if (hasWorkspaceProvider && !targetWorkspaceId) {
+            setRawFiles([]);
+            setFiles([]);
+            setDecisionLedgerDoc(null);
+            setLoading(false);
+            return;
+        }
+
+        const isStale = () =>
+            Boolean(isCancelled?.()) || requestId !== loadFilesRequestIdRef.current;
+
         try {
             setLoading(true);
             const result = await getUserFiles();
+            if (isStale()) return;
+
             if (result.success && result.data) {
                 setRawFiles(result.data);
 
-                const workspaceScoped = activeWorkspaceId
-                    ? result.data.filter((f) => f.workspaceId === activeWorkspaceId)
+                const workspaceScoped = targetWorkspaceId
+                    ? result.data.filter((f) => f.workspaceId === targetWorkspaceId)
                     : result.data;
 
                 // Exclude internal decision_ledger artifacts from raw Markdown file tree
@@ -164,6 +186,8 @@ export function Sidebar({ userId }: SidebarProps = {}) {
 
                 // Build nested tree structure from flat array
                 const { buildFileTree } = await import('@/lib/utils/file-tree');
+                if (isStale()) return;
+
                 const treeData = buildFileTree(visibleMarkdownFiles);
                 setFiles(treeData);
 
@@ -180,9 +204,13 @@ export function Sidebar({ userId }: SidebarProps = {}) {
                 console.warn("[Sidebar] Failed to load files:", result.error);
             }
         } catch (error) {
-            console.error("Failed to load files:", error);
+            if (!isStale()) {
+                console.error("Failed to load files:", error);
+            }
         } finally {
-            setLoading(false);
+            if (!isStale()) {
+                setLoading(false);
+            }
         }
     }
 
