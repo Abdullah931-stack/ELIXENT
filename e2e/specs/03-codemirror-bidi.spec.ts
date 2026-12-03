@@ -27,11 +27,15 @@ test.describe("Scenario 3: Native CodeMirror 6 Markdown & BiDi RTL", () => {
         const cmEditor = page.locator(".cm-editor");
         await expect(cmEditor).toBeVisible({ timeout: 15000 });
 
-        // 4. Verify text content rendered in editor
+        // 4. Verify text content rendered in editor and hydration/sync readiness before typing
+        const editorContainer = page.locator('[data-hydration-status="ready"][data-sync-ready="true"]');
+        await expect(editorContainer).toBeVisible({ timeout: 15000 });
+
         const cmContent = page.locator(".cm-content");
         await expect(cmContent).toBeVisible();
         await expect(cmContent).toContainText("مرحبا بكم في محرر ماركداون");
         await expect(cmContent).toHaveAttribute("contenteditable", "true", { timeout: 15000 });
+        await expect(cmContent).not.toHaveAttribute("aria-readonly", "true", { timeout: 15000 });
 
         // 5. Verify BiDi auto-detection / RTL attribute on Arabic text lines
         const arabicLine = page.locator('.cm-line[dir="auto"], .cm-line[dir="rtl"], .cm-line.cm-bidi-rtl').first();

@@ -628,6 +628,9 @@ export function useEditorOrchestrator({
             encryptionMeta?: FileEncryptionMetadata | null,
             rawEncryptedContent?: string | null
         ) => {
+            const targetFileId = fileIdRef.current;
+            const targetLocalRevision = localRevisionRef.current;
+
             baseContentRef.current = cleanPlaintextContent;
             const isEnc = encrypted ?? isEncryptedRef.current;
             if (rawEncryptedContent) {
@@ -652,7 +655,7 @@ export function useEditorOrchestrator({
                     try {
                         const effectiveUid = await resolveEffectiveUserId();
                         const encResult = await SyncCryptoGateway.encryptOutbound(
-                            fileIdRef.current,
+                            targetFileId,
                             cleanPlaintextContent,
                             effectiveUid
                         );
@@ -669,9 +672,13 @@ export function useEditorOrchestrator({
                 }
             }
 
+            if (isDirtyRef.current || fileIdRef.current !== targetFileId) {
+                return;
+            }
+
             try {
                 await sh.saveLocal({
-                    id: fileIdRef.current,
+                    id: targetFileId,
                     content: storageContent,
                     title: docTitle,
                     parentFolderId: parentFolderId ?? parentFolderIdRef.current,
@@ -680,9 +687,11 @@ export function useEditorOrchestrator({
                     isEncrypted: isEnc,
                     encryptionMetadata: metaToStore,
                     isDirty: false,
-                    localRevision: localRevisionRef.current,
+                    localRevision: targetLocalRevision,
                 });
-                initialBaselinePersistedRef.current = true;
+                if (!isDirtyRef.current && fileIdRef.current === targetFileId) {
+                    initialBaselinePersistedRef.current = true;
+                }
             } catch (err) {
                 console.error("[Orchestrator] Failed to persist clean baseline:", err);
             }
@@ -799,9 +808,13 @@ export function useEditorOrchestrator({
         onRemoteUpdate: conflictHook.handleRemoteUpdate,
         onBeforePullConflictCheck: async (targetFileId: string) => {
             const flushed = await flushDirtyEditorStateToIDB(targetFileId);
-            if (flushed) {
+            if (flushed && !isBlockedByConflict()) {
                 setTimeout(() => {
-                    if (isDirtyRef.current && fileIdRef.current === targetFileId) {
+                    if (
+                        !isBlockedByConflict() &&
+                        isDirtyRef.current &&
+                        fileIdRef.current === targetFileId
+                    ) {
                         const live = adapterRef.current ? adapterRef.current.getValue() : editorContentRef.current || content;
                         void executeServerWriteRef.current?.(live, targetFileId);
                     }
@@ -836,6 +849,7 @@ export function useEditorOrchestrator({
         }
     }, [
         syncHook.isInitialized,
+        hydration,
         fileId,
         content,
         title,

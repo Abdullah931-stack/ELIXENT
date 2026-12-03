@@ -80,6 +80,8 @@ export function useSync(options: UseSyncOptions): UseSyncReturn {
         onBeforePullConflictCheckRef.current = onBeforePullConflictCheck;
     }, [onBeforePullConflictCheck]);
 
+    const saveLocalChainByFileIdRef = useRef<Map<string, Promise<void>>>(new Map());
+
     // Unified scoped lifecycle effect
     useEffect(() => {
         const normalizedUserId = userId?.trim();
@@ -313,104 +315,120 @@ export function useSync(options: UseSyncOptions): UseSyncReturn {
     }, [userId, isInitialized]);
 
     const saveLocal = useCallback(async (file: Partial<IDBFile> & { id: string; content: string }): Promise<void> => {
-        const activeIdb = idbManagerRef.current;
-        if (!userId?.trim() || !activeIdb) return;
-        const existingFile = await activeIdb.getFile(file.id);
-        const normalizedContent = normalizeMarkdownSource(file.content);
+        const prevChain = saveLocalChainByFileIdRef.current.get(file.id) ?? Promise.resolve();
+        const nextChain = prevChain
+            .catch(() => undefined)
+            .then(async () => {
+                const activeIdb = idbManagerRef.current;
+                if (!userId?.trim() || !activeIdb) return;
+                const existingFile = await activeIdb.getFile(file.id);
+                const normalizedContent = normalizeMarkdownSource(file.content);
 
-        const isTargetDirty = file.isDirty !== undefined ? file.isDirty : true;
+                const isTargetDirty = file.isDirty !== undefined ? file.isDirty : true;
 
-        // Preserve or compute baseSnapshot before the file is edited
-        let baseSnapshot: IDBFile['baseSnapshot'] = undefined;
-        if (isTargetDirty) {
-            if (file.baseSnapshot) {
-                baseSnapshot = file.baseSnapshot;
-            } else if (existingFile?.baseSnapshot) {
-                baseSnapshot = existingFile.baseSnapshot;
-            } else if (existingFile && !existingFile.isDirty) {
-                // First dirty modification on a clean file: record the pristine base snapshot
-                baseSnapshot = {
-                    content: normalizeMarkdownSource(existingFile.content),
-                    etag: existingFile.etag,
-                    version: existingFile.version,
-                    title: existingFile.title,
-                    parentFolderId: existingFile.parentFolderId,
-                    isEncrypted: file.isEncrypted ?? existingFile.isEncrypted ?? false,
-                    encryptionMetadata: file.encryptionMetadata ?? existingFile.encryptionMetadata ?? null,
-                };
-            }
-        } else {
-            // Clean file: baseSnapshot matches confirmed state or explicit baseSnapshot
-            baseSnapshot = file.baseSnapshot ?? {
-                content: normalizedContent,
-                etag: file.etag !== undefined ? file.etag : (existingFile?.etag || ''),
-                version: file.version !== undefined ? file.version : (existingFile?.version || 0),
-                title: file.title || existingFile?.title || 'Untitled',
-                parentFolderId: file.parentFolderId !== undefined ? file.parentFolderId : (existingFile?.parentFolderId ?? null),
-                isEncrypted: file.isEncrypted ?? existingFile?.isEncrypted ?? false,
-                encryptionMetadata: file.encryptionMetadata ?? existingFile?.encryptionMetadata ?? null,
-            };
-        }
-        const currentRevision = file.localRevision !== undefined
-            ? file.localRevision
-            : (existingFile?.localRevision ?? 0);
-        const nextRevision = isTargetDirty ? currentRevision + 1 : currentRevision;
-
-        const idbFile: IDBFile = {
-            id: file.id,
-            content: normalizedContent,
-            title: file.title || existingFile?.title || 'Untitled',
-            etag: file.etag !== undefined ? file.etag : (existingFile?.etag || ''),
-            version: file.version !== undefined ? file.version : (existingFile?.version || 0),
-            parentFolderId: file.parentFolderId !== undefined ? file.parentFolderId : (existingFile?.parentFolderId ?? null),
-            isFolder: file.isFolder ?? existingFile?.isFolder ?? false,
-            isEncrypted: file.isEncrypted !== undefined ? file.isEncrypted : (existingFile?.isEncrypted ?? false),
-            encryptionMetadata: file.encryptionMetadata !== undefined ? file.encryptionMetadata : (existingFile?.encryptionMetadata ?? null),
-            lastModified: Date.now(),
-            lastSyncedAt: file.isDirty === false ? Date.now() : (existingFile?.lastSyncedAt || 0),
-            isDirty: isTargetDirty,
-            localRevision: nextRevision,
-            baseSnapshot,
-        };
-        await activeIdb.saveFile(idbFile);
-
-        // Record operation in IDB if file has uncommitted local edits (coalesce sequential edits)
-        if (idbFile.isDirty) {
-            const opId = `op_${userId}_${file.id}_${Date.now()}`;
-            await activeIdb.coalesceOperation({
-                id: opId,
-                operationId: opId,
-                userId,
-                fileId: file.id,
-                baseVersion: baseSnapshot?.version || existingFile?.version || 1,
-                localRevision: nextRevision,
-                status: 'queued',
-                attempts: 0,
-                operationType: 'update',
-                position: 0,
-                content: normalizedContent,
-                previousContent: baseSnapshot?.content || (existingFile ? normalizeMarkdownSource(existingFile.content) : ''),
-                timestamp: Date.now(),
-                synced: false,
-                isEncrypted: idbFile.isEncrypted,
-                snapshot: baseSnapshot ? {
-                    content: baseSnapshot.content,
-                    etag: baseSnapshot.etag,
-                    version: baseSnapshot.version,
-                } : undefined,
-            });
-        } else {
-            // When marking clean, mark all operations for this file as synced to prevent re-sync loops
-            const ops = await activeIdb.getOperations(file.id);
-            for (const op of ops) {
-                if (!op.synced) {
-                    await activeIdb.updateOperationStatus(op.id, 'synced', { synced: true });
+                // Preserve or compute baseSnapshot before the file is edited
+                let baseSnapshot: IDBFile['baseSnapshot'] = undefined;
+                if (isTargetDirty) {
+                    if (file.baseSnapshot) {
+                        baseSnapshot = file.baseSnapshot;
+                    } else if (existingFile?.baseSnapshot) {
+                        baseSnapshot = existingFile.baseSnapshot;
+                    } else if (existingFile && !existingFile.isDirty) {
+                        // First dirty modification on a clean file: record the pristine base snapshot
+                        baseSnapshot = {
+                            content: normalizeMarkdownSource(existingFile.content),
+                            etag: existingFile.etag,
+                            version: existingFile.version,
+                            title: existingFile.title,
+                            parentFolderId: existingFile.parentFolderId,
+                            isEncrypted: file.isEncrypted ?? existingFile.isEncrypted ?? false,
+                            encryptionMetadata: file.encryptionMetadata ?? existingFile.encryptionMetadata ?? null,
+                        };
+                    }
+                } else {
+                    // Clean file: baseSnapshot matches confirmed state or explicit baseSnapshot
+                    baseSnapshot = file.baseSnapshot ?? {
+                        content: normalizedContent,
+                        etag: file.etag !== undefined ? file.etag : (existingFile?.etag || ''),
+                        version: file.version !== undefined ? file.version : (existingFile?.version || 0),
+                        title: file.title || existingFile?.title || 'Untitled',
+                        parentFolderId: file.parentFolderId !== undefined ? file.parentFolderId : (existingFile?.parentFolderId ?? null),
+                        isEncrypted: file.isEncrypted ?? existingFile?.isEncrypted ?? false,
+                        encryptionMetadata: file.encryptionMetadata ?? existingFile?.encryptionMetadata ?? null,
+                    };
                 }
-            }
-        }
+                const currentRevision = file.localRevision !== undefined
+                    ? file.localRevision
+                    : (existingFile?.localRevision ?? 0);
+                const nextRevision = isTargetDirty ? currentRevision + 1 : currentRevision;
 
-        const dirtyFiles = await activeIdb.getDirtyFiles();
-        setPendingCount(dirtyFiles.length);
+                const idbFile: IDBFile = {
+                    id: file.id,
+                    content: normalizedContent,
+                    title: file.title || existingFile?.title || 'Untitled',
+                    etag: file.etag !== undefined ? file.etag : (existingFile?.etag || ''),
+                    version: file.version !== undefined ? file.version : (existingFile?.version || 0),
+                    parentFolderId: file.parentFolderId !== undefined ? file.parentFolderId : (existingFile?.parentFolderId ?? null),
+                    isFolder: file.isFolder ?? existingFile?.isFolder ?? false,
+                    isEncrypted: file.isEncrypted !== undefined ? file.isEncrypted : (existingFile?.isEncrypted ?? false),
+                    encryptionMetadata: file.encryptionMetadata !== undefined ? file.encryptionMetadata : (existingFile?.encryptionMetadata ?? null),
+                    lastModified: Date.now(),
+                    lastSyncedAt: file.isDirty === false ? Date.now() : (existingFile?.lastSyncedAt || 0),
+                    isDirty: isTargetDirty,
+                    localRevision: nextRevision,
+                    baseSnapshot,
+                };
+                await activeIdb.saveFile(idbFile);
+
+                // Record operation in IDB if file has uncommitted local edits (coalesce sequential edits)
+                if (idbFile.isDirty) {
+                    const opId = `op_${userId}_${file.id}_${Date.now()}`;
+                    await activeIdb.coalesceOperation({
+                        id: opId,
+                        operationId: opId,
+                        userId,
+                        fileId: file.id,
+                        baseVersion: baseSnapshot?.version || existingFile?.version || 1,
+                        localRevision: nextRevision,
+                        status: 'queued',
+                        attempts: 0,
+                        operationType: 'update',
+                        position: 0,
+                        content: normalizedContent,
+                        previousContent: baseSnapshot?.content || (existingFile ? normalizeMarkdownSource(existingFile.content) : ''),
+                        timestamp: Date.now(),
+                        synced: false,
+                        isEncrypted: idbFile.isEncrypted,
+                        snapshot: baseSnapshot ? {
+                            content: baseSnapshot.content,
+                            etag: baseSnapshot.etag,
+                            version: baseSnapshot.version,
+                        } : undefined,
+                    });
+                } else {
+                    // When marking clean, mark all operations for this file as synced to prevent re-sync loops
+                    const ops = await activeIdb.getOperations(file.id);
+                    for (const op of ops) {
+                        if (!op.synced) {
+                            await activeIdb.updateOperationStatus(op.id, 'synced', { synced: true });
+                        }
+                    }
+                }
+
+                const dirtyFiles = await activeIdb.getDirtyFiles();
+                setPendingCount(dirtyFiles.length);
+            });
+
+        const trackedChain = nextChain
+            .catch(() => undefined)
+            .finally(() => {
+                if (saveLocalChainByFileIdRef.current.get(file.id) === trackedChain) {
+                    saveLocalChainByFileIdRef.current.delete(file.id);
+                }
+            });
+        saveLocalChainByFileIdRef.current.set(file.id, trackedChain);
+
+        return nextChain;
     }, [userId]);
 
     const loadLocal = useCallback(async (fileId: string): Promise<IDBFile | null> => {

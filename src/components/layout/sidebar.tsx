@@ -106,9 +106,16 @@ export function Sidebar({ userId }: SidebarProps = {}) {
     const [decisionLedgerDoc, setDecisionLedgerDoc] = useState<DecisionLedgerDocument | null>(null);
     const [isExportingZip, setIsExportingZip] = useState(false);
     const loadFilesRequestIdRef = useRef(0);
+    const refreshLedgerRequestIdRef = useRef(0);
     const workspaceTabs = useOptionalWorkspaceTabs();
     const activeWorkspaceId = workspaceTabs?.activeWorkspaceId;
+    const isWorkspacesLoading = workspaceTabs?.isWorkspacesLoading ?? false;
+    const workspaceCount = workspaceTabs?.workspaces.length ?? 0;
     const hasWorkspaceProvider = workspaceTabs !== null;
+    const isWorkspaceUnresolved =
+        hasWorkspaceProvider &&
+        !activeWorkspaceId &&
+        (isWorkspacesLoading || workspaceCount > 0);
     const isDecisionGraphOpen = workspaceTabs
         ? workspaceTabs.isDecisionGraphOpen
         : showDecisionGraph;
@@ -150,17 +157,17 @@ export function Sidebar({ userId }: SidebarProps = {}) {
         return () => {
             cancelled = true;
         };
-    }, [resolveEffectiveUserId, activeWorkspaceId, hasWorkspaceProvider]);
+    }, [resolveEffectiveUserId, activeWorkspaceId, hasWorkspaceProvider, isWorkspacesLoading, workspaceCount]);
 
     async function loadFiles(isCancelled?: () => boolean) {
         const requestId = ++loadFilesRequestIdRef.current;
         const targetWorkspaceId = activeWorkspaceId;
 
-        if (hasWorkspaceProvider && !targetWorkspaceId) {
+        if (hasWorkspaceProvider && !targetWorkspaceId && (isWorkspacesLoading || workspaceCount > 0)) {
             setRawFiles([]);
             setFiles([]);
             setDecisionLedgerDoc(null);
-            setLoading(false);
+            setLoading(true);
             return;
         }
 
@@ -196,7 +203,7 @@ export function Sidebar({ userId }: SidebarProps = {}) {
                     (f) => f.artifactRole === "decision_ledger" && f.deletedAt == null
                 );
                 if (ledgerRecord) {
-                    void loadDecisionLedgerMetadata(ledgerRecord);
+                    void loadDecisionLedgerMetadata(ledgerRecord, isStale);
                 } else {
                     setDecisionLedgerDoc(null);
                 }
@@ -238,14 +245,17 @@ export function Sidebar({ userId }: SidebarProps = {}) {
     }, []);
 
     useEffect(() => {
-        if (!isDecisionGraphOpen) return;
+        if (!isDecisionGraphOpen || isWorkspaceUnresolved) return;
         let cancelled = false;
+        const requestId = ++refreshLedgerRequestIdRef.current;
         const targetWorkspaceId = activeWorkspaceId;
+        const isStale = () =>
+            cancelled || requestId !== refreshLedgerRequestIdRef.current;
 
         async function refreshLedgerOnOpen() {
             try {
                 const result = await getUserFiles();
-                if (cancelled || !result.success || !result.data) return;
+                if (isStale() || !result.success || !result.data) return;
 
                 const workspaceScoped = targetWorkspaceId
                     ? result.data.filter((f) => f.workspaceId === targetWorkspaceId)
@@ -254,16 +264,16 @@ export function Sidebar({ userId }: SidebarProps = {}) {
                     (f) => f.artifactRole === "decision_ledger" && f.deletedAt == null
                 );
                 if (!ledgerRecord) {
-                    if (!cancelled) setDecisionLedgerDoc(null);
+                    if (!isStale()) setDecisionLedgerDoc(null);
                     return;
                 }
 
                 const doc = await fetchAndDecryptLedger(ledgerRecord);
-                if (!cancelled && doc) {
+                if (!isStale() && doc) {
                     setDecisionLedgerDoc(doc);
                 }
             } catch (err) {
-                if (!cancelled) {
+                if (!isStale()) {
                     console.warn("[Sidebar] Failed to refresh decision ledger on open:", err);
                 }
             }
@@ -273,16 +283,22 @@ export function Sidebar({ userId }: SidebarProps = {}) {
         return () => {
             cancelled = true;
         };
-    }, [isDecisionGraphOpen, activeWorkspaceId, fetchAndDecryptLedger]);
+    }, [isDecisionGraphOpen, isWorkspaceUnresolved, activeWorkspaceId, fetchAndDecryptLedger]);
 
-    async function loadDecisionLedgerMetadata(ledgerRecord: FileRecord) {
+    async function loadDecisionLedgerMetadata(
+        ledgerRecord: FileRecord,
+        isStale?: () => boolean
+    ) {
         try {
             const doc = await fetchAndDecryptLedger(ledgerRecord);
+            if (isStale?.()) return;
             if (doc) {
                 setDecisionLedgerDoc(doc);
             }
         } catch (err) {
-            console.warn("[Sidebar] Failed to preload decision ledger metadata:", err);
+            if (!isStale?.()) {
+                console.warn("[Sidebar] Failed to preload decision ledger metadata:", err);
+            }
         }
     }
 

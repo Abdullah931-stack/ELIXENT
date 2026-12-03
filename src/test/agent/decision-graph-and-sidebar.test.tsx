@@ -800,6 +800,86 @@ describe("DecisionGraphExplorer — Native SVG Topological Graph & Inspector (RE
     ).toBe("false");
     expect(screen.getByText("1 node")).toBeDefined();
   });
+
+  it("renders decision-graph-svg immediately when ledgerDocument prop arrives mid-fetch while getUserFiles is still pending", async () => {
+    let resolveFiles!: (value: { success: boolean; data: FileRecord[] }) => void;
+    mockGetUserFiles.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolveFiles = resolve;
+        }),
+    );
+
+    const onClose = vi.fn();
+    const { rerender } = render(
+      <DecisionGraphExplorer
+        isOpen={true}
+        onClose={onClose}
+        workspaceId="ws-graph"
+        ledgerDocument={null}
+      />,
+    );
+
+    expect(screen.getByText("Loading decision ledger...").tagName).toBe("SPAN");
+
+    const ledger = buildChainLedger();
+    rerender(
+      <DecisionGraphExplorer
+        isOpen={true}
+        onClose={onClose}
+        workspaceId="ws-graph"
+        ledgerDocument={ledger}
+      />,
+    );
+
+    const svg = screen.getByTestId("decision-graph-svg");
+    expect(svg.textContent).toContain("database-engine");
+    expect(screen.queryByText("Loading decision ledger...")).toBeNull();
+
+    await act(async () => {
+      resolveFiles({ success: true, data: [] });
+      await Promise.resolve();
+    });
+
+    expect(screen.getByTestId("decision-graph-svg").textContent).toContain(
+      "database-engine",
+    );
+  });
+
+  it("clears an active loadError when a non-null ledgerDocument prop subsequently arrives", async () => {
+    mockGetUserFiles.mockResolvedValueOnce({
+      success: false,
+      error: "Network ledger error",
+    });
+
+    const onClose = vi.fn();
+    const { rerender } = render(
+      <DecisionGraphExplorer
+        isOpen={true}
+        onClose={onClose}
+        workspaceId="ws-graph"
+        ledgerDocument={null}
+      />,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByText("Network ledger error").tagName).toBe("P");
+    });
+
+    rerender(
+      <DecisionGraphExplorer
+        isOpen={true}
+        onClose={onClose}
+        workspaceId="ws-graph"
+        ledgerDocument={buildChainLedger()}
+      />,
+    );
+
+    expect(screen.getByTestId("decision-graph-svg").textContent).toContain(
+      "database-engine",
+    );
+    expect(screen.queryByText("Network ledger error")).toBeNull();
+  });
 });
 
 describe("Sidebar — Decision Ledger Filtering, Graph Action, Workspace Switcher & ZIP Export (Wave 5.1)", () => {
@@ -1237,5 +1317,224 @@ describe("Sidebar — Decision Ledger Filtering, Graph Action, Workspace Switche
       expect(screen.queryByText("fresh-stale-node")).toBeNull();
       expect(graphBtn.textContent).toContain("3");
     });
+  });
+
+  it("shows 'Loading...' instead of 'No files yet' while workspaces are loading, then isolates ws-1 without leaking ws-2", async () => {
+    let resolveWorkspaces!: (value: {
+      success: boolean;
+      data: WorkspaceRecord[];
+    }) => void;
+    mockListWorkspacesRpc.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolveWorkspaces = resolve;
+        }),
+    );
+
+    mockGetUserFiles.mockResolvedValue({
+      success: true,
+      data: [
+        buildFileRecord({
+          id: "doc-ws1",
+          workspaceId: "ws-1",
+          title: "design-spec.md",
+          artifactRole: "document",
+        }),
+        buildFileRecord({
+          id: "doc-ws2",
+          workspaceId: "ws-2",
+          title: "beta-notes.md",
+          artifactRole: "document",
+        }),
+      ],
+    });
+
+    render(
+      <WorkspaceTabsProvider>
+        <Sidebar userId="user-graph-1" />
+      </WorkspaceTabsProvider>,
+    );
+
+    expect(screen.getByText("Loading...").tagName).toBe("DIV");
+    expect(screen.queryByText("No files yet")).toBeNull();
+    expect(screen.queryByText("beta-notes.md")).toBeNull();
+
+    await act(async () => {
+      resolveWorkspaces({
+        success: true,
+        data: [
+          buildWorkspaceRecord({ id: "ws-1", name: "Workspace Alpha" }),
+          buildWorkspaceRecord({ id: "ws-2", name: "Workspace Beta" }),
+        ],
+      });
+      await Promise.resolve();
+    });
+
+    await waitFor(() => {
+      expect(
+        screen.getByText("design-spec.md").closest("a")?.getAttribute("href"),
+      ).toBe("/workspace/editor/doc-ws1");
+      expect(screen.queryByText("beta-notes.md")).toBeNull();
+    });
+  });
+
+  it("falls back to loading available files when listWorkspacesRpc resolves with an empty workspace list", async () => {
+    mockListWorkspacesRpc.mockResolvedValueOnce({
+      success: true,
+      data: [],
+    });
+    mockGetUserFiles.mockResolvedValue({
+      success: true,
+      data: [
+        buildFileRecord({
+          id: "doc-fallback",
+          workspaceId: "ws-fallback",
+          title: "fallback-doc.md",
+          artifactRole: "document",
+        }),
+      ],
+    });
+
+    render(
+      <WorkspaceTabsProvider>
+        <Sidebar userId="user-graph-1" />
+      </WorkspaceTabsProvider>,
+    );
+
+    await waitFor(() => {
+      expect(
+        screen.getByText("fallback-doc.md").closest("a")?.getAttribute("href"),
+      ).toBe("/workspace/editor/doc-fallback");
+    });
+    expect(screen.queryByText("Loading...")).toBeNull();
+  });
+
+  it("prevents a slow stale workspace ledger fetch from overwriting the active workspace decisionLedgerDoc during rapid workspace switching", async () => {
+    const ws1Ledger: DecisionLedgerDocument = {
+      schemaVersion: "2.1.0",
+      workspaceId: "ws-1",
+      updatedAt: "2026-03-01T00:00:00.000Z",
+      taxonomy: null,
+      nodes: {
+        "dec-ws1-a": buildNode({
+          decisionId: "dec-ws1-a",
+          topicSlug: "stale-ws1-node-a",
+          lifecycleStatus: "IN",
+        }),
+        "dec-ws1-b": buildNode({
+          decisionId: "dec-ws1-b",
+          topicSlug: "stale-ws1-node-b",
+          lifecycleStatus: "IN",
+        }),
+      },
+      edges: [],
+      nogoods: [],
+    };
+    const ws2Ledger: DecisionLedgerDocument = {
+      schemaVersion: "2.1.0",
+      workspaceId: "ws-2",
+      updatedAt: "2026-03-01T00:05:00.000Z",
+      taxonomy: null,
+      nodes: {
+        "dec-ws2-only": buildNode({
+          decisionId: "dec-ws2-only",
+          topicSlug: "active-ws2-node",
+          lifecycleStatus: "IN",
+        }),
+      },
+      edges: [],
+      nogoods: [],
+    };
+
+    mockGetUserFiles.mockResolvedValue({
+      success: true,
+      data: [
+        buildFileRecord({
+          id: "doc-ws1",
+          workspaceId: "ws-1",
+          title: "alpha.md",
+          artifactRole: "document",
+        }),
+        buildFileRecord({
+          id: "ledger-ws1",
+          workspaceId: "ws-1",
+          title: "decisions.ledger.json",
+          artifactRole: "decision_ledger",
+        }),
+        buildFileRecord({
+          id: "doc-ws2",
+          workspaceId: "ws-2",
+          title: "beta.md",
+          artifactRole: "document",
+        }),
+        buildFileRecord({
+          id: "ledger-ws2",
+          workspaceId: "ws-2",
+          title: "decisions.ledger.json",
+          artifactRole: "decision_ledger",
+        }),
+      ],
+    });
+
+    let resolveWs1Ledger!: (value: { success: boolean; data: FileRecord }) => void;
+    mockGetFile.mockImplementation(async (fileId: string) => {
+      if (fileId === "ledger-ws1") {
+        return new Promise((resolve) => {
+          resolveWs1Ledger = resolve;
+        });
+      }
+      return {
+        success: true,
+        data: buildFileRecord({
+          id: "ledger-ws2",
+          workspaceId: "ws-2",
+          title: "decisions.ledger.json",
+          artifactRole: "decision_ledger",
+          content: JSON.stringify(ws2Ledger),
+        }),
+      };
+    });
+
+    render(
+      <WorkspaceTabsProvider>
+        <Sidebar userId="user-graph-1" />
+      </WorkspaceTabsProvider>,
+    );
+
+    await waitFor(() => {
+      expect(
+        screen.getByText("alpha.md").closest("a")?.getAttribute("href"),
+      ).toBe("/workspace/editor/doc-ws1");
+    });
+
+    // Switch rapidly to ws-2 while ws-1's ledger fetch is still pending
+    const switcher = screen.getByLabelText("Active Workspace");
+    fireEvent.change(switcher, { target: { value: "ws-2" } });
+
+    const graphBtn = await screen.findByRole("button", { name: /Decision Graph/i });
+    await waitFor(() => {
+      expect(
+        screen.getByText("beta.md").closest("a")?.getAttribute("href"),
+      ).toBe("/workspace/editor/doc-ws2");
+      expect(graphBtn.textContent).toContain("1");
+    });
+
+    // Now resolve the stale ws-1 ledger fetch -> MUST be ignored by isStale
+    await act(async () => {
+      resolveWs1Ledger({
+        success: true,
+        data: buildFileRecord({
+          id: "ledger-ws1",
+          workspaceId: "ws-1",
+          title: "decisions.ledger.json",
+          artifactRole: "decision_ledger",
+          content: JSON.stringify(ws1Ledger),
+        }),
+      });
+      await Promise.resolve();
+    });
+
+    expect(graphBtn.textContent).toContain("1");
+    expect(graphBtn.textContent).not.toContain("2");
   });
 });

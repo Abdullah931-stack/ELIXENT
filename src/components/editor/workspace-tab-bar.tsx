@@ -29,6 +29,7 @@ export interface WorkspacePendingGhostState {
 
 export interface WorkspaceTabsContextValue {
     readonly workspaces: readonly WorkspaceRecord[];
+    readonly isWorkspacesLoading?: boolean;
     readonly activeWorkspaceId: string;
     readonly activeWorkspace: WorkspaceRecord | null;
     readonly setActiveWorkspaceId: (workspaceId: string) => void;
@@ -112,6 +113,9 @@ function isTabUnchanged(existing: WorkspaceOpenTab, next: WorkspaceOpenTab): boo
 export function WorkspaceTabsProvider({ children }: { children: React.ReactNode }): React.JSX.Element {
     const [workspaces, setWorkspaces] = useState<WorkspaceRecord[]>([]);
     const [activeWorkspaceId, setActiveWorkspaceIdState] = useState<string>(() => readStoredWorkspaceId());
+    const [isWorkspacesLoading, setIsWorkspacesLoading] = useState<boolean>(
+        () => readStoredWorkspaceId() === ""
+    );
     const [openTabs, setOpenTabs] = useState<WorkspaceOpenTab[]>([]);
     const [activeFileId, setActiveFileId] = useState<string | null>(null);
     const [ghostHunksByFileId, setGhostHunksByFileId] = useState<Record<string, readonly GhostHunk[]>>({});
@@ -126,6 +130,7 @@ export function WorkspaceTabsProvider({ children }: { children: React.ReactNode 
     ghostHunksByFileIdRef.current = ghostHunksByFileId;
 
     const refreshWorkspaces = useCallback(async () => {
+        setIsWorkspacesLoading(true);
         try {
             const res = await listWorkspacesRpc();
             if (res.success && Array.isArray(res.data)) {
@@ -140,6 +145,8 @@ export function WorkspaceTabsProvider({ children }: { children: React.ReactNode 
             }
         } catch {
             // Non-fatal in offline/test contexts
+        } finally {
+            setIsWorkspacesLoading(false);
         }
     }, []);
 
@@ -586,6 +593,7 @@ export function WorkspaceTabsProvider({ children }: { children: React.ReactNode 
     const value = useMemo<WorkspaceTabsContextValue>(
         () => ({
             workspaces,
+            isWorkspacesLoading,
             activeWorkspaceId,
             activeWorkspace,
             setActiveWorkspaceId,
@@ -615,6 +623,7 @@ export function WorkspaceTabsProvider({ children }: { children: React.ReactNode 
         }),
         [
             workspaces,
+            isWorkspacesLoading,
             activeWorkspaceId,
             activeWorkspace,
             setActiveWorkspaceId,

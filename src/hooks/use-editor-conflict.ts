@@ -156,6 +156,7 @@ export function useEditorConflict(options: UseEditorConflictOptions): UseEditorC
 
     const activeConflictRef = useRef<SyncConflict | null>(null);
     const isResolvingConflictRef = useRef<boolean>(false);
+    const isConflictHandlingRef = useRef<boolean>(false);
 
     useEffect(() => {
         activeConflictRef.current = activeConflict;
@@ -192,84 +193,100 @@ export function useEditorConflict(options: UseEditorConflictOptions): UseEditorC
     }, []);
 
     const isBlockedByConflict = useCallback((): boolean => {
-        return activeConflictRef.current !== null || isResolvingConflictRef.current;
+        return (
+            activeConflictRef.current !== null ||
+            isResolvingConflictRef.current ||
+            isConflictHandlingRef.current
+        );
     }, []);
 
     const handleSyncConflict = useCallback(
         async (conflict: SyncConflict): Promise<"local" | "server" | "merge"> => {
-            const { fileId } = optsRef.current;
-            const effectiveUid = await getEffectiveUserId();
-
-            const rawServerContent = conflict.serverVersion.content;
-            const rawServerMeta = conflict.serverVersion.encryptionMetadata || optsRef.current.getEncryptionMetadata();
-            let decryptedServerContent = rawServerContent;
-
-            // Decrypt server version if encrypted and not yet decrypted
-            if (optsRef.current.isEncrypted() || conflict.serverVersion.isEncrypted) {
-                const serverInbound = await SyncCryptoGateway.decryptInbound({
-                    fileId,
-                    content: rawServerContent,
-                    isEncrypted: true,
-                    encryptionMetadata: rawServerMeta,
-                    userId: effectiveUid,
-                });
-                if (serverInbound.status === "decrypted") {
-                    decryptedServerContent = serverInbound.content;
-                }
+            if (isBlockedByConflict()) {
+                return "local";
             }
+            isConflictHandlingRef.current = true;
+            try {
+                const { fileId } = optsRef.current;
+                const effectiveUid = await getEffectiveUserId();
 
-            // Decrypt base version if present and encrypted
-            if (conflict.baseVersion?.content && (optsRef.current.isEncrypted() || conflict.baseVersion.isEncrypted)) {
-                const baseInbound = await SyncCryptoGateway.decryptInbound({
-                    fileId,
-                    content: conflict.baseVersion.content,
-                    isEncrypted: true,
-                    encryptionMetadata: conflict.baseVersion.encryptionMetadata || optsRef.current.getEncryptionMetadata(),
-                    userId: effectiveUid,
-                });
-                if (baseInbound.status === "decrypted") {
-                    conflict.baseVersion.content = baseInbound.content;
-                }
-            }
+                const rawServerContent = conflict.serverVersion.content;
+                const rawServerMeta = conflict.serverVersion.encryptionMetadata || optsRef.current.getEncryptionMetadata();
+                let decryptedServerContent = rawServerContent;
 
-            // LUGX-053: Auto-resolve if identical markdown content (using normalizeMarkdownSource) or identical ETags
-            const isIdentical =
-                normalizeMarkdownSource(conflict.localVersion.content) ===
-                    normalizeMarkdownSource(decryptedServerContent) ||
-                (conflict.localVersion.etag &&
-                    conflict.serverVersion.etag &&
-                    conflict.localVersion.etag === conflict.serverVersion.etag);
-
-            if (isIdentical) {
-                console.log("[Conflict] Auto-resolving identical conflict without modal");
-                if (optsRef.current.isSyncInitialized()) {
-                    await optsRef.current.saveLocal({
-                        id: fileId,
-                        content: optsRef.current.isEncrypted() ? rawServerContent : decryptedServerContent,
-                        version: conflict.serverVersion.version,
-                        etag: conflict.serverVersion.etag || "",
-                        isEncrypted: optsRef.current.isEncrypted(),
+                // Decrypt server version if encrypted and not yet decrypted
+                if (optsRef.current.isEncrypted() || conflict.serverVersion.isEncrypted) {
+                    const serverInbound = await SyncCryptoGateway.decryptInbound({
+                        fileId,
+                        content: rawServerContent,
+                        isEncrypted: true,
                         encryptionMetadata: rawServerMeta,
-                        isDirty: false,
+                        userId: effectiveUid,
                     });
+                    if (serverInbound.status === "decrypted") {
+                        decryptedServerContent = serverInbound.content;
+                    }
                 }
-                optsRef.current.setVersion(conflict.serverVersion.version);
-                if (conflict.serverVersion.etag) {
-                    optsRef.current.setEtag(conflict.serverVersion.etag);
-                }
-                activeConflictRef.current = null;
-                setActiveConflict(null);
-                setIsConflictDialogOpen(false);
-                return "server";
-            }
 
-            conflict.serverVersion.content = decryptedServerContent;
-            activeConflictRef.current = conflict;
-            setActiveConflict(conflict);
-            setIsConflictDialogOpen(true);
-            return "local";
+                // Decrypt base version if present and encrypted
+                if (conflict.baseVersion?.content && (optsRef.current.isEncrypted() || conflict.baseVersion.isEncrypted)) {
+                    const baseInbound = await SyncCryptoGateway.decryptInbound({
+                        fileId,
+                        content: conflict.baseVersion.content,
+                        isEncrypted: true,
+                        encryptionMetadata: conflict.baseVersion.encryptionMetadata || optsRef.current.getEncryptionMetadata(),
+                        userId: effectiveUid,
+                    });
+                    if (baseInbound.status === "decrypted") {
+                        conflict.baseVersion.content = baseInbound.content;
+                    }
+                }
+
+                if (activeConflictRef.current !== null || isResolvingConflictRef.current) {
+                    return "local";
+                }
+
+                // LUGX-053: Auto-resolve if identical markdown content (using normalizeMarkdownSource) or identical ETags
+                const isIdentical =
+                    normalizeMarkdownSource(conflict.localVersion.content) ===
+                        normalizeMarkdownSource(decryptedServerContent) ||
+                    (conflict.localVersion.etag &&
+                        conflict.serverVersion.etag &&
+                        conflict.localVersion.etag === conflict.serverVersion.etag);
+
+                if (isIdentical) {
+                    console.log("[Conflict] Auto-resolving identical conflict without modal");
+                    if (optsRef.current.isSyncInitialized()) {
+                        await optsRef.current.saveLocal({
+                            id: fileId,
+                            content: optsRef.current.isEncrypted() ? rawServerContent : decryptedServerContent,
+                            version: conflict.serverVersion.version,
+                            etag: conflict.serverVersion.etag || "",
+                            isEncrypted: optsRef.current.isEncrypted(),
+                            encryptionMetadata: rawServerMeta,
+                            isDirty: false,
+                        });
+                    }
+                    optsRef.current.setVersion(conflict.serverVersion.version);
+                    if (conflict.serverVersion.etag) {
+                        optsRef.current.setEtag(conflict.serverVersion.etag);
+                    }
+                    activeConflictRef.current = null;
+                    setActiveConflict(null);
+                    setIsConflictDialogOpen(false);
+                    return "server";
+                }
+
+                conflict.serverVersion.content = decryptedServerContent;
+                activeConflictRef.current = conflict;
+                setActiveConflict(conflict);
+                setIsConflictDialogOpen(true);
+                return "local";
+            } finally {
+                isConflictHandlingRef.current = false;
+            }
         },
-        [getEffectiveUserId]
+        [getEffectiveUserId, isBlockedByConflict]
     );
 
     const handle412Conflict = useCallback(

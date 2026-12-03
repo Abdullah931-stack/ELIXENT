@@ -17,7 +17,9 @@ import { renderHook, act, waitFor } from "@testing-library/react";
 import { EditorAdapter } from "@/components/editor/markdown/types";
 import { useEditorOrchestrator } from "@/hooks/use-editor-orchestrator";
 import { sessionKeyStore } from "@/lib/sync/session-key-store";
+import { SyncCryptoGateway } from "@/lib/sync/sync-crypto-gateway";
 import * as fileOps from "@/client/rpc-client";
+import * as syncLib from "@/lib/sync";
 
 // Mock typed RPC client directly at module boundary
 vi.mock("@/client/rpc-client", () => ({
@@ -1218,6 +1220,383 @@ describe("Editor Orchestration & Centralized Write Controller (Phase 3 Markdown 
             });
 
             expect(result.current.aiStatus).toBe("completed");
+        });
+    });
+
+    describe("Wave 1 Race Remediation Regression Tests", () => {
+        it.each([
+            {
+                name: "getFile resolves before syncManager.init completes",
+                syncFirst: false,
+                content: "# Delayed Sync Baseline",
+                version: 2,
+                etag: "etag-delayed-sync",
+            },
+            {
+                name: "syncManager.init completes before getFile resolves",
+                syncFirst: true,
+                content: "# Delayed GetFile Baseline",
+                version: 3,
+                etag: "etag-delayed-getfile",
+            },
+        ])(
+            "persists clean baseline to IDB once both hydration and syncHook.isInitialized are ready ($name)",
+            async ({ syncFirst, content, version, etag }) => {
+                const targetId = `file-baseline-${version}`;
+                delete mockLocalDb[targetId];
+
+                let resolveSyncInit!: () => void;
+                const syncInitPromise = new Promise<void>((res) => {
+                    resolveSyncInit = res;
+                });
+
+                let resolveGetFile!: (val: Awaited<ReturnType<typeof fileOps.getFile>>) => void;
+                const getFilePromise = new Promise<Awaited<ReturnType<typeof fileOps.getFile>>>((res) => {
+                    resolveGetFile = res;
+                });
+
+                vi.mocked(syncLib.createSyncManager).mockImplementationOnce(() => ({
+                    init: vi.fn().mockReturnValue(syncInitPromise),
+                    destroy: vi.fn(),
+                    sync: vi.fn().mockResolvedValue({ success: true, filesProcessed: 0 }),
+                    syncFile: vi.fn().mockResolvedValue(undefined),
+                    getStatus: vi.fn().mockReturnValue("idle"),
+                    onStatusChange: vi.fn().mockReturnValue(() => undefined),
+                    onRemoteUpdate: vi.fn().mockReturnValue(() => undefined),
+                    setConflictCallback: vi.fn(),
+                }) as unknown as ReturnType<typeof syncLib.createSyncManager>);
+
+                vi.mocked(fileOps.getFile).mockReturnValueOnce(getFilePromise);
+
+                const localAdapter = createMockAdapter("");
+                const { result } = renderHook(() =>
+                    useEditorOrchestrator({ fileId: targetId, userId, adapter: localAdapter })
+                );
+
+                const filePayload: Awaited<ReturnType<typeof fileOps.getFile>> = {
+                    success: true,
+                    data: {
+                        id: targetId,
+                        title: "Baseline.md",
+                        content,
+                        version,
+                        etag,
+                        createdAt: new Date(),
+                        updatedAt: new Date(),
+                        userId,
+                        workspaceId: "ws-test",
+                        parentFolderId: null,
+                        isFolder: false,
+                        isAiExcluded: false,
+                        artifactRole: "document",
+                        isEncrypted: false,
+                        encryptionMetadata: null,
+                        deletedAt: null,
+                    },
+                };
+
+                if (syncFirst) {
+                    await act(async () => {
+                        resolveSyncInit();
+                    });
+                    await waitFor(() => expect(result.current.syncHook.isInitialized).toBe(true));
+                    expect(mockLocalDb[targetId]).toBeUndefined();
+
+                    await act(async () => {
+                        resolveGetFile(filePayload);
+                    });
+                } else {
+                    await act(async () => {
+                        resolveGetFile(filePayload);
+                    });
+                    await waitFor(() => expect(result.current.hydration).toBe("ready"));
+                    expect(mockLocalDb[targetId]).toBeUndefined();
+
+                    await act(async () => {
+                        resolveSyncInit();
+                    });
+                }
+
+                await waitFor(() => {
+                    expect(mockLocalDb[targetId]).toMatchObject({
+                        id: targetId,
+                        content,
+                        version,
+                        etag,
+                        isDirty: false,
+                    });
+                });
+            }
+        );
+
+        it("does not let persistClean overwrite a manual dirty edit made before syncManager.init resolves", async () => {
+            const targetId = "file-dirty-before-sync-init";
+            delete mockLocalDb[targetId];
+
+            let resolveSyncInit!: () => void;
+            const syncInitPromise = new Promise<void>((res) => {
+                resolveSyncInit = res;
+            });
+
+            vi.mocked(syncLib.createSyncManager).mockImplementationOnce(() => ({
+                init: vi.fn().mockReturnValue(syncInitPromise),
+                destroy: vi.fn(),
+                sync: vi.fn().mockResolvedValue({ success: true, filesProcessed: 0 }),
+                syncFile: vi.fn().mockResolvedValue(undefined),
+                getStatus: vi.fn().mockReturnValue("idle"),
+                onStatusChange: vi.fn().mockReturnValue(() => undefined),
+                onRemoteUpdate: vi.fn().mockReturnValue(() => undefined),
+                setConflictCallback: vi.fn(),
+            }) as unknown as ReturnType<typeof syncLib.createSyncManager>);
+
+            vi.mocked(fileOps.getFile).mockResolvedValueOnce({
+                success: true,
+                data: {
+                    id: targetId,
+                    title: "OfflineDirty.md",
+                    content: "# Initial Server",
+                    version: 1,
+                    etag: "etag-1",
+                    createdAt: new Date(),
+                    updatedAt: new Date(),
+                    userId,
+                    workspaceId: "ws-test",
+                    parentFolderId: null,
+                    isFolder: false,
+                    isAiExcluded: false,
+                    artifactRole: "document",
+                    isEncrypted: false,
+                    encryptionMetadata: null,
+                    deletedAt: null,
+                },
+            });
+
+            const localAdapter = createMockAdapter("");
+            const { result } = renderHook(() =>
+                useEditorOrchestrator({ fileId: targetId, userId, adapter: localAdapter })
+            );
+
+            await waitFor(() => expect(result.current.hydration).toBe("ready"));
+
+            act(() => {
+                result.current.handleEditorChange("# User Typed Offline");
+            });
+            expect(result.current.isDirty).toBe(true);
+
+            await act(async () => {
+                resolveSyncInit();
+            });
+            await waitFor(() => expect(result.current.syncHook.isInitialized).toBe(true));
+
+            expect(result.current.isDirty).toBe(true);
+            expect(mockLocalDb[targetId]?.isDirty).not.toBe(false);
+        });
+
+        it("serializes concurrent saveLocal writes per fileId so an earlier clean write never overwrites a newer dirty edit", async () => {
+            const targetId = "file-sequential-save";
+            delete mockLocalDb[targetId];
+
+            let releaseFirstSave!: () => void;
+            const firstSaveGate = new Promise<void>((res) => {
+                releaseFirstSave = res;
+            });
+            let gateArmed = false;
+            let gatedFirstCall = false;
+            const saveFilePayloads: Array<{ content: unknown; isDirty: unknown }> = [];
+
+            vi.mocked(syncLib.createIndexedDBManager).mockImplementationOnce(() => ({
+                init: vi.fn().mockResolvedValue({}),
+                getFile: vi.fn().mockImplementation(async (id: string) => mockLocalDb[id] || null),
+                saveFile: vi.fn().mockImplementation(async (file: { id: string } & Record<string, unknown>) => {
+                    if (gateArmed && !gatedFirstCall) {
+                        gatedFirstCall = true;
+                        await firstSaveGate;
+                    }
+                    if (gateArmed) {
+                        saveFilePayloads.push({ content: file.content, isDirty: file.isDirty });
+                    }
+                    mockLocalDb[file.id] = { ...mockLocalDb[file.id], ...file };
+                }),
+                markFileDirty: vi.fn().mockResolvedValue(undefined),
+                coalesceOperation: vi.fn().mockResolvedValue(undefined),
+                getOperations: vi.fn().mockResolvedValue([]),
+                saveOperations: vi.fn().mockResolvedValue(undefined),
+                updateOperationStatus: vi.fn().mockResolvedValue(undefined),
+                getDirtyFiles: vi.fn().mockResolvedValue([]),
+                close: vi.fn(),
+            }) as unknown as ReturnType<typeof syncLib.createIndexedDBManager>);
+
+            const localAdapter = createMockAdapter("# Clean");
+            const { result } = renderHook(() =>
+                useEditorOrchestrator({ fileId: targetId, userId, adapter: localAdapter })
+            );
+
+            await waitFor(() => expect(result.current.syncHook.isInitialized).toBe(true));
+            await waitFor(() => expect(mockLocalDb[targetId]?.isDirty).toBe(false));
+
+            gateArmed = true;
+
+            let cleanPromise!: Promise<void>;
+            let dirtyPromise!: Promise<void>;
+            act(() => {
+                cleanPromise = result.current.syncHook.saveLocal({
+                    id: targetId,
+                    content: "# Clean Stale Baseline",
+                    version: 1,
+                    etag: "etag-1",
+                    isDirty: false,
+                });
+                dirtyPromise = result.current.syncHook.saveLocal({
+                    id: targetId,
+                    content: "# Newer Dirty Edit",
+                    version: 1,
+                    etag: "etag-1",
+                    isDirty: true,
+                });
+            });
+
+            releaseFirstSave();
+            await act(async () => {
+                await Promise.all([cleanPromise, dirtyPromise]);
+            });
+
+            expect(saveFilePayloads).toEqual([
+                { content: "# Clean Stale Baseline", isDirty: false },
+                { content: "# Newer Dirty Edit", isDirty: true },
+            ]);
+            expect(mockLocalDb[targetId]).toMatchObject({
+                id: targetId,
+                content: "# Newer Dirty Edit",
+                isDirty: true,
+            });
+        });
+
+        it("blocks re-entrant handleSyncConflict calls, suppresses deferred pull writes while blocked, and resets lock in finally", async () => {
+            const targetId = "file-reentrant-conflict";
+            let capturedConflictCb: ((conflict: unknown) => Promise<"local" | "server" | "merge">) | null = null;
+            let capturedBeforePullCheck: ((fileId: string) => Promise<boolean>) | null = null;
+
+            vi.mocked(syncLib.createSyncManager).mockImplementationOnce(() => ({
+                init: vi.fn().mockImplementation(async (opts?: { onBeforePullConflictCheck?: (fid: string) => Promise<boolean> }) => {
+                    capturedBeforePullCheck = opts?.onBeforePullConflictCheck ?? null;
+                }),
+                destroy: vi.fn(),
+                sync: vi.fn().mockResolvedValue({ success: true, filesProcessed: 0 }),
+                syncFile: vi.fn().mockResolvedValue(undefined),
+                getStatus: vi.fn().mockReturnValue("idle"),
+                onStatusChange: vi.fn().mockReturnValue(() => undefined),
+                onRemoteUpdate: vi.fn().mockReturnValue(() => undefined),
+                setConflictCallback: vi.fn().mockImplementation((cb) => {
+                    capturedConflictCb = cb;
+                }),
+            }) as unknown as ReturnType<typeof syncLib.createSyncManager>);
+
+            let releaseDecrypt!: (val: Awaited<ReturnType<typeof SyncCryptoGateway.decryptInbound>>) => void;
+            const decryptSpy = vi
+                .spyOn(SyncCryptoGateway, "decryptInbound")
+                .mockImplementationOnce(
+                    () =>
+                        new Promise((res) => {
+                            releaseDecrypt = res;
+                        })
+                );
+
+            const localAdapter = createMockAdapter("# Local Edit");
+            const { result } = renderHook(() =>
+                useEditorOrchestrator({
+                    fileId: targetId,
+                    userId,
+                    adapter: localAdapter,
+                })
+            );
+
+            await waitFor(() => expect(capturedConflictCb).not.toBeNull());
+            await waitFor(() => expect(capturedBeforePullCheck).not.toBeNull());
+
+            const conflict1 = {
+                fileId: targetId,
+                localContent: "# Local Edit",
+                localEtag: "etag-local",
+                serverContent: "ciphertext-c1",
+                serverEtag: "etag-c1",
+                serverVersion: 2,
+                isEncrypted: true,
+            };
+            const conflict2 = {
+                fileId: targetId,
+                localContent: "# Local Edit",
+                localEtag: "etag-local",
+                serverContent: "# Server C2",
+                serverEtag: "etag-c2",
+                serverVersion: 3,
+                isEncrypted: false,
+            };
+            const conflict3 = {
+                fileId: targetId,
+                localContent: "# Local Edit",
+                localEtag: "etag-local",
+                serverContent: "# Server C3",
+                serverEtag: "etag-c3",
+                serverVersion: 4,
+                isEncrypted: false,
+            };
+
+            let p1!: Promise<"local" | "server" | "merge">;
+            let p2!: Promise<"local" | "server" | "merge">;
+            act(() => {
+                p1 = capturedConflictCb!(conflict1);
+                p2 = capturedConflictCb!(conflict2);
+            });
+
+            await waitFor(() => expect(decryptSpy).toHaveBeenCalledTimes(1));
+
+            let res1!: "local" | "server" | "merge";
+            let res2!: "local" | "server" | "merge";
+            await act(async () => {
+                releaseDecrypt({
+                    status: "decrypted",
+                    content: "# Server C1",
+                    fileId: targetId,
+                    isEncrypted: true,
+                    isVaultLocked: false,
+                    encryptionMetadata: null,
+                });
+                [res1, res2] = await Promise.all([p1, p2]);
+            });
+
+            decryptSpy.mockRestore();
+
+            expect(res1).toBe("local");
+            expect(res2).toBe("local");
+            expect(result.current.activeConflict?.serverVersion.etag).toBe("etag-c1");
+            expect(result.current.isConflictDialogOpen).toBe(true);
+            expect(fileOps.updateFileContent).not.toHaveBeenCalled();
+
+            // onBeforePullConflictCheck must suppress deferred executeServerWrite when blocked by active conflict
+            act(() => {
+                result.current.handleEditorChange("# Dirty While Blocked");
+            });
+            await act(async () => {
+                await capturedBeforePullCheck!(targetId);
+                await new Promise((r) => setTimeout(r, 20));
+            });
+            expect(fileOps.updateFileContent).not.toHaveBeenCalled();
+
+            // Resolving conflict1 clears activeConflict and confirms finally reset isConflictHandlingRef for conflict3
+            await act(async () => {
+                await result.current.handleResolveConflict({
+                    strategy: "local",
+                    content: "# Local Edit",
+                    title: "Test Note",
+                });
+            });
+            expect(result.current.activeConflict).toBeNull();
+
+            await act(async () => {
+                await capturedConflictCb!(conflict3);
+            });
+            expect(result.current.activeConflict?.serverVersion.etag).toBe("etag-c3");
+            expect(result.current.isConflictDialogOpen).toBe(true);
         });
     });
 });

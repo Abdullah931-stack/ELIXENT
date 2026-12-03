@@ -320,6 +320,10 @@ export function DecisionGraphExplorer({
 
   useEffect(() => {
     if (!isOpen || ledgerDocument) {
+      setIsLoading(false);
+      if (ledgerDocument) {
+        setLoadError(null);
+      }
       return;
     }
 
@@ -578,7 +582,7 @@ export function DecisionGraphExplorer({
         <div className="flex-1 flex min-h-0">
           {/* Graph Canvas */}
           <div className="flex-1 overflow-auto bg-zinc-950 relative">
-            {isLoading ? (
+            {!activeLedger && isLoading ? (
               <div className="h-full flex items-center justify-center text-zinc-400 gap-2 text-sm">
                 <Loader2 className="w-4 h-4 animate-spin text-indigo-400" />
                 <span>Loading decision ledger...</span>

@@ -4,6 +4,15 @@ All notable architectural, engineering, and governance changes to the **Elixent*
 
 ---
 
+## [0.36.1] - 2026-12-03 (Post-Phase-7 Hardening: Workspace/Sidebar Fetch Guards, Sync/Conflict Serialization & E2E Readiness)
+
+- **Workspace, `Sidebar` & `DecisionGraphExplorer` Race Guards (`b7b6499`, `src/components/editor/workspace-tab-bar.tsx`, `src/components/layout/sidebar.tsx`, `src/components/agent/decision-graph-explorer.tsx`):** Added `isWorkspacesLoading` on `WorkspaceTabsContextValue`; guarded `Sidebar` (`isWorkspaceUnresolved`, `loadFilesRequestIdRef`, `refreshLedgerRequestIdRef`, `isStale`) against unfiltered cross-workspace `getUserFiles()` and stale `decisionLedgerDoc` races while keeping empty-workspace fallback intact; and updated `DecisionGraphExplorer` (`!activeLedger && isLoading`) to render `decision-graph-svg` immediately and clear `loadError` when a `ledgerDocument` prop arrives.
+- **Sync, Conflict & Editor Hydration Serialization (`src/hooks/use-sync.ts`, `src/hooks/use-editor-orchestrator.ts`, `src/hooks/use-editor-conflict.ts`, `src/client/routes/editor-page.tsx`):** Serialized `useSync.saveLocal` per `file.id` (`saveLocalChainByFileIdRef`); guarded `persistClean` against overwriting dirty edits or switched files alongside adding `hydration` to the Initial Baseline Persistence effect; added `isConflictHandlingRef` to `isBlockedByConflict()` / `handleSyncConflict` (with `finally` reset) and `!isBlockedByConflict()` gating on `onBeforePullConflictCheck`; and exposed `data-sync-ready` plus hydrating `pointer-events-none` on `EditorPage`.
+- **CI Link Hygiene & E2E Readiness (`2155134`, `README.md`, `e2e/specs/03-codemirror-bidi.spec.ts`, `e2e/specs/04-offline-sync-conflict.spec.ts`):** Removed the broken `./docs/Plans/` relative link in `README.md` after Phase 7 plan archival, and updated E2E specs `03` and `04` to wait for `[data-hydration-status="ready"][data-sync-ready="true"]` (plus `insertText` rewrite and conditional reconnect save in `04`).
+- **Verification (`180` unit suites / `3,823` tests; `20` E2E specs / `24` journeys):** Added `+10` regression tests across `decision-graph-and-sidebar.test.tsx` (`+5`) and `editor-orchestration.integration.test.ts` (`+5`), updated [`METRICS.json`](./METRICS.json), and verified `npm run docs:sync`, `npm run docs:check`, and `npm run lint:links` (`0` broken links).
+
+---
+
 ## [0.36.0] - 2026-12-02 (Phase 7: Comprehensive Verification, Popperian 7-Gate Calibration Harness, Playwright E2E Journeys & Plan Archival)
 
 Closed **Phase 7 (Tasks `7.A1`–`7.C`, Final Release Gate `7`)** and completed the full 7-phase architectural stabilization roadmap ([`elixent-architectural-stabilization-plan.md`](./records/plans/elixent-architectural-stabilization-plan.md)):

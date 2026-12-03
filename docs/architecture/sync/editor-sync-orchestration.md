@@ -12,7 +12,8 @@ pre-save Web Worker envelope encryption, and offline-first dynamic file conversi
 amended in Phase 17 (v1.45.0) with decoupled standalone `useEditorAutosave` hook (`src/hooks/use-editor-autosave.ts`), AI write-lock suspension/resumption gate, and React 19 ref discipline;
 amended in Phase 18 with decoupled standalone `useEditorConflict` hook (`src/hooks/use-editor-conflict.ts`), cross-tab lifecycle synchronization, 412 conflict isolation, and in-flight snapshot concurrent edit protection (Section 4);
 amended in v0.20.5 (`ELIXENT-SRS-LOCAL-FIRST-SYNC-v2.0`) with Local-First Cookie Identity Verification (0ms cold start, Better Auth seam), `initialBaselinePersistedRef` baseline synchronization, and Conditional React State Flushing on Server Conflict (412) and Server Fetch (reconnection pull, page reload / Step 2 fetch) (Sections 3.3, 6c, 6d);
-amended in Phase 5 (`v0.28.0`, `ADR-015` / `SRS-03`) with `WorkspaceTabsProvider` integration (`openTab`, `updateTabState`, `registerSaveFlushHandler`, `registerDiscardFlushHandler`), `hydrateGhostHunksForFile`, and `INV-UNDO-SYNC` turn/session rollback resync (`handleRevertTurn`, `handleRevertSession` cancelling pending autosave timers, pushing restored content via `adapter.setValue(..., "rollback")`, and clearing dirty/ghost state).
+amended in Phase 5 (`v0.28.0`, `ADR-015` / `SRS-03`) with `WorkspaceTabsProvider` integration (`openTab`, `updateTabState`, `registerSaveFlushHandler`, `registerDiscardFlushHandler`), `hydrateGhostHunksForFile`, and `INV-UNDO-SYNC` turn/session rollback resync (`handleRevertTurn`, `handleRevertSession` cancelling pending autosave timers, pushing restored content via `adapter.setValue(..., "rollback")`, and clearing dirty/ghost state);
+amended in `v0.36.1` with per-`fileId` `saveLocal` promise serialization (`saveLocalChainByFileIdRef` in `src/hooks/use-sync.ts`), `persistClean` dirty/file-switch guards + `hydration` dependency on the Initial Baseline Persistence effect and `!isBlockedByConflict()` suppression in `onBeforePullConflictCheck` (`src/hooks/use-editor-orchestrator.ts`), `isConflictHandlingRef` re-entrancy locking in `useEditorConflict` (`handleSyncConflict` / `isBlockedByConflict()`), and `data-sync-ready` + hydrating `pointer-events-none` readiness gating in `src/client/routes/editor-page.tsx`.
 **Authoritative Modules:** `src/hooks/use-editor-orchestrator.ts`, `src/hooks/use-editor-autosave.ts`, `src/hooks/use-editor-conflict.ts`, `src/lib/auth/client-identity.ts`
 **Consuming Page:** `src/client/routes/editor-page.tsx`
 
@@ -351,6 +352,10 @@ flowchart TD
    - In `useEditorOrchestrator`, `await syncHook.saveLocal()` must settle in IndexedDB before emitting `broadcastCrossTabEvent('file_saved')`.
    - Guarantees that sibling tabs receiving the notification always read fully committed, up-to-date document state from disk, eliminating asynchronous race conditions where tabs read stale content.
 
+9. **Re-Entrant Conflict Handling Lock (`isConflictHandlingRef` · `v0.36.1`):**
+   - `isBlockedByConflict()` returns `true` whenever `activeConflictRef.current !== null`, `isResolvingConflictRef.current`, or `isConflictHandlingRef.current` is active.
+   - `handleSyncConflict` exits immediately with `"local"` if `isBlockedByConflict()` is already true, acquires `isConflictHandlingRef.current = true` across async `SyncCryptoGateway.decryptInbound` calls (resetting in `finally`), re-checks `activeConflictRef.current !== null || isResolvingConflictRef.current` post-decryption, and pairs with `!isBlockedByConflict()` checks inside `useEditorOrchestrator`'s `onBeforePullConflictCheck` deferred write timer.
+
 ### 4.4 Architectural Decisions & Trade-offs
 
 #### Decision: In-Flight Snapshot Detection vs Post-Resolution Comparison
@@ -558,11 +563,11 @@ Invariants:
    the dot red while user text remains dirty.
 5. **Hard-reload & Orphaned Lease Recovery.** Pending Redis credit settlements are drained asynchronously via `flushPendingSettlementsToPostgres` (`src/server/services/ai-settlement-service.ts`) and `/api/cron/expire-reservations` (`src/server/routes/cron.routes.ts`), while ephemeral Redis leases (`credit:lease:${operationId}`) expire automatically via `LEASE_TTL_SECONDS`, superseding the legacy `src/lib/ai/pending-operation-store.ts`, `src/server/actions/ai-ops.ts`, and deleted word-quota functions. Abandoned previews are never applied to the document nor treated as committed. See [`phase-11-editor-orchestration-closure.md`](../../records/closures/phase-11-to-15-core-infrastructure/phase-11-editor-orchestration-closure.md).
 6. **UI layer integration (`src/client/routes/editor-page.tsx`).** During `hydrating` on an empty document, an animated
-   backdrop overlay (`Loader2`) informs the user of active synchronization. When `fatal`,
+   backdrop overlay (`Loader2`) informs the user of active synchronization, and the `<MarkdownEditor />` wrapper applies `pointer-events-none` while `hydration === "hydrating"`. The editor scroll container exposes both `data-hydration-status={hydration}` and `data-sync-ready={syncHook.isInitialized ? "true" : "false"}` so user journeys and E2E tests can assert both hydration and IndexedDB/SyncManager readiness. When `fatal`,
    a dedicated error recovery card is presented with a direct action to return to `/workspace`.
    The status bar reflects `Syncing...` while hydration is active.
 7. **Local-First Identity Verification (`0ms` Cold Start & Better Auth Seam):** Initial `userId` is resolved synchronously via `resolveInitialClientUserIdSync()` from local browser cookies (`elixent_uid` and Supabase session cookies) without waiting for asynchronous network round-trips (`src/lib/auth/client-identity.ts`). When online, background session verification proceeds via `resolveLocalFirstAuthUser()` and triggers `onSessionExpired` only upon explicit server auth rejection (`401` / expired session), never on network failures. When offline, local cookie identity is trusted unconditionally, enabling immediate instantiation of per-user `IndexedDB` (`textai_db_${userId}`) and full offline editing continuity.
-8. **Initial Baseline Persistence Guard (`initialBaselinePersistedRef`):** If `loadInitialFile()` finishes loading the baseline before `syncHook.isInitialized` transitions to `true`, a dedicated effect observing `syncHook.isInitialized` writes the clean baseline snapshot (`baseSnapshot`) to `IndexedDB` as soon as initialization settles, ensuring that subsequent offline edits have a confirmed ancestor snapshot.
+8. **Initial Baseline Persistence & Per-`fileId` Serialization Guards (`initialBaselinePersistedRef` / `saveLocalChainByFileIdRef`):** If `loadInitialFile()` finishes loading the baseline before `syncHook.isInitialized` transitions to `true`, the Initial Baseline Persistence effect (observing both `syncHook.isInitialized` and `hydration`) writes the clean baseline snapshot (`baseSnapshot`) to `IndexedDB` as soon as initialization settles. `persistClean` captures `targetFileId` and `targetLocalRevision` up front and aborts if `isDirtyRef.current || fileIdRef.current !== targetFileId` after async outbound encryption, ensuring dirty manual edits made prior to `syncManager.init` completion are never overwritten. In `src/hooks/use-sync.ts`, `saveLocal` chains writes per `file.id` via `saveLocalChainByFileIdRef` so an earlier clean baseline write cannot overtake and clobber a newer dirty write.
 
 ---
 
@@ -878,7 +883,7 @@ React editor state is **never** flushed unconditionally during routine sync cycl
   - **Vault Subsystem Total:** 10/10 test files, 178/178 tests passing (100% success rate).
 
 <!-- BEGIN:SSOT_TEST_METRICS_INLINE -->
-**Active Verification Baseline:** 180 unit suites (3813 tests) · 22 live suites (101 tests) · 20 E2E specs (24 journeys) — 100% Passing.
+**Active Verification Baseline:** 180 unit suites (3823 tests) · 22 live suites (101 tests) · 20 E2E specs (24 journeys) — 100% Passing.
 <!-- END:SSOT_TEST_METRICS_INLINE -->
 
   - **TypeScript Typecheck:** `npx tsc --noEmit` exits with code 0 (zero errors).

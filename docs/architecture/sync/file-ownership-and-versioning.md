@@ -148,7 +148,7 @@ To guarantee high cohesion and single-responsibility isolation, file, folder, an
  - `src/test/vault/vault-import.integration.test.ts`: Integration test verifying direct client-encrypted vault import pipeline.
 
 <!-- BEGIN:SSOT_TEST_METRICS_INLINE -->
-**Active Verification Baseline:** 180 unit suites (3813 tests) · 22 live suites (101 tests) · 20 E2E specs (24 journeys) — 100% Passing.
+**Active Verification Baseline:** 180 unit suites (3823 tests) · 22 live suites (101 tests) · 20 E2E specs (24 journeys) — 100% Passing.
 <!-- END:SSOT_TEST_METRICS_INLINE -->
 
 ---

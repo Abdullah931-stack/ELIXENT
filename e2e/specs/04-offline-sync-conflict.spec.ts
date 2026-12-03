@@ -30,6 +30,9 @@ test.describe("Scenario 4: Offline-First Sync & Interactive Conflict Resolution"
         await expect(cmContent).toBeVisible({ timeout: 15000 });
         await expect(cmContent).toContainText("Original Title");
         await expect(cmContent).toHaveAttribute("contenteditable", "true", { timeout: 15000 });
+        await expect(
+            page.locator('[data-hydration-status="ready"][data-sync-ready="true"]')
+        ).toBeVisible({ timeout: 15000 });
 
         // 2. Go offline
         await context.setOffline(true);
@@ -46,16 +49,22 @@ test.describe("Scenario 4: Offline-First Sync & Interactive Conflict Resolution"
         await cmContent.click();
         await page.keyboard.press("ControlOrMeta+a");
         await page.keyboard.press("Backspace");
-        await page.keyboard.type("# Client Local Rewrite Alpha\nLine 2: Base content\nLine 3: Tail");
+        await page.keyboard.insertText("# Client Local Rewrite Alpha\nLine 2: Base content\nLine 3: Tail");
 
-        // 5. Restore online state and trigger save
+        // 5. Restore online state and trigger save only if conflict UI has not already opened
         await context.setOffline(false);
-        await page.keyboard.type(" ");
 
-        // 6. Assert Conflict Dialog / Resolution UI path
         const conflictHeading = page.getByText("تعارض في التزامن");
         const reviewBtn = page.getByRole("button", { name: /مراجعة وحل التعارض|Review & Resolve Conflict/ });
-        await expect(conflictHeading.or(reviewBtn)).toBeVisible({ timeout: 25000 });
+        const conflictOrReview = conflictHeading.or(reviewBtn);
+
+        if (!(await conflictOrReview.isVisible().catch(() => false))) {
+            await cmContent.click();
+            await page.keyboard.type(" ");
+        }
+
+        // 6. Assert Conflict Dialog / Resolution UI path
+        await expect(conflictOrReview).toBeVisible({ timeout: 25000 });
 
         if (await reviewBtn.isVisible()) {
             await reviewBtn.click();
@@ -75,7 +84,7 @@ test.describe("Scenario 4: Offline-First Sync & Interactive Conflict Resolution"
         await expect(conflictHeading).toBeHidden({ timeout: 10000 });
 
         const resolvedDoc = await getDbFile(doc.id);
-        expect(resolvedDoc?.version).toBeGreaterThan(1);
+        expect(resolvedDoc?.version).toBeGreaterThan(2);
         expect(resolvedDoc?.content).toContain("Client Local Rewrite Alpha");
     });
 });
